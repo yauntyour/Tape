@@ -10,7 +10,7 @@
 
 ## 图
 
-- [架构图](../example/architecture.png)（[SVG](../example/architecture.svg)）
+- 架构图：见 [README](../README.md#架构) 的 ASCII 代码块
 - [基准图](../example/benchmark.png)（[SVG](../example/benchmark.svg)）
 
 ## 示例

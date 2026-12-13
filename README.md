@@ -8,7 +8,201 @@ DSL；编译期固定的图与运行时循环构造的图落到**同一份**执�
 OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加载，
 不需要 nvcc/MSVC，也能在不装 CUDA 的机器上回退到纯 CPU。
 
-![Tape 架构](example/architecture.png)
+## 架构
+
+```text
+                  TAPE COMPUTATION ENGINE
+        C++26 | TensorN | Automatic Differentiation
++----------------------------------------------------------+
+|                   1. USER INTERFACE                      |
+|                                                          |
+|  +-------------+  +-------------+  +------------------+  |
+|  | Tape<T>     |  | Var<T>      |  | TensorN          |  |
+|  | Model API   |  | Variables   |  | Tensor Objects   |  |
+|  +------+------+  +------+------+  +--------+---------+  |
+|         |                |                   |            |
+|         +----------------+-------------------+            |
+|                          |                               |
+|              Flow DSL / Static Graph / Model             |
++--------------------------+-------------------------------+
+                           |
+                           v
++----------------------------------------------------------+
+|                2. COMPUTATION GRAPH CORE                 |
+|                                                          |
+|  +----------------+  +----------------+  +-------------+ |
+|  | Tensor Store   |  | Operator Store |  | Grad Store  | |
+|  |                |  |                |  |             | |
+|  | Tensor Data    |  | Op Descriptors |  | Grad Buffers| |
+|  +----------------+  +----------------+  +-------------+ |
+|                                                          |
+|                 ExecContext                              |
+|         Shape / Dtype / Precision / Runtime              |
+|                                                          |
+|              Zero-copy Operator Descriptors             |
++--------------------------+-------------------------------+
+                           |
+                           v
++----------------------------------------------------------+
+|                 3. EXECUTION CONTROLLER                  |
+|                                                          |
+|                  Execution Policy                        |
+|                          |                               |
+|          +---------------+---------------+               |
+|          |               |               |               |
+|          v               v               v               |
+|    +-----------+   +------------+   +------------+       |
+|    |   EAGER   |   |   ASYNC    |   |   HYBRID   |       |
+|    +-----------+   +------------+   +------------+       |
+|    | Sequential|   | DAG-based  |   | CPU + CUDA |       |
+|    | Execution |   | Scheduling |   | Scheduling |       |
+|    +-----------+   +------------+   +------------+       |
+|                          |                               |
+|                 Persistent Worker Pool                   |
+|                 Dependency-aware Dispatch               |
++--------------------------+-------------------------------+
+                           |
+                           v
++----------------------------------------------------------+
+|                  4. OPERATOR DISPATCH                    |
+|                                                          |
+|  +----------------+  +----------------+  +-------------+ |
+|  | Tensor Ops     |  | Neural Ops     |  | Loss Ops    | |
+|  +----------------+  +----------------+  +-------------+ |
+|  | Elementwise    |  | Embedding      |  | CrossEntropy| |
+|  | MatMul         |  | Normalization  |  | Reduction   | |
+|  | Softmax        |  | RoPE           |  | Chunked CE  | |
+|  | Attention      |  | MoE            |  |             | |
+|  +----------------+  +----------------+  +-------------+ |
+|                                                          |
+|  +----------------------------------------------------+  |
+|  |       Sparse / Sequence Modeling Operators         |  |
+|  |                                                    |  |
+|  |  GLA | Retention | GDN | KDA | FCDA | DeltaNet     |  |
+|  +----------------------------------------------------+  |
+|                                                          |
+|                 Operator Execution Contract              |
++--------------------------+-------------------------------+
+                           |
+                           v
++----------------------------------------------------------+
+|                    5. COMPUTE BACKENDS                   |
+|                                                          |
+|           +-------------------+                          |
+|           | Backend Dispatcher|                          |
+|           +---------+---------+                          |
+|                     |                                    |
+|          +----------+-----------+                        |
+|          |                      |                        |
+|          v                      v                        |
+|  +----------------+    +----------------------+          |
+|  |   CPU Backend  |    |    CUDA Backend      |          |
+|  +----------------+    +----------------------+          |
+|  | OpenMP         |    | CUDA Driver API       |          |
+|  | SIMD           |    | NVRTC                 |          |
+|  | Host Kernels   |    | cuBLAS                |          |
+|  +----------------+    +----------------------+          |
+|                                 |                        |
+|                      +----------v-----------+            |
+|                      | Device Memory Manager |            |
+|                      +-----------------------+            |
+|                      | Lazy Device Mirrors   |            |
+|                      | Async CUDA Streams    |            |
+|                      | H2D / D2H Sync         |            |
+|                      +-----------------------+            |
++--------------------------+-------------------------------+
+                           |
+                           v
++----------------------------------------------------------+
+|                  6. FORWARD COMPUTATION                  |
+|                                                          |
+|    Input -> Embedding -> Transformer / MoE -> Output      |
+|                                                          |
+|             Intermediate Activations                     |
+|             Computation Results                          |
++--------------------------+-------------------------------+
+                           |
+                           v
++----------------------------------------------------------+
+|                     7. LOSS COMPUTATION                  |
+|                                                          |
+|             Prediction + Target                          |
+|                     |                                    |
+|                     v                                    |
+|              +--------------+                            |
+|              | Loss Function|                            |
+|              +--------------+                            |
+|                     |                                    |
+|                     v                                    |
+|                Scalar Loss                                |
++--------------------------+-------------------------------+
+                           |
+                           v
++----------------------------------------------------------+
+|                  8. BACKWARD PROPAGATION                 |
+|                                                          |
+|              Reverse Computation Graph                   |
+|                          |                               |
+|                          v                               |
+|               Operator Backward Kernels                  |
+|                          |                               |
+|                          v                               |
+|                 Gradient Accumulation                    |
+|                          |                               |
+|                          v                               |
+|                   Gradient Buffers                       |
++--------------------------+-------------------------------+
+                           |
+                           v
++----------------------------------------------------------+
+|                    9. OPTIMIZER                           |
+|                                                          |
+|  +------------------+   +-----------------------------+  |
+|  | AdamW / SGD      |   | FP32 Master Parameters      |  |
+|  | Optimizer States |   | FP32 Gradients              |  |
+|  +------------------+   +-----------------------------+  |
+|                                                          |
+|                  Parameter Update                        |
++--------------------------+-------------------------------+
+                           |
+                           |
+                           +----------------------+
+                                                  |
+                                                  v
+                                    +-------------------------+
+                                    |   NEXT TRAINING STEP    |
+                                    |                         |
+                                    |   Updated Parameters    |
+                                    |           |             |
+                                    |           +-----> FORWARD
+                                    +-------------------------+
+
+
++----------------------------------------------------------+
+|                 10. MODEL PERSISTENCE                    |
+|                                                          |
+|  Tape::model::capture()                                  |
+|           |                                              |
+|           v                                              |
+|  Tape::model::save() / load()                            |
+|           |                                              |
+|           v                                              |
+|  +-------------------+   +----------------------------+  |
+|  | Safetensors       |   | PyTorch state_dict         |  |
+|  | Parameter Manifest|   | Interoperability           |  |
+|  +-------------------+   +----------------------------+  |
++----------------------------------------------------------+
+
+
++----------------------------------------------------------+
+|                   PRECISION MODEL                        |
+|                                                          |
+|       BF16 Compute  <---->  FP32 Master Weights           |
+|                              FP32 Gradients               |
+|                                                          |
+|       Shared Tensor / Operator Semantics                  |
++----------------------------------------------------------+
+```
 
 ## 亮点
 
@@ -283,7 +477,7 @@ ops/
 TensorN/                 # TensorN 子模块（tensor/operations/BLAS/HF + json.hpp + cnpy）
 tests/                   # 8 组算子/优化器测试 + CUDA 对齐测试 + 运行脚本
 tools/                   # 基准与绘图脚本
-example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 图
+example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 基准图
 docs/                    # 设计指南、CUDA 后端、基准报告
 ```
 
