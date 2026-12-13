@@ -11,27 +11,34 @@ OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加�
 ## 架构
 
 ```text
-+-------------------+       +-------------------+       +-------------------+
-|  OPERATOR SYSTEM  |       | EXECUTION SYSTEM  |       |  PRECISION SYSTEM |
-+-------------------+       +-------------------+       +-------------------+
-|                   |       |                   |       |                   |
-| MatMul            |       | Eager             |       | BF16 Compute      |
-| Attention         |       | Async DAG         |       | FP32 Master       |
-| MoE               |       | Worker Pool       |       | FP32 Gradients    |
-| Normalization     |       | Hybrid            |       | Optimizer States  |
-| Gated Delta       |       | Dependency Graph  |       |                   |
-| CrossEntropy      |       |                   |       |                   |
-+-------------------+       +-------------------+       +-------------------+
++-------------------------------------------------------------------------------------------+
+|                                 TAPE COMPUTE GRAPH ENGINE                                 |
+|                C++26 / TensorN / Automatic Differentiation / Zero-Copy Ops                |
++-------------------------------------------------------------------------------------------+
 
++---------------------------+   +---------------------------+   +---------------------------+
+|      OPERATOR SYSTEM      |   |      EXECUTION SYSTEM     |   |      PRECISION SYSTEM     |
++---------------------------+   +---------------------------+   +---------------------------+
+| MatMul                    |   | Eager (sequential)        |   | BF16 compute              |
+| Attention                 |   | Async DAG + worker pool   |   | FP32 master weights       |
+| MoE                       |   | Hybrid (CPU + CUDA)       |   | FP32 gradients            |
+| Normalization             |   | Dependency graph          |   | Optimizer states          |
+| Gated Delta               |   | Persistent worker pool    |   | Versioned weight cache    |
+| CrossEntropy              |   | Gradient buffer locks     |   | FP32 norms / softmax      |
++---------------------------+   +---------------------------+   +---------------------------+
 
-+-------------------+       +-------------------+
-|   CPU BACKEND     |       |   CUDA BACKEND    |
-+-------------------+       +-------------------+
-| OpenMP            |       | CUDA Driver API   |
-| SIMD              |       | NVRTC             |
-| Host Kernels      |       | cuBLAS            |
-| TensorN           |       | Lazy Device Mirror|
-+-------------------+       +-------------------+
++---------------------------+   +---------------------------+
+|        CPU BACKEND        |   |        CUDA BACKEND       |
++---------------------------+   +---------------------------+
+| OpenMP + OpenBLAS         |   | CUDA Driver API + NVRTC   |
+| SIMD + host kernels       |   | cuBLAS                    |
+| TensorN tensors           |   | Lazy device mirror        |
+| Gradient buffer reuse     |   | Async stream + H2D/D2H    |
++---------------------------+   +---------------------------+
+
++-------------------------------------------------------------------------------------------+
+|    Build graph  ->  Forward  ->  Loss  ->  Backward  ->  Optimizer step  ->  Next step    |
++-------------------------------------------------------------------------------------------+
 ```
 
 ## 亮点
