@@ -30,7 +30,7 @@ Tape 要解决的问题是：**用一套极薄的运行时，把「算子库 + �
 
 ## 2. 张量模型
 
-Tape 直接使用随仓库的 **TensorN** 核心（`TensorN/core/{tensor,operations,einsum,dtypes,memory_pool}.hpp`），
+Tape 直接使用 **TensorN** 子模块（`TensorN/core/{tensor,operations,einsum,dtypes,memory_pool}.hpp`），
 不引入 JSON/cnpy 等可选依赖。关键事实：
 
 - `Tensor<T>` 是 host 上的 `std::vector<T>` + shape；`shallow_copy()` 共享底层存储。

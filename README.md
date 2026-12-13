@@ -30,6 +30,17 @@ OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加�
 
 ## 快速开始
 
+### 获取代码
+
+```bash
+git clone --recursive https://github.com/yauntyour/Tape.git
+# 已有 clone 时：
+git submodule update --init --recursive
+```
+
+`TensorN` 以 submodule 形式维护；`TensorN/core/HF/json.hpp` 与
+`TensorN/core/cnpy/cnpy.hpp` 已在子模块内直接纳入，不需要额外第三方路径。
+
 ### 依赖
 
 - C++26 编译器：GCC 16.2+（本仓库在 MSYS2 UCRT64 / g++ 16.2 验证）或 Clang 20+
@@ -269,7 +280,7 @@ ops/
   attention.hpp delta.hpp# 因果 MHA、线性注意力族、FCDA
   moe.hpp reduction.hpp  # MoE dispatch/stack/grouped_linear、归约/argmax
   cuda.hpp               # 原生 CUDA 后端（NVRTC + Driver + cuBLAS）
-TensorN/                 # TensorN 核心（tensor/operations/einsum/BLAS/HF safetensors + json.hpp + cnpy 单头文件）
+TensorN/                 # TensorN 子模块（tensor/operations/BLAS/HF + json.hpp + cnpy）
 tests/                   # 8 组算子/优化器测试 + CUDA 对齐测试 + 运行脚本
 tools/                   # 基准与绘图脚本
 example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 图
@@ -322,3 +333,8 @@ python tools/plot_benchmark.py --data tools/bench_results.json --out example/ben
 - `Hybrid` 适合分支图；顺序链仍建议 `Eager`（少一次 DAG/线程池调度）。
 - Windows + WDDM 的 kernel launch/同步开销高于 Linux；CUDA Graph、cuBLASLt 融合
   epilogue 与 BF16 tensor-core 是下一步优化点。
+
+## License
+
+Apache License 2.0，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+第三方组件：TensorN（MIT）、cnpy（MIT）、nlohmann/json（MIT）。
