@@ -24,36 +24,9 @@ Tape 要解决的问题是：**用一套极薄的运行时，把「算子库 + �
 
 架构总览：
 
-**Tape - Compute Graph Engine**  
-C++26 / TensorN / zero-copy operators / pluggable backends
+![Tape 引擎架构](../example/architecture.png)
 
-| FRONTEND | GRAPH CORE |
-|---|---|
-| Tensor-flow DSL / `Var<T>` / flow adaptors | Tensor store: `name -> Tensor` |
-| compile-time and runtime graphs share `op<T>` records | Operator store: `name -> op<T>` |
-| `static_graph` / `Tape::model` packages | Gradient store / `op<T>` descriptors / caches |
-
-**Engine flow:** Frontend -> Graph Core -> Scheduler -> Dispatch & Precision -> Backends  
-**Orthogonal:** Engine Services
-
-| SCHEDULER | DISPATCH & PRECISION |
-|---|---|
-| EAGER: straight line, ~hand-written C++ | `ExecContext`: zero-copy in/out/gin/gout spans |
-| ASYNC: DAG + persistent worker pool | fw/bw kernels / caches / `BackwardConfig` |
-| HYBRID: async CUDA stream + one CPU OpenMP op | `min_dtype -> compute_dtype`; BF16 autocast |
-| Dependency-aware dispatch / gradient locks | FP32 masters / FP32 gradients / versioned weights |
-
-| CPU BACKEND | CUDA BACKEND |
-|---|---|
-| OpenBLAS GEMM | NVRTC-compiled kernels |
-| OpenMP + SIMD elementwise | CUDA Driver API + cuBLAS |
-| Host kernels / portable fallback | Lazy device mirrors / async stream / H2D-D2H |
-
-| ENGINE SERVICES (orthogonal) | Responsibility |
-|---|---|
-| Operator library | elementwise / linear / norm / softmax / CE / MoE / gated-delta |
-| Optimizer | AdamW / SGD / custom step hooks / FP32 masters |
-| Model I/O | safetensors / `Tape::model` / PyTorch `state_dict` |
+> 前端 -> 图核心 -> 调度器 -> 分发与精度 -> 后端；Engine Services 与执行流正交。
 
 ---
 

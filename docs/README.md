@@ -10,7 +10,7 @@
 
 ## 图
 
-- 架构图：见 [README](../README.md#架构) 的模块表
+- [架构图](../example/architecture.png)
 - [基准图](../example/benchmark.png)（[SVG](../example/benchmark.svg)）
 
 ## 示例

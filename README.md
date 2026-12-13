@@ -10,36 +10,9 @@ OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加�
 
 ## 架构
 
-**Tape - Compute Graph Engine**  
-C++26 / TensorN / zero-copy operators / pluggable backends
+![Tape 引擎架构](example/architecture.png)
 
-| FRONTEND | GRAPH CORE |
-|---|---|
-| Tensor-flow DSL / `Var<T>` / flow adaptors | Tensor store: `name -> Tensor` |
-| compile-time and runtime graphs share `op<T>` records | Operator store: `name -> op<T>` |
-| `static_graph` / `Tape::model` packages | Gradient store / `op<T>` descriptors / caches |
-
-**Engine flow:** Frontend -> Graph Core -> Scheduler -> Dispatch & Precision -> Backends  
-**Orthogonal:** Engine Services
-
-| SCHEDULER | DISPATCH & PRECISION |
-|---|---|
-| EAGER: straight line, ~hand-written C++ | `ExecContext`: zero-copy in/out/gin/gout spans |
-| ASYNC: DAG + persistent worker pool | fw/bw kernels / caches / `BackwardConfig` |
-| HYBRID: async CUDA stream + one CPU OpenMP op | `min_dtype -> compute_dtype`; BF16 autocast |
-| Dependency-aware dispatch / gradient locks | FP32 masters / FP32 gradients / versioned weights |
-
-| CPU BACKEND | CUDA BACKEND |
-|---|---|
-| OpenBLAS GEMM | NVRTC-compiled kernels |
-| OpenMP + SIMD elementwise | CUDA Driver API + cuBLAS |
-| Host kernels / portable fallback | Lazy device mirrors / async stream / H2D-D2H |
-
-| ENGINE SERVICES (orthogonal) | Responsibility |
-|---|---|
-| Operator library | elementwise / linear / norm / softmax / CE / MoE / gated-delta |
-| Optimizer | AdamW / SGD / custom step hooks / FP32 masters |
-| Model I/O | safetensors / `Tape::model` / PyTorch `state_dict` |
+> 前端 -> 图核心 -> 调度器 -> 分发与精度 -> 后端；Engine Services 与执行流正交。
 
 ## 亮点
 
@@ -314,7 +287,7 @@ ops/
 TensorN/                 # TensorN 子模块（tensor/operations/BLAS/HF + json.hpp + cnpy）
 tests/                   # 8 组算子/优化器测试 + CUDA 对齐测试 + 运行脚本
 tools/                   # 基准与绘图脚本
-example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 基准图
+example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 架构图/基准图
 docs/                    # 设计指南、CUDA 后端、基准报告
 ```
 
