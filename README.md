@@ -10,56 +10,36 @@ OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加�
 
 ## 架构
 
-```text
-+-----------------------------------------------------------------------------------------------+
-|                                  TAPE - COMPUTE GRAPH ENGINE                                  |
-|                   C++26 / TensorN / zero-copy operators / pluggable backends                  |
-+-----------------------------------------------------------------------------------------------+
+**Tape - Compute Graph Engine**  
+C++26 / TensorN / zero-copy operators / pluggable backends
 
-+-----------------------------------------------------------------------------------------------+
-| 1. FRONTEND                                                                                   |
-| Tensor-flow DSL / Var<T> / flow adaptors / static_graph / Tape::model packages                |
-| compile-time and runtime graphs share the same op<T> records                                  |
-+-----------------------------------------------------------------------------------------------+
-                                               |
-                                               v
+| FRONTEND | GRAPH CORE |
+|---|---|
+| Tensor-flow DSL / `Var<T>` / flow adaptors | Tensor store: `name -> Tensor` |
+| compile-time and runtime graphs share `op<T>` records | Operator store: `name -> op<T>` |
+| `static_graph` / `Tape::model` packages | Gradient store / `op<T>` descriptors / caches |
 
-+-----------------------------------------------------------------------------------------------+
-| 2. GRAPH CORE                                                                                 |
-| Tensor store (name -> Tensor) / Operator store (name -> op<T>)                                |
-| Gradient store (reuse by name+shape) / op<T>: kind, in/out, fw+bw, min_dtype, cache           |
-+-----------------------------------------------------------------------------------------------+
-                                               |
-                                               v
+**Engine flow:** Frontend -> Graph Core -> Scheduler -> Dispatch & Precision -> Backends  
+**Orthogonal:** Engine Services
 
-+-----------------------------------------------------------------------------------------------+
-| 3. SCHEDULER                                                                                  |
-| EAGER (straight line, ~hand-written C++) / ASYNC (DAG + persistent worker pool)               |
-| HYBRID (async CUDA stream + one CPU OpenMP op at a time) / dependency-aware dispatch          |
-+-----------------------------------------------------------------------------------------------+
-                                               |
-                                               v
+| SCHEDULER | DISPATCH & PRECISION |
+|---|---|
+| EAGER: straight line, ~hand-written C++ | `ExecContext`: zero-copy in/out/gin/gout spans |
+| ASYNC: DAG + persistent worker pool | fw/bw kernels / caches / `BackwardConfig` |
+| HYBRID: async CUDA stream + one CPU OpenMP op | `min_dtype -> compute_dtype`; BF16 autocast |
+| Dependency-aware dispatch / gradient locks | FP32 masters / FP32 gradients / versioned weights |
 
-+-----------------------------------------------------------------------------------------------+
-| 4. DISPATCH & PRECISION                                                                       |
-| ExecContext: zero-copy in/out/gin/gout spans / fw+bw kernels / caches                         |
-| Precision: min_dtype -> compute_dtype / BF16 autocast / FP32 masters / versioned weights      |
-+-----------------------------------------------------------------------------------------------+
-                                               |
-                                               v
+| CPU BACKEND | CUDA BACKEND |
+|---|---|
+| OpenBLAS GEMM | NVRTC-compiled kernels |
+| OpenMP + SIMD elementwise | CUDA Driver API + cuBLAS |
+| Host kernels / portable fallback | Lazy device mirrors / async stream / H2D-D2H |
 
-+-----------------------------------------------------------------------------------------------+
-| 5. BACKENDS                                                                                   |
-| CPU: OpenBLAS GEMM / OpenMP+SIMD elementwise / host kernels / portable fallback               |
-| CUDA: NVRTC kernels / Driver + cuBLAS / device mirrors / async stream / H2D-D2H               |
-+-----------------------------------------------------------------------------------------------+
-
-+-----------------------------------------------------------------------------------------------+
-| 6. ENGINE SERVICES (orthogonal)                                                               |
-| Operator library: elementwise / linear / norm / softmax / CE / MoE / gated-delta              |
-| Tape::Optimizer / Tape::io safetensors / Tape::model packages / PyTorch interop               |
-+-----------------------------------------------------------------------------------------------+
-```
+| ENGINE SERVICES (orthogonal) | Responsibility |
+|---|---|
+| Operator library | elementwise / linear / norm / softmax / CE / MoE / gated-delta |
+| Optimizer | AdamW / SGD / custom step hooks / FP32 masters |
+| Model I/O | safetensors / `Tape::model` / PyTorch `state_dict` |
 
 ## 亮点
 
