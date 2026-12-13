@@ -1,0 +1,298 @@
+#ifndef __TAPE_OPS_H__
+#define __TAPE_OPS_H__
+// ============================================================================
+// ops/ops.hpp — operator base for the Tape engine.
+//
+// An operator is a *descriptor*: a unique name, a zero-copy list of input and
+// output tensor pointers (resolved into the Tape's tensor store), two plain
+// function pointers (fw / bw) and a precision contract (min_dtype = the lowest
+// compute precision the operator tolerates, compute_dtype = the precision it is
+// designed for).  Nothing here allocates or copies tensor data: inputs/outputs
+// are views into the engine's hash table.
+//
+// Every operator implements both directions:
+//   fw(ExecContext&) : out  <- op(in)                 (allocation happens here)
+//   bw(ExecContext&) : gin += d(op)/d(in) * gout      (accumulating)
+//
+// The kernels are true function pointers, so both execution strategies dispatch
+// without virtual calls:
+//   * dynamic graph  : Tape<T> schedules op<T> objects across a thread pool;
+//   * static  graph  : graph<node<...>...> unrolls the same kernel pointers at
+//                      compile time (see Tape.hpp).
+// ============================================================================
+
+#include "../TensorN/core/operations.hpp"   // Tensor, math, softmax, ...
+#include "../TensorN/core/BLAS/blas_tensor.hpp"
+#include "../TensorN/core/dtypes.hpp"
+
+#include <algorithm>
+#include <any>
+#include <array>
+#include <cmath>
+#include <concepts>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace Tape
+{
+    using TensorN::dtype_t;
+    using TensorN::dtype_of;
+
+    // ------------------------------------------------------------------
+    // Errors
+    // ------------------------------------------------------------------
+    class TapeError : public std::runtime_error
+    {
+    public:
+        explicit TapeError(const std::string &msg)
+            : std::runtime_error("[Tape] " + msg) {}
+    };
+
+    [[noreturn]] inline void tape_fail(const std::string &msg) { throw TapeError(msg); }
+
+    // ------------------------------------------------------------------
+    // Precision ordering: rank(dtype) is a total order on "compute width".
+    // The engine refuses to run an operator on a dtype narrower than the
+    // operator's declared min_dtype.
+    // ------------------------------------------------------------------
+    constexpr int dtype_rank(dtype_t d) noexcept
+    {
+        switch (d)
+        {
+        case dtype_t::UInt8:
+        case dtype_t::Int8:      return 1;
+        case dtype_t::Float16:   return 2;
+        case dtype_t::BFloat16:  return 3;
+        case dtype_t::Int16:     return 3;
+        case dtype_t::TF32:      return 4;
+        case dtype_t::Float32:   return 5;
+        case dtype_t::Int32:     return 5;
+        case dtype_t::Float64:   return 6;
+        case dtype_t::Int64:     return 6;
+        default:                 return 0;
+        }
+    }
+
+    inline bool dtype_ok(dtype_t min_required, dtype_t actual)
+    {
+        return dtype_rank(actual) >= dtype_rank(min_required);
+    }
+
+    // ------------------------------------------------------------------
+    // Backward-time loss context (owned by Tape::Optimizer).
+    // Scalar losses read their scale from here instead of relying on how the
+    // caller wired op_add/op_scale around them.
+    // ------------------------------------------------------------------
+    struct BackwardConfig
+    {
+        float ce_scale = 1.f;    // cross-entropy / head loss
+        float aux_scale = 1.f;   // auxiliary (balance/MoE) losses
+        float accum_scale = 1.f; // gradient-accumulation mean (1/grad_accum)
+        bool accumulate = false; // keep existing grads (micro-batch loop)
+    };
+
+    // ------------------------------------------------------------------
+    // Execution context: a *zero-copy* view over an operator's operands.
+    //   in   : immutable input tensors
+    //   out  : output tensors (a kernel may assign a fresh buffer)
+    //   gin  : accumulated gradient w.r.t. each input   (forward-mode index)
+    //   gout : incoming gradient w.r.t. each output
+    //   cache: op-private state saved by fw for bw (std::any)
+    //   bcfg : loss-scale context, read by CE/aux losses at backward time
+    // The spans point directly into the owning op<tensor>; no data is copied.
+    // ------------------------------------------------------------------
+    template <typename T>
+    struct ExecContext
+    {
+        using tensor_t = TensorN::Tensor<T>;
+        std::span<tensor_t *> in;
+        std::span<tensor_t *> out;
+        std::span<tensor_t *> gin;
+        std::span<tensor_t *> gout;
+        std::any *cache = nullptr;
+        const BackwardConfig *bcfg = nullptr;
+    };
+
+    template <typename T>
+    using kernel_fn = void (*)(ExecContext<T> &);
+
+    // ------------------------------------------------------------------
+    // OpenMP coordination. libgomp can deadlock when several *foreign*
+    // threads (the Tape worker pool) enter parallel regions concurrently, so
+    // kernels consult omp_ok(): worker threads run the (serial) fallback while
+    // the calling thread keeps intra-op OpenMP. The dynamic engine already
+    // provides operator-level parallelism.
+    // ------------------------------------------------------------------
+    inline bool &worker_flag() noexcept
+    {
+        static thread_local bool f = false;
+        return f;
+    }
+    inline bool omp_ok() noexcept { return !worker_flag(); }
+
+    // Forward declaration of the executor handle used by op factories.
+    template <typename T>
+    class Tape;
+
+    // ------------------------------------------------------------------
+    // The operator descriptor.
+    // ------------------------------------------------------------------
+    template <typename T>
+    struct op
+    {
+        using tensor_t = TensorN::Tensor<T>;
+
+        std::string name;                       // unique within a Tape
+        std::string kind;                       // semantic tag ("linear", "silu", ...)
+        std::vector<std::string> in_names;      // symbolic operands
+        std::vector<std::string> out_names;
+
+        std::vector<tensor_t *> in;             // resolved, zero-copy
+        std::vector<tensor_t *> out;
+        std::vector<tensor_t *> gin;            // resolved gradient buffers
+        std::vector<tensor_t *> gout;
+
+        // Effective inputs actually consumed by fw/bw. Under BF16 compute policy
+        // these point at bf16-rounded copies (scratch_in / versioned param cache).
+        std::vector<tensor_t *> in_eff;
+        std::vector<tensor_t> scratch_in;       // backing store for rounded inputs
+
+        kernel_fn<T> fw = nullptr;
+        kernel_fn<T> bw = nullptr;
+
+        dtype_t min_dtype = dtype_t::Float32;   // lowest tolerated precision
+        dtype_t compute_dtype = dtype_of<T>();  // designed compute precision
+
+        std::any cache;                         // fw -> bw state
+
+        ExecContext<T> make_ctx(const BackwardConfig *bcfg = nullptr) noexcept
+        {
+            tensor_t **inp = in_eff.empty() ? in.data() : in_eff.data();
+            return ExecContext<T>{
+                std::span<tensor_t *>(inp, in.size()),
+                std::span<tensor_t *>(out.data(), out.size()),
+                std::span<tensor_t *>(gin.data(), gin.size()),
+                std::span<tensor_t *>(gout.data(), gout.size()),
+                &cache,
+                bcfg};
+        }
+    };
+
+    // ------------------------------------------------------------------
+    // Factory helpers.
+    // ------------------------------------------------------------------
+    template <typename T>
+    op<T> make_op(std::string name,
+                  std::vector<std::string> ins,
+                  std::vector<std::string> outs,
+                  kernel_fn<T> fw,
+                  kernel_fn<T> bw,
+                  dtype_t min_dtype = dtype_t::Float32)
+    {
+        op<T> o;
+        o.name = std::move(name);
+        o.in_names = std::move(ins);
+        o.out_names = std::move(outs);
+        o.fw = fw;
+        o.bw = bw;
+        o.min_dtype = min_dtype;
+        // The declared precision tag *is* the compute precision:
+        //   min_dtype <= BF16  -> compute in BF16 (weights/activations rounded)
+        //   min_dtype >= F32   -> compute in FP32 (softmax/norm/loss/reductions)
+        o.compute_dtype = dtype_rank(min_dtype) <= dtype_rank(dtype_t::BFloat16)
+                              ? dtype_t::BFloat16
+                              : dtype_t::Float32;
+        return o;
+    }
+
+    // ------------------------------------------------------------------
+    // Small numerical helpers shared by kernels.
+    // ------------------------------------------------------------------
+    template <typename T>
+    [[nodiscard]] constexpr float num(T v) noexcept { return static_cast<float>(v); }
+
+    template <typename T>
+    [[nodiscard]] constexpr T from_num(float v) noexcept { return T(v); }
+
+    // Zero-init (vector value-initialises, but be explicit for pooled memory).
+    template <typename T>
+    inline void zero_(TensorN::Tensor<T> &t)
+    {
+        if (t.raw_data())
+            std::fill(t.raw_data(), t.raw_data() + t.size(), T(0));
+    }
+
+    // dst += src, with mandatory matching size. The Tape serialises writers of
+    // the same gradient buffer, so a plain loop is safe.
+    template <typename T>
+    inline void accum_(TensorN::Tensor<T> &dst, const TensorN::Tensor<T> &src)
+    {
+        if (dst.size() != src.size())
+            tape_fail("gradient accumulation size mismatch");
+        T *d = dst.raw_data();
+        const T *s = src.raw_data();
+        const size_t n = dst.size();
+        for (size_t i = 0; i < n; ++i)
+            d[i] = d[i] + s[i];
+    }
+
+    // Element-wise dst += scale * src.
+    template <typename T>
+    inline void accum_scaled_(TensorN::Tensor<T> &dst, const TensorN::Tensor<T> &src, T scale)
+    {
+        T *d = dst.raw_data();
+        const T *s = src.raw_data();
+        const size_t n = dst.size();
+        for (size_t i = 0; i < n; ++i)
+            d[i] = d[i] + scale * s[i];
+    }
+
+    // ------------------------------------------------------------------
+    // Compile-time string usable as a template / node parameter.
+    // ------------------------------------------------------------------
+    template <std::size_t N>
+    struct cstr
+    {
+        char v[N]{};
+        consteval cstr(const char (&s)[N]) noexcept
+        {
+            for (std::size_t i = 0; i < N; ++i)
+                v[i] = s[i];
+        }
+        constexpr std::string_view sv() const noexcept { return {v, N - 1}; }
+        constexpr operator std::string_view() const noexcept { return sv(); }
+        friend constexpr bool operator==(const cstr &, const cstr &) = default;
+    };
+    template <std::size_t N>
+    cstr(const char (&)[N]) -> cstr<N>;
+
+} // namespace Tape
+
+// ============================================================================
+// Operator implementations. Ordered by category; each header is self-contained
+// but is normally consumed through this header (and hence through Tape.hpp).
+// ============================================================================
+#include "elementwise.hpp"
+#include "matmul.hpp"
+#include "norm.hpp"
+#include "softmax.hpp"
+#include "loss.hpp"
+#include "embedding.hpp"
+#include "rope.hpp"
+#include "attention.hpp"
+#include "delta.hpp"
+#include "moe.hpp"
+#include "reduction.hpp"
+
+// Native CUDA backend (dynamic driver/NVRTC/cuBLAS; no CUDA headers needed).
+#include "cuda.hpp"
+
+#endif // __TAPE_OPS_H__

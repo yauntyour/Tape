@@ -1,0 +1,623 @@
+#ifndef __TAPE_OPS_DELTA_H__
+#define __TAPE_OPS_DELTA_H__
+// Well-known linear-attention recurrences (forward + analytic backward).
+//
+// Unified gated-delta rule  (GLA / Retention / DeltaNet / GDN / KDA):
+//
+//   P_t   = diag(alpha_t) S_{t-1}
+//   pred_t= k_t^T P_t
+//   z_t   = u_t - beta_t * pred_t          (u_t = v_t for GLA, beta_t v_t for delta)
+//   S_t   = P_t + k_t ⊗ z_t
+//   o_t   = q_t^T S_t
+//
+//   * GLA / Retention : no beta (u=v, no erase)
+//   * DeltaNet        : alpha = 1, beta scalar
+//   * GDN             : scalar alpha, beta scalar
+//   * KDA (Kimi)      : per-channel alpha (diag decay), beta scalar
+//
+// Flow-Controlled Delta Attention (MetaModel FCDA):
+//
+//   pred_t = k_t^T (alpha_t ⊙ S_{t-1})        er_t = b_t^T (alpha_t ⊙ S_{t-1})
+//   u_t    = w_t + gamma_t * s_{g,t} * (v_t - pred_t)
+//   S_t    = alpha_t ⊙ S_{t-1} + k_t ⊗ (u_t - er_t)
+//   o_t    = q_t^T S_t
+//
+// Layout: BHLD ([B,H,L,D]). Forward state snapshots S_{t-1} are cached for the
+// backward scan (O(B*H*L*Dk*Dv); a chunked/recompute variant can replace it).
+#include "ops.hpp"
+
+namespace Tape
+{
+    namespace gd
+    {
+        struct gd_cfg
+        {
+            int B = 1, H = 1, L = 1, Dk = 1, Dv = 1;
+            bool has_beta = false;
+            bool const_alpha = false;
+            float alpha_const = 1.f;
+        };
+        template <typename T>
+        struct gd_state
+        {
+            gd_cfg cfg;
+            bool alpha_vec = false;      // detected from alpha tensor size
+            TensorN::Tensor<T> states;   // [B*H, L, Dk, Dv]  S_{t-1} snapshots
+            gd_state() : states(std::vector<size_t>{0}) {}
+        };
+
+        template <typename T>
+        void gd_fw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<gd_state<T>>>(*c.cache);
+            const gd_cfg &cfg = st->cfg;
+            const int R = cfg.B * cfg.H, L = cfg.L, Dk = cfg.Dk, Dv = cfg.Dv;
+            const T *q = c.in[0]->raw_data();
+            const T *k = c.in[1]->raw_data();
+            const T *v = c.in[2]->raw_data();
+            int idx = 3;
+            const T *pa = nullptr;
+            bool avec = false;
+            if (!cfg.const_alpha)
+            {
+                const size_t asz = c.in[idx]->size();
+                const size_t base = (size_t)R * L;
+                if (asz == base)
+                    avec = false;
+                else if (asz == base * (size_t)Dk)
+                    avec = true;
+                else
+                    tape_fail("gated_delta: alpha must be [B,H,L,1] or [B,H,L,Dk]");
+                pa = c.in[idx++]->raw_data();
+            }
+            const T *pb = nullptr;
+            if (cfg.has_beta)
+            {
+                if (c.in[idx]->size() != (size_t)R * L)
+                    tape_fail("gated_delta: beta must be [B,H,L,1]");
+                pb = c.in[idx++]->raw_data();
+            }
+
+            auto &o = *c.out[0];
+            o = TensorN::Tensor<T>({(size_t)cfg.B, (size_t)cfg.H, (size_t)L, (size_t)Dv});
+            T *po = o.raw_data();
+            st->states = TensorN::Tensor<T>({(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
+            T *stt = st->states.raw_data();
+            st->alpha_vec = avec;
+
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long r = 0; r < R; ++r)
+            {
+                std::vector<float> S(Dk * Dv, 0.f), P(Dk * Dv), z(Dv), pr(Dv);
+                for (int t = 0; t < L; ++t)
+                {
+                    const long long rt = (long long)r * L + t;
+                    T *sp = stt + rt * Dk * Dv;
+                    for (int i = 0; i < Dk * Dv; ++i) sp[i] = from_num<T>(S[i]);
+
+                    const T *qp = q + rt * Dk;
+                    const T *kp = k + rt * Dk;
+                    const T *vp = v + rt * Dv;
+                    float as = cfg.const_alpha ? cfg.alpha_const : num(pa[avec ? rt * Dk : rt]);
+                    float beta = cfg.has_beta ? num(pb[rt]) : 0.f;
+
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        float a = avec ? num(pa[rt * Dk + d]) : as;
+                        if (cfg.const_alpha) a = cfg.alpha_const;
+                        for (int e = 0; e < Dv; ++e)
+                            P[d * Dv + e] = a * S[d * Dv + e];
+                    }
+                    if (cfg.has_beta)
+                    {
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            float acc = 0.f;
+                            for (int d = 0; d < Dk; ++d) acc += num(kp[d]) * P[d * Dv + e];
+                            pr[e] = acc;
+                        }
+                    }
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float u = cfg.has_beta ? beta * num(vp[e]) : num(vp[e]);
+                        z[e] = u - (cfg.has_beta ? beta * pr[e] : 0.f);
+                    }
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                            S[d * Dv + e] = P[d * Dv + e] + num(kp[d]) * z[e];
+                    T *op = po + rt * Dv;
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float acc = 0.f;
+                        for (int d = 0; d < Dk; ++d) acc += num(qp[d]) * S[d * Dv + e];
+                        op[e] = from_num<T>(acc);
+                    }
+                }
+            }
+        }
+
+        template <typename T>
+        void gd_bw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<gd_state<T>>>(*c.cache);
+            const gd_cfg &cfg = st->cfg;
+            const int R = cfg.B * cfg.H, L = cfg.L, Dk = cfg.Dk, Dv = cfg.Dv;
+            const bool avec = st->alpha_vec;
+            const T *q = c.in[0]->raw_data();
+            const T *k = c.in[1]->raw_data();
+            const T *v = c.in[2]->raw_data();
+            int idx = 3;
+            const T *pa = nullptr;
+            if (!cfg.const_alpha) pa = c.in[idx++]->raw_data();
+            const T *pb = cfg.has_beta ? c.in[idx++]->raw_data() : nullptr;
+            const T *pdo = c.gout[0]->raw_data();
+            const T *stt = st->states.raw_data();
+
+            T *dq = (c.gin.size() > 0 && c.gin[0]) ? c.gin[0]->raw_data() : nullptr;
+            T *dk = (c.gin.size() > 1 && c.gin[1]) ? c.gin[1]->raw_data() : nullptr;
+            T *dv = (c.gin.size() > 2 && c.gin[2]) ? c.gin[2]->raw_data() : nullptr;
+            T *da = (!cfg.const_alpha && c.gin.size() > 3 && c.gin[3]) ? c.gin[3]->raw_data() : nullptr;
+            T *db = (cfg.has_beta && c.gin.size() > (size_t)(cfg.const_alpha ? 3 : 4) &&
+                     c.gin[cfg.const_alpha ? 3 : 4])
+                        ? c.gin[cfg.const_alpha ? 3 : 4]->raw_data()
+                        : nullptr;
+
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long r = 0; r < R; ++r)
+            {
+                std::vector<float> G(Dk * Dv, 0.f), P(Dk * Dv), dP(Dk * Dv), z(Dv), pr(Dv);
+                for (int t = L - 1; t >= 0; --t)
+                {
+                    const long long rt = (long long)r * L + t;
+                    const T *sp = stt + rt * Dk * Dv;
+                    const T *qp = q + rt * Dk;
+                    const T *kp = k + rt * Dk;
+                    const T *vp = v + rt * Dv;
+                    const T *dop = pdo + rt * Dv;
+                    float as = cfg.const_alpha ? cfg.alpha_const : num(pa[avec ? rt * Dk : rt]);
+                    float beta = cfg.has_beta ? num(pb[rt]) : 0.f;
+
+                    // recompute P, pred, z from S_{t-1}
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        float a = cfg.const_alpha ? cfg.alpha_const : (avec ? num(pa[rt * Dk + d]) : as);
+                        for (int e = 0; e < Dv; ++e)
+                            P[d * Dv + e] = a * num(sp[d * Dv + e]);
+                    }
+                    if (cfg.has_beta)
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            float acc = 0.f;
+                            for (int d = 0; d < Dk; ++d) acc += num(kp[d]) * P[d * Dv + e];
+                            pr[e] = acc;
+                        }
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float u = cfg.has_beta ? beta * num(vp[e]) : num(vp[e]);
+                        z[e] = u - (cfg.has_beta ? beta * pr[e] : 0.f);
+                    }
+
+                    // o_t = q_t^T S_t  (S_t = P + k⊗z)
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        if (dq)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e)
+                            {
+                                float stv = P[d * Dv + e] + num(kp[d]) * z[e];
+                                acc += stv * num(dop[e]);
+                            }
+                            dq[rt * Dk + d] = from_num<T>(num(dq[rt * Dk + d]) + acc);
+                        }
+                        for (int e = 0; e < Dv; ++e)
+                            G[d * Dv + e] += num(qp[d]) * num(dop[e]);
+                    }
+
+                    // S_t = P + k⊗z
+                    for (int i = 0; i < Dk * Dv; ++i) dP[i] = G[i];
+                    std::vector<float> dz(Dv, 0.f);
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float acc = 0.f;
+                        for (int d = 0; d < Dk; ++d) acc += num(kp[d]) * G[d * Dv + e];
+                        dz[e] = acc;
+                    }
+                    if (dk)
+                        for (int d = 0; d < Dk; ++d)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e) acc += G[d * Dv + e] * z[e];
+                            dk[rt * Dk + d] = from_num<T>(num(dk[rt * Dk + d]) + acc);
+                        }
+
+                    // z = u - r
+                    const float* du = dz.data();
+                    std::vector<float> dr(Dv);
+                    for (int e = 0; e < Dv; ++e) dr[e] = -dz[e];
+
+                    // u
+                    if (cfg.has_beta)
+                    {
+                        if (dv)
+                            for (int e = 0; e < Dv; ++e)
+                                dv[rt * Dv + e] = from_num<T>(num(dv[rt * Dv + e]) + beta * du[e]);
+                        if (db)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e) acc += num(vp[e]) * du[e];
+                            db[rt] = from_num<T>(num(db[rt]) + acc);
+                        }
+                    }
+                    else if (dv)
+                    {
+                        for (int e = 0; e < Dv; ++e)
+                            dv[rt * Dv + e] = from_num<T>(num(dv[rt * Dv + e]) + du[e]);
+                    }
+
+                    // r = beta * k^T P
+                    if (cfg.has_beta)
+                    {
+                        std::vector<float> dbk(Dk, 0.f);
+                        for (int d = 0; d < Dk; ++d)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e) acc += P[d * Dv + e] * dr[e];
+                            dbk[d] = acc;
+                        }
+                        if (dk)
+                            for (int d = 0; d < Dk; ++d)
+                                dk[rt * Dk + d] = from_num<T>(num(dk[rt * Dk + d]) + beta * dbk[d]);
+                        if (db)
+                        {
+                            float acc = 0.f;
+                            for (int d = 0; d < Dk; ++d) acc += num(kp[d]) * dbk[d];
+                            db[rt] = from_num<T>(num(db[rt]) + acc);
+                        }
+                        for (int d = 0; d < Dk; ++d)
+                            for (int e = 0; e < Dv; ++e)
+                                dP[d * Dv + e] += beta * num(kp[d]) * dr[e];
+                    }
+
+                    // P = diag(alpha) S_{t-1}
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        float a = cfg.const_alpha ? cfg.alpha_const : (avec ? num(pa[rt * Dk + d]) : as);
+                        float daacc = 0.f;
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            daacc += dP[d * Dv + e] * num(sp[d * Dv + e]);
+                            G[d * Dv + e] = a * dP[d * Dv + e];
+                        }
+                        if (da)
+                        {
+                            if (avec)
+                                da[rt * Dk + d] = from_num<T>(num(da[rt * Dk + d]) + daacc);
+                            else
+                                da[rt] = from_num<T>(num(da[rt]) + daacc);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ------------------- FCDA (MetaModel flow-controlled) ---------------
+        struct fcda_cfg
+        {
+            int B = 1, H = 1, L = 1, Dk = 1, Dv = 1, G = 1;
+        };
+        template <typename T>
+        struct fcda_state
+        {
+            fcda_cfg cfg;
+            TensorN::Tensor<T> states; // [B*H, L, Dk, Dv]
+            fcda_state() : states(std::vector<size_t>{0}) {}
+        };
+
+        inline int group_of(int e, int Dv, int G) { return e * G / Dv; }
+
+        template <typename T>
+        void fcda_fw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<fcda_state<T>>>(*c.cache);
+            const fcda_cfg &cf = st->cfg;
+            const int R = cf.B * cf.H, L = cf.L, Dk = cf.Dk, Dv = cf.Dv, G = cf.G;
+            const T *q = c.in[0]->raw_data();
+            const T *k = c.in[1]->raw_data();
+            const T *v = c.in[2]->raw_data();
+            const T *b = c.in[3]->raw_data();
+            const T *w = c.in[4]->raw_data();
+            const T *al = c.in[5]->raw_data();
+            const T *s = c.in[6]->raw_data();
+            const T *ga = c.in[7]->raw_data();
+            auto &o = *c.out[0];
+            o = TensorN::Tensor<T>({(size_t)cf.B, (size_t)cf.H, (size_t)L, (size_t)Dv});
+            T *po = o.raw_data();
+            st->states = TensorN::Tensor<T>({(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
+            T *stt = st->states.raw_data();
+
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long r = 0; r < R; ++r)
+            {
+                std::vector<float> S(Dk * Dv, 0.f), P(Dk * Dv), pred(Dv), er(Dv), z(Dv);
+                for (int t = 0; t < L; ++t)
+                {
+                    const long long rt = (long long)r * L + t;
+                    for (int i = 0; i < Dk * Dv; ++i) stt[rt * Dk * Dv + i] = from_num<T>(S[i]);
+                    const T *qp = q + rt * Dk, *kp = k + rt * Dk, *bp = b + rt * Dk;
+                    const T *vp = v + rt * Dv, *wp = w + rt * Dv;
+                    const T *ap = al + rt * Dk, *sp = s + rt * G;
+                    float gamma = num(ga[rt]);
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                            P[d * Dv + e] = num(ap[d]) * S[d * Dv + e];
+                    for (int e = 0; e < Dv; ++e) pred[e] = er[e] = 0.f;
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            pred[e] += num(kp[d]) * P[d * Dv + e];
+                            er[e] += num(bp[d]) * P[d * Dv + e];
+                        }
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float u = num(wp[e]) + gamma * num(sp[group_of(e, Dv, G)]) * (num(vp[e]) - pred[e]);
+                        z[e] = u - er[e];
+                    }
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                            S[d * Dv + e] = P[d * Dv + e] + num(kp[d]) * z[e];
+                    T *op = po + rt * Dv;
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float acc = 0.f;
+                        for (int d = 0; d < Dk; ++d) acc += num(qp[d]) * S[d * Dv + e];
+                        op[e] = from_num<T>(acc);
+                    }
+                }
+            }
+        }
+
+        template <typename T>
+        void fcda_bw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<fcda_state<T>>>(*c.cache);
+            const fcda_cfg &cf = st->cfg;
+            const int R = cf.B * cf.H, L = cf.L, Dk = cf.Dk, Dv = cf.Dv, NG = cf.G;
+            const T *q = c.in[0]->raw_data();
+            const T *k = c.in[1]->raw_data();
+            const T *v = c.in[2]->raw_data();
+            const T *b = c.in[3]->raw_data();
+            const T *w = c.in[4]->raw_data();
+            const T *al = c.in[5]->raw_data();
+            const T *s = c.in[6]->raw_data();
+            const T *ga = c.in[7]->raw_data();
+            const T *pdo = c.gout[0]->raw_data();
+            const T *stt = st->states.raw_data();
+
+            T *dq = (c.gin.size() > 0 && c.gin[0]) ? c.gin[0]->raw_data() : nullptr;
+            T *dk = (c.gin.size() > 1 && c.gin[1]) ? c.gin[1]->raw_data() : nullptr;
+            T *dv = (c.gin.size() > 2 && c.gin[2]) ? c.gin[2]->raw_data() : nullptr;
+            T *db = (c.gin.size() > 3 && c.gin[3]) ? c.gin[3]->raw_data() : nullptr;
+            T *dw = (c.gin.size() > 4 && c.gin[4]) ? c.gin[4]->raw_data() : nullptr;
+            T *dal = (c.gin.size() > 5 && c.gin[5]) ? c.gin[5]->raw_data() : nullptr;
+            T *ds = (c.gin.size() > 6 && c.gin[6]) ? c.gin[6]->raw_data() : nullptr;
+            T *dga = (c.gin.size() > 7 && c.gin[7]) ? c.gin[7]->raw_data() : nullptr;
+
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long r = 0; r < R; ++r)
+            {
+                std::vector<float> Adj(Dk * Dv, 0.f), P(Dk * Dv), dP(Dk * Dv);
+                std::vector<float> pred(Dv), er(Dv), z(Dv);
+                for (int t = L - 1; t >= 0; --t)
+                {
+                    const long long rt = (long long)r * L + t;
+                    const T *stp = stt + rt * Dk * Dv;
+                    const T *qp = q + rt * Dk, *kp = k + rt * Dk, *bp = b + rt * Dk;
+                    const T *vp = v + rt * Dv, *wp = w + rt * Dv;
+                    const T *ap = al + rt * Dk;
+                    const T *sp = s + rt * NG;
+                    float gamma = num(ga[rt]);
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                            P[d * Dv + e] = num(ap[d]) * num(stp[d * Dv + e]);
+                    for (int e = 0; e < Dv; ++e) pred[e] = er[e] = 0.f;
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            pred[e] += num(kp[d]) * P[d * Dv + e];
+                            er[e] += num(bp[d]) * P[d * Dv + e];
+                        }
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float u = num(wp[e]) + gamma * num(sp[group_of(e, Dv, NG)]) * (num(vp[e]) - pred[e]);
+                        z[e] = u - er[e];
+                    }
+                    const T *dop = pdo + rt * Dv;
+
+                    // o
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        if (dq)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e)
+                            {
+                                float stv = P[d * Dv + e] + num(kp[d]) * z[e];
+                                acc += stv * num(dop[e]);
+                            }
+                            dq[rt * Dk + d] = from_num<T>(num(dq[rt * Dk + d]) + acc);
+                        }
+                        for (int e = 0; e < Dv; ++e)
+                            Adj[d * Dv + e] += num(qp[d]) * num(dop[e]);
+                    }
+                    // S = P + k⊗z
+                    for (int i = 0; i < Dk * Dv; ++i) dP[i] = Adj[i];
+                    std::vector<float> dz(Dv);
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float acc = 0.f;
+                        for (int d = 0; d < Dk; ++d) acc += num(kp[d]) * Adj[d * Dv + e];
+                        dz[e] = acc;
+                    }
+                    if (dk)
+                        for (int d = 0; d < Dk; ++d)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e) acc += Adj[d * Dv + e] * z[e];
+                            dk[rt * Dk + d] = from_num<T>(num(dk[rt * Dk + d]) + acc);
+                        }
+                    // z = u - er
+                    std::vector<float> du(dz), der(Dv);
+                    for (int e = 0; e < Dv; ++e) der[e] = -dz[e];
+                    // er = b^T P
+                    if (db)
+                        for (int d = 0; d < Dk; ++d)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e) acc += P[d * Dv + e] * der[e];
+                            db[rt * Dk + d] = from_num<T>(num(db[rt * Dk + d]) + acc);
+                        }
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                            dP[d * Dv + e] += num(bp[d]) * der[e];
+
+                    // u = w + gamma*s_g*(v-pred)
+                    if (dw)
+                        for (int e = 0; e < Dv; ++e)
+                            dw[rt * Dv + e] = from_num<T>(num(dw[rt * Dv + e]) + du[e]);
+                    std::vector<float> djs(Dv);
+                    for (int e = 0; e < Dv; ++e)
+                        djs[e] = gamma * num(sp[group_of(e, Dv, NG)]) * du[e];
+                    if (dga)
+                    {
+                        float acc = 0.f;
+                        for (int e = 0; e < Dv; ++e)
+                            acc += num(sp[group_of(e, Dv, NG)]) * (num(vp[e]) - pred[e]) * du[e];
+                        dga[rt] = from_num<T>(num(dga[rt]) + acc);
+                    }
+                    if (ds)
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            int g = group_of(e, Dv, NG);
+                            float cc = gamma * (num(vp[e]) - pred[e]) * du[e];
+                            ds[rt * NG + g] = from_num<T>(num(ds[rt * NG + g]) + cc);
+                        }
+                    if (dv)
+                        for (int e = 0; e < Dv; ++e)
+                            dv[rt * Dv + e] = from_num<T>(num(dv[rt * Dv + e]) + djs[e]);
+                    // pred = k^T P
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        if (dk)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e) acc += P[d * Dv + e] * (-djs[e]);
+                            dk[rt * Dk + d] = from_num<T>(num(dk[rt * Dk + d]) + acc);
+                        }
+                        for (int e = 0; e < Dv; ++e)
+                            dP[d * Dv + e] += num(kp[d]) * (-djs[e]);
+                    }
+                    // P = alpha ⊙ S_{t-1}
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        float daacc = 0.f;
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            daacc += dP[d * Dv + e] * num(stp[d * Dv + e]);
+                            Adj[d * Dv + e] = num(ap[d]) * dP[d * Dv + e];
+                        }
+                        if (dal)
+                            dal[rt * Dk + d] = from_num<T>(num(dal[rt * Dk + d]) + daacc);
+                    }
+                }
+            }
+        }
+    } // namespace gd
+
+    // ------------------------- factories ---------------------------------
+    template <typename T>
+    op<T> make_gla(std::string n, std::string q, std::string k, std::string v,
+                   std::string alpha, std::string o, int B, int H, int L, int Dk, int Dv)
+    {
+        gd::gd_cfg cfg{B, H, L, Dk, Dv, false, false, 1.f};
+        auto st = std::make_shared<gd::gd_state<T>>();
+        st->cfg = cfg;
+        auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v), std::move(alpha)},
+                              {std::move(o)}, &gd::gd_fw<T>, &gd::gd_bw<T>, dtype_t::Float32);
+        op_.cache = st;
+        return op_;
+    }
+
+    // Retention: scalar constant decay gamma applied every step.
+    template <typename T>
+    op<T> make_retention(std::string n, std::string q, std::string k, std::string v,
+                         std::string o, int B, int H, int L, int Dk, int Dv, float gamma = 0.9f)
+    {
+        gd::gd_cfg cfg{B, H, L, Dk, Dv, false, true, gamma};
+        auto st = std::make_shared<gd::gd_state<T>>();
+        st->cfg = cfg;
+        auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v)},
+                              {std::move(o)}, &gd::gd_fw<T>, &gd::gd_bw<T>, dtype_t::Float32);
+        op_.cache = st;
+        return op_;
+    }
+
+    // DeltaNet: S <- S + beta k (v - S^T k)^T
+    template <typename T>
+    op<T> make_deltanet(std::string n, std::string q, std::string k, std::string v,
+                        std::string beta, std::string o, int B, int H, int L, int Dk, int Dv)
+    {
+        gd::gd_cfg cfg{B, H, L, Dk, Dv, true, true, 1.f};
+        auto st = std::make_shared<gd::gd_state<T>>();
+        st->cfg = cfg;
+        auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v), std::move(beta)},
+                              {std::move(o)}, &gd::gd_fw<T>, &gd::gd_bw<T>, dtype_t::Float32);
+        op_.cache = st;
+        return op_;
+    }
+
+    // Gated DeltaNet: scalar alpha, beta scalar.
+    template <typename T>
+    op<T> make_gdn(std::string n, std::string q, std::string k, std::string v,
+                   std::string alpha, std::string beta, std::string o,
+                   int B, int H, int L, int Dk, int Dv)
+    {
+        gd::gd_cfg cfg{B, H, L, Dk, Dv, true, false, 1.f};
+        auto st = std::make_shared<gd::gd_state<T>>();
+        st->cfg = cfg;
+        auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v),
+                                             std::move(alpha), std::move(beta)},
+                              {std::move(o)}, &gd::gd_fw<T>, &gd::gd_bw<T>, dtype_t::Float32);
+        op_.cache = st;
+        return op_;
+    }
+
+    // Kimi Delta Attention: per-channel alpha (diag decay), beta scalar.
+    template <typename T>
+    op<T> make_kda(std::string n, std::string q, std::string k, std::string v,
+                   std::string alpha, std::string beta, std::string o,
+                   int B, int H, int L, int Dk, int Dv)
+    {
+        return make_gdn<T>(std::move(n), std::move(q), std::move(k), std::move(v),
+                           std::move(alpha), std::move(beta), std::move(o), B, H, L, Dk, Dv);
+    }
+
+    // FCDA (MetaModel): inputs q,k,v,b,w,alpha,s,gamma -> o
+    template <typename T>
+    op<T> make_fcda(std::string n, std::string q, std::string k, std::string v,
+                    std::string b, std::string w, std::string alpha, std::string s,
+                    std::string gamma, std::string o,
+                    int B, int H, int L, int Dk, int Dv, int G = 1)
+    {
+        auto st = std::make_shared<gd::fcda_state<T>>();
+        st->cfg = gd::fcda_cfg{B, H, L, Dk, Dv, G};
+        auto op_ = make_op<T>(std::move(n),
+                              {std::move(q), std::move(k), std::move(v), std::move(b),
+                               std::move(w), std::move(alpha), std::move(s), std::move(gamma)},
+                              {std::move(o)}, &gd::fcda_fw<T>, &gd::fcda_bw<T>, dtype_t::Float32);
+        op_.cache = st;
+        return op_;
+    }
+
+} // namespace Tape
+#endif // __TAPE_OPS_DELTA_H__

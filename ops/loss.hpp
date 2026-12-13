@@ -1,0 +1,471 @@
+#ifndef __TAPE_OPS_LOSS_H__
+#define __TAPE_OPS_LOSS_H__
+// Losses with analytically fused gradients:
+//   cross_entropy : out {loss(1), dlogits(N,V)}; dlogits = (softmax − onehot)/N
+//   mse           : mean((p−t)²)
+//   kl            : beta·Σ(1 + lv − mu² − e^{lv})
+//   balance       : MoE/MoA load-balancing auxiliary loss (MetaModel op_balance)
+#include "ops.hpp"
+#ifndef TAPE_HAS_OPENBLAS
+#if __has_include(<openblas/cblas.h>)
+#include <openblas/cblas.h>
+#define TAPE_HAS_OPENBLAS 1
+#elif __has_include(<cblas.h>)
+#include <cblas.h>
+#define TAPE_HAS_OPENBLAS 1
+#else
+#define TAPE_HAS_OPENBLAS 0
+#endif
+#endif
+
+namespace Tape
+{
+    namespace loss
+    {
+        template <typename T>
+        void ce_fw(ExecContext<T> &c)
+        {
+            auto &logits = *c.in[0];
+            auto tgt = std::any_cast<std::vector<int64_t>>(*c.cache);
+            const size_t N = logits.shape()[0], V = logits.shape()[1];
+            if (tgt.size() != N) tape_fail("cross_entropy: target count mismatch");
+            auto &L = *c.out[0];
+            auto &d = *c.out[1];
+            L = TensorN::Tensor<T>({1});
+            d = TensorN::Tensor<T>({N, V});
+            const T *p = logits.raw_data();
+            T *dp = d.raw_data();
+            float total = 0.f;
+            for (size_t r = 0; r < N; ++r)
+            {
+                const T *row = p + r * V;
+                float mx = -std::numeric_limits<float>::infinity();
+                for (size_t i = 0; i < V; ++i) mx = std::max(mx, num(row[i]));
+                float sum = 0.f;
+                for (size_t i = 0; i < V; ++i) sum += std::exp(num(row[i]) - mx);
+                float lse = mx + std::log(sum);
+                int64_t t = tgt[r];
+                total += lse - num(row[t]);
+                float inv = 1.f / (float)sum;
+                for (size_t i = 0; i < V; ++i)
+                {
+                    float prob = std::exp(num(row[i]) - lse);
+                    float g = prob;
+                    if ((int64_t)i == t) g -= 1.f;
+                    dp[r * V + i] = from_num<T>(g / (float)N);
+                }
+                (void)inv;
+            }
+            L[0] = from_num<T>(total / (float)N);
+        }
+        template <typename T>
+        void ce_bw(ExecContext<T> &c)
+        {
+            if (c.gin.empty() || !c.gin[0]) return;
+            const float ls = c.bcfg ? c.bcfg->ce_scale : 1.f;
+            float g = num(c.gout[0]->raw_data()[0]) * ls;
+            auto &d = *c.out[1];
+            T *dx = c.gin[0]->raw_data();
+            const T *dp = d.raw_data();
+            const long long n = (long long)d.size();
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long i = 0; i < n; ++i)
+                dx[i] = from_num<T>(num(dx[i]) + g * num(dp[i]));
+        }
+
+        template <typename T>
+        void mse_fw(ExecContext<T> &c)
+        {
+            auto &p = *c.in[0];
+            auto &t = *c.in[1];
+            auto &L = *c.out[0];
+            L = TensorN::Tensor<T>({1});
+            const T *pp = p.raw_data();
+            const T *pt = t.raw_data();
+            const size_t n = p.size();
+            float acc = 0.f;
+            for (size_t i = 0; i < n; ++i)
+            {
+                float d = num(pp[i]) - num(pt[i]);
+                acc += d * d;
+            }
+            L[0] = from_num<T>(acc / (float)n);
+        }
+        template <typename T>
+        void mse_bw(ExecContext<T> &c)
+        {
+            float g = num(c.gout[0]->raw_data()[0]);
+            auto &p = *c.in[0];
+            auto &t = *c.in[1];
+            const T *pp = p.raw_data();
+            const T *pt = t.raw_data();
+            const size_t n = p.size();
+            float k = 2.f * g / (float)n;
+            if (c.gin.size() > 0 && c.gin[0])
+            {
+                T *dp = c.gin[0]->raw_data();
+                for (size_t i = 0; i < n; ++i)
+                    dp[i] = from_num<T>(num(dp[i]) + k * (num(pp[i]) - num(pt[i])));
+            }
+            if (c.gin.size() > 1 && c.gin[1])
+            {
+                T *dt = c.gin[1]->raw_data();
+                for (size_t i = 0; i < n; ++i)
+                    dt[i] = from_num<T>(num(dt[i]) - k * (num(pp[i]) - num(pt[i])));
+            }
+        }
+
+        template <typename T>
+        void kl_fw(ExecContext<T> &c)
+        {
+            auto &mu = *c.in[0];
+            auto &lv = *c.in[1];
+            float beta = std::any_cast<float>(*c.cache);
+            auto &L = *c.out[0];
+            L = TensorN::Tensor<T>({1});
+            const T *pm = mu.raw_data();
+            const T *pl = lv.raw_data();
+            double acc = 0.0;
+            const size_t n = mu.size();
+            for (size_t i = 0; i < n; ++i)
+                acc += 1.0 + num(pl[i]) - num(pm[i]) * num(pm[i]) - std::exp(num(pl[i]));
+            L[0] = from_num<T>((float)(beta * acc));
+        }
+        template <typename T>
+        void kl_bw(ExecContext<T> &c)
+        {
+            float g = num(c.gout[0]->raw_data()[0]);
+            float beta = std::any_cast<float>(*c.cache);
+            auto &mu = *c.in[0];
+            auto &lv = *c.in[1];
+            const T *pm = mu.raw_data();
+            const T *pl = lv.raw_data();
+            const size_t n = mu.size();
+            if (c.gin.size() > 0 && c.gin[0])
+            {
+                T *dm = c.gin[0]->raw_data();
+                for (size_t i = 0; i < n; ++i)
+                    dm[i] = from_num<T>(num(dm[i]) - 2.f * beta * g * num(pm[i]));
+            }
+            if (c.gin.size() > 1 && c.gin[1])
+            {
+                T *dl = c.gin[1]->raw_data();
+                for (size_t i = 0; i < n; ++i)
+                    dl[i] = from_num<T>(num(dl[i]) + beta * g * (1.f - std::exp(num(pl[i]))));
+            }
+        }
+
+        struct balance_cfg
+        {
+            std::vector<float> f;
+            float coef = 1.f;
+        };
+
+        template <typename T>
+        void balance_fw(ExecContext<T> &c)
+        {
+            auto &s = *c.in[0];
+            auto cfg = std::any_cast<balance_cfg>(*c.cache);
+            const size_t N = s.shape()[0], G = s.shape()[1];
+            auto &L = *c.out[0];
+            L = TensorN::Tensor<T>({1});
+            const T *p = s.raw_data();
+            double acc = 0.0;
+            for (size_t g = 0; g < G; ++g)
+            {
+                double colsum = 0.0;
+                for (size_t n = 0; n < N; ++n) colsum += num(p[n * G + g]);
+                acc += (double)cfg.f[g] * colsum;
+            }
+            L[0] = from_num<T>((float)(cfg.coef * (double)G / (double)N * acc));
+        }
+        template <typename T>
+        void balance_bw(ExecContext<T> &c)
+        {
+            if (c.gin.empty() || !c.gin[0]) return;
+            auto cfg = std::any_cast<balance_cfg>(*c.cache);
+            float g = num(c.gout[0]->raw_data()[0]) * (c.bcfg ? c.bcfg->aux_scale : 1.f);
+            auto &s = *c.in[0];
+            const size_t N = s.shape()[0], G = s.shape()[1];
+            T *ds = c.gin[0]->raw_data();
+            float k = g * cfg.coef * (float)G / (float)N;
+            for (size_t n = 0; n < N; ++n)
+                for (size_t j = 0; j < G; ++j)
+                    ds[n * G + j] = from_num<T>(num(ds[n * G + j]) + k * cfg.f[j]);
+        }
+        // ---------------- chunked cross-entropy head ----------------------
+        // V-tiled CE: logits are never materialised; the forward keeps only
+        // per-row (max, sum) and the target logit, the backward recomputes each
+        // tile and accumulates dHidden / dWeight directly.
+        struct ce_head_cfg
+        {
+            std::vector<int64_t> tgt;
+            int chunk = 4096;
+        };
+        template <typename T>
+        struct ce_head_state
+        {
+            ce_head_cfg cfg;
+            std::vector<float> lse;
+            // Materialised logits for the BLAS path (V*N <= 8M entries).
+            std::vector<float> logits, work;
+        };
+
+        template <typename T>
+        void ce_head_fw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<ce_head_state<T>>>(*c.cache);
+            auto &hid = *c.in[0];
+            auto &W = *c.in[1];
+            if (hid.shape().size() != 2 || W.shape().size() != 2 ||
+                hid.shape()[1] != W.shape()[1])
+                tape_fail("ce_head: expected hidden[N,D] and W[V,D]");
+            const size_t N = hid.shape()[0], D = hid.shape()[1], V = W.shape()[0];
+            auto &L = *c.out[0];
+            L = TensorN::Tensor<T>({1});
+            if (st->cfg.tgt.size() != N)
+                tape_fail("ce_head: target count mismatch");
+            const T *h = hid.raw_data();
+            const T *w = W.raw_data();
+
+            // Fast path: materialise the V tile (small enough at typical
+            // vocabularies) so the whole logits matrix is one BLAS call.
+            if constexpr (std::is_same_v<T, float>)
+            {
+#if TAPE_HAS_OPENBLAS
+                if (omp_ok() && N * V <= (size_t)8 * 1024 * 1024)
+                {
+                    st->logits.resize(N * V);
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                                (int)N, (int)V, (int)D, 1.f, h, (int)D, w, (int)D,
+                                0.f, st->logits.data(), (int)V);
+                    st->lse.resize(N);
+                    double total = 0.0;
+                    const float *lg = st->logits.data();
+#pragma omp parallel for if (omp_ok()) schedule(static) reduction(+ : total)
+                    for (long long r = 0; r < (long long)N; ++r)
+                    {
+                        const float *row = lg + (size_t)r * V;
+                        float mx = -1e38f;
+                        for (size_t v = 0; v < V; ++v) mx = std::max(mx, row[v]);
+                        float s = 0.f;
+                        for (size_t v = 0; v < V; ++v) s += std::exp(row[v] - mx);
+                        const float lse = mx + std::log(s);
+                        st->lse[(size_t)r] = lse;
+                        total += (double)lse - (double)row[st->cfg.tgt[(size_t)r]];
+                    }
+                    L[0] = from_num<T>((float)(total / (double)N));
+                    return;
+                }
+#endif
+            }
+
+            const size_t chunk = (size_t)std::max(1, std::min((int)V, st->cfg.chunk));
+            std::vector<float> mx(N, -1e38f), sum(N, 0.f), tl(N, 0.f);
+            std::vector<float> tile(N * chunk);
+            for (size_t v0 = 0; v0 < V; v0 += chunk)
+            {
+                const size_t vs = std::min(chunk, V - v0);
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                for (long long r = 0; r < (long long)N; ++r)
+                {
+                    const T *hr = h + (size_t)r * D;
+                    float *tr = tile.data() + (size_t)r * chunk;
+                    float rmax = -1e38f;
+                    for (size_t j = 0; j < vs; ++j)
+                    {
+                        const T *wr = w + (v0 + j) * D;
+                        float acc = 0.f;
+#pragma omp simd reduction(+ : acc)
+                        for (size_t d = 0; d < D; ++d) acc += num(hr[d]) * num(wr[d]);
+                        tr[j] = acc;
+                        if (acc > rmax) rmax = acc;
+                    }
+                    const float nm = std::max(mx[(size_t)r], rmax);
+                    float s = sum[(size_t)r] * std::exp(mx[(size_t)r] - nm);
+#pragma omp simd reduction(+ : s)
+                    for (size_t j = 0; j < vs; ++j) s += std::exp(tr[j] - nm);
+                    mx[(size_t)r] = nm;
+                    sum[(size_t)r] = s;
+                    const int64_t t = st->cfg.tgt[(size_t)r];
+                    if (t >= (int64_t)v0 && t < (int64_t)(v0 + vs))
+                        tl[(size_t)r] = tr[(size_t)(t - (int64_t)v0)];
+                }
+            }
+            double total = 0.0;
+            st->lse.resize(N);
+            for (size_t r = 0; r < N; ++r)
+            {
+                st->lse[r] = mx[r] + std::log(sum[r]);
+                total += (double)st->lse[r] - tl[r];
+            }
+            L[0] = from_num<T>((float)(total / (double)N));
+        }
+
+        template <typename T>
+        void ce_head_bw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<ce_head_state<T>>>(*c.cache);
+            auto &hid = *c.in[0];
+            auto &W = *c.in[1];
+            if (hid.shape().size() != 2 || W.shape().size() != 2 ||
+                hid.shape()[1] != W.shape()[1])
+                tape_fail("ce_head: expected hidden[N,D] and W[V,D]");
+            const size_t N = hid.shape()[0], D = hid.shape()[1], V = W.shape()[0];
+            const float scale = num(c.gout[0]->raw_data()[0]) *
+                                (c.bcfg ? c.bcfg->ce_scale : 1.f) / (float)N;
+            T *dH = (c.gin.size() > 0 && c.gin[0]) ? c.gin[0]->raw_data() : nullptr;
+            T *dW = (c.gin.size() > 1 && c.gin[1]) ? c.gin[1]->raw_data() : nullptr;
+            const T *h = hid.raw_data();
+            const T *w = W.raw_data();
+
+            if constexpr (std::is_same_v<T, float>)
+            {
+#if TAPE_HAS_OPENBLAS
+                if (omp_ok() && N * V <= (size_t)8 * 1024 * 1024 &&
+                    st->logits.size() == N * V)
+                {
+                    st->work.resize(N * V);
+                    float *p = st->work.data();
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                    for (long long r = 0; r < (long long)N; ++r)
+                    {
+                        const float *row = st->logits.data() + (size_t)r * V;
+                        float *pr = p + (size_t)r * V;
+                        const float lse = st->lse[(size_t)r];
+                        const int64_t t = st->cfg.tgt[(size_t)r];
+                        for (size_t v = 0; v < V; ++v)
+                            pr[v] = std::exp(row[v] - lse) * scale;
+                        pr[t] -= scale;
+                    }
+                    if (dH)
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                    (int)N, (int)D, (int)V, 1.f, p, (int)V, w, (int)D,
+                                    1.f, dH, (int)D);
+                    if (dW)
+                        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                                    (int)V, (int)D, (int)N, 1.f, p, (int)V, h, (int)D,
+                                    1.f, dW, (int)D);
+                    return;
+                }
+#endif
+            }
+
+            const size_t chunk = (size_t)std::max(1, std::min((int)V, st->cfg.chunk));
+            std::vector<float> tile(N * chunk), p(N * chunk);
+            for (size_t v0 = 0; v0 < V; v0 += chunk)
+            {
+                const size_t vs = std::min(chunk, V - v0);
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                for (long long r = 0; r < (long long)N; ++r)
+                {
+                    const T *hr = h + (size_t)r * D;
+                    float *tr = tile.data() + (size_t)r * chunk;
+                    for (size_t j = 0; j < vs; ++j)
+                    {
+                        const T *wr = w + (v0 + j) * D;
+                        float acc = 0.f;
+#pragma omp simd reduction(+ : acc)
+                        for (size_t d = 0; d < D; ++d) acc += num(hr[d]) * num(wr[d]);
+                        tr[j] = acc;
+                    }
+                    const float lse = st->lse[(size_t)r];
+                    const int64_t t = st->cfg.tgt[(size_t)r];
+                    float *pr = p.data() + (size_t)r * chunk;
+                    for (size_t j = 0; j < vs; ++j)
+                    {
+                        float pv = std::exp(tr[j] - lse);
+                        if (t == (int64_t)(v0 + j)) pv -= 1.f;
+                        pr[j] = pv * scale;
+                    }
+                }
+                if (dH)
+                {
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                    for (long long r = 0; r < (long long)N; ++r)
+                    {
+                        T *dhr = dH + (size_t)r * D;
+                        const float *pr = p.data() + (size_t)r * chunk;
+                        for (size_t j = 0; j < vs; ++j)
+                        {
+                            const float pv = pr[j];
+                            if (pv == 0.f) continue;
+                            const T *wr = w + (v0 + j) * D;
+#pragma omp simd
+                            for (size_t d = 0; d < D; ++d)
+                                dhr[d] = from_num<T>(num(dhr[d]) + pv * num(wr[d]));
+                        }
+                    }
+                }
+                if (dW)
+                {
+                    // Each vocabulary row owns a disjoint dW slice: parallel
+                    // over the row, accumulate the batch in the inner loop.
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                    for (long long j = 0; j < (long long)vs; ++j)
+                    {
+                        T *dwr = dW + (v0 + (size_t)j) * D;
+                        for (size_t r = 0; r < N; ++r)
+                        {
+                            const float pv = p[r * chunk + (size_t)j];
+                            if (pv == 0.f) continue;
+                            const T *hr = h + r * D;
+#pragma omp simd
+                            for (size_t d = 0; d < D; ++d)
+                                dwr[d] = from_num<T>(num(dwr[d]) + pv * num(hr[d]));
+                        }
+                    }
+                }
+            }
+        }
+    } // namespace loss
+
+    template <typename T>
+    op<T> make_cross_entropy(std::string n, std::string logits, std::string lossy,
+                             std::string dlogits, std::vector<int64_t> targets)
+    {
+        auto o = make_op<T>(std::move(n), {std::move(logits)}, {std::move(lossy), std::move(dlogits)},
+                            &loss::ce_fw<T>, &loss::ce_bw<T>, dtype_t::Float32);
+        o.cache = std::move(targets);
+        o.kind = "cross_entropy";
+        return o;
+    }
+    template <typename T>
+    op<T> make_ce_head(std::string n, std::string hidden, std::string w, std::string lossy,
+                       std::vector<int64_t> targets, int chunk = 4096)
+    {
+        auto st = std::make_shared<loss::ce_head_state<T>>();
+        st->cfg.tgt = std::move(targets);
+        st->cfg.chunk = chunk;
+        auto o = make_op<T>(std::move(n), {std::move(hidden), std::move(w)}, {std::move(lossy)},
+                            &loss::ce_head_fw<T>, &loss::ce_head_bw<T>, dtype_t::Float32);
+        o.kind = "ce_head";
+        o.cache = std::move(st);
+        return o;
+    }
+    template <typename T>
+    op<T> make_mse(std::string n, std::string pred, std::string target, std::string lossy)
+    {
+        return make_op<T>(std::move(n), {std::move(pred), std::move(target)}, {std::move(lossy)},
+                          &loss::mse_fw<T>, &loss::mse_bw<T>, dtype_t::Float32);
+    }
+    template <typename T>
+    op<T> make_kl(std::string n, std::string mu, std::string lv, std::string lossy, float beta = 1.f)
+    {
+        auto o = make_op<T>(std::move(n), {std::move(mu), std::move(lv)}, {std::move(lossy)},
+                            &loss::kl_fw<T>, &loss::kl_bw<T>, dtype_t::Float32);
+        o.cache = beta;
+        return o;
+    }
+    template <typename T>
+    op<T> make_balance(std::string n, std::string scores, std::string lossy,
+                       std::vector<float> f, float coef)
+    {
+        auto o = make_op<T>(std::move(n), {std::move(scores)}, {std::move(lossy)},
+                            &loss::balance_fw<T>, &loss::balance_bw<T>, dtype_t::Float32);
+        o.cache = loss::balance_cfg{std::move(f), coef};
+        return o;
+    }
+
+} // namespace Tape
+#endif // __TAPE_OPS_LOSS_H__
