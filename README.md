@@ -11,197 +11,27 @@ OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加�
 ## 架构
 
 ```text
-                  TAPE COMPUTATION ENGINE
-        C++26 | TensorN | Automatic Differentiation
-+----------------------------------------------------------+
-|                   1. USER INTERFACE                      |
-|                                                          |
-|  +-------------+  +-------------+  +------------------+  |
-|  | Tape<T>     |  | Var<T>      |  | TensorN          |  |
-|  | Model API   |  | Variables   |  | Tensor Objects   |  |
-|  +------+------+  +------+------+  +--------+---------+  |
-|         |                |                   |            |
-|         +----------------+-------------------+            |
-|                          |                               |
-|              Flow DSL / Static Graph / Model             |
-+--------------------------+-------------------------------+
-                           |
-                           v
-+----------------------------------------------------------+
-|                2. COMPUTATION GRAPH CORE                 |
-|                                                          |
-|  +----------------+  +----------------+  +-------------+ |
-|  | Tensor Store   |  | Operator Store |  | Grad Store  | |
-|  |                |  |                |  |             | |
-|  | Tensor Data    |  | Op Descriptors |  | Grad Buffers| |
-|  +----------------+  +----------------+  +-------------+ |
-|                                                          |
-|                 ExecContext                              |
-|         Shape / Dtype / Precision / Runtime              |
-|                                                          |
-|              Zero-copy Operator Descriptors             |
-+--------------------------+-------------------------------+
-                           |
-                           v
-+----------------------------------------------------------+
-|                 3. EXECUTION CONTROLLER                  |
-|                                                          |
-|                  Execution Policy                        |
-|                          |                               |
-|          +---------------+---------------+               |
-|          |               |               |               |
-|          v               v               v               |
-|    +-----------+   +------------+   +------------+       |
-|    |   EAGER   |   |   ASYNC    |   |   HYBRID   |       |
-|    +-----------+   +------------+   +------------+       |
-|    | Sequential|   | DAG-based  |   | CPU + CUDA |       |
-|    | Execution |   | Scheduling |   | Scheduling |       |
-|    +-----------+   +------------+   +------------+       |
-|                          |                               |
-|                 Persistent Worker Pool                   |
-|                 Dependency-aware Dispatch               |
-+--------------------------+-------------------------------+
-                           |
-                           v
-+----------------------------------------------------------+
-|                  4. OPERATOR DISPATCH                    |
-|                                                          |
-|  +----------------+  +----------------+  +-------------+ |
-|  | Tensor Ops     |  | Neural Ops     |  | Loss Ops    | |
-|  +----------------+  +----------------+  +-------------+ |
-|  | Elementwise    |  | Embedding      |  | CrossEntropy| |
-|  | MatMul         |  | Normalization  |  | Reduction   | |
-|  | Softmax        |  | RoPE           |  | Chunked CE  | |
-|  | Attention      |  | MoE            |  |             | |
-|  +----------------+  +----------------+  +-------------+ |
-|                                                          |
-|  +----------------------------------------------------+  |
-|  |       Sparse / Sequence Modeling Operators         |  |
-|  |                                                    |  |
-|  |  GLA | Retention | GDN | KDA | FCDA | DeltaNet     |  |
-|  +----------------------------------------------------+  |
-|                                                          |
-|                 Operator Execution Contract              |
-+--------------------------+-------------------------------+
-                           |
-                           v
-+----------------------------------------------------------+
-|                    5. COMPUTE BACKENDS                   |
-|                                                          |
-|           +-------------------+                          |
-|           | Backend Dispatcher|                          |
-|           +---------+---------+                          |
-|                     |                                    |
-|          +----------+-----------+                        |
-|          |                      |                        |
-|          v                      v                        |
-|  +----------------+    +----------------------+          |
-|  |   CPU Backend  |    |    CUDA Backend      |          |
-|  +----------------+    +----------------------+          |
-|  | OpenMP         |    | CUDA Driver API       |          |
-|  | SIMD           |    | NVRTC                 |          |
-|  | Host Kernels   |    | cuBLAS                |          |
-|  +----------------+    +----------------------+          |
-|                                 |                        |
-|                      +----------v-----------+            |
-|                      | Device Memory Manager |            |
-|                      +-----------------------+            |
-|                      | Lazy Device Mirrors   |            |
-|                      | Async CUDA Streams    |            |
-|                      | H2D / D2H Sync         |            |
-|                      +-----------------------+            |
-+--------------------------+-------------------------------+
-                           |
-                           v
-+----------------------------------------------------------+
-|                  6. FORWARD COMPUTATION                  |
-|                                                          |
-|    Input -> Embedding -> Transformer / MoE -> Output      |
-|                                                          |
-|             Intermediate Activations                     |
-|             Computation Results                          |
-+--------------------------+-------------------------------+
-                           |
-                           v
-+----------------------------------------------------------+
-|                     7. LOSS COMPUTATION                  |
-|                                                          |
-|             Prediction + Target                          |
-|                     |                                    |
-|                     v                                    |
-|              +--------------+                            |
-|              | Loss Function|                            |
-|              +--------------+                            |
-|                     |                                    |
-|                     v                                    |
-|                Scalar Loss                                |
-+--------------------------+-------------------------------+
-                           |
-                           v
-+----------------------------------------------------------+
-|                  8. BACKWARD PROPAGATION                 |
-|                                                          |
-|              Reverse Computation Graph                   |
-|                          |                               |
-|                          v                               |
-|               Operator Backward Kernels                  |
-|                          |                               |
-|                          v                               |
-|                 Gradient Accumulation                    |
-|                          |                               |
-|                          v                               |
-|                   Gradient Buffers                       |
-+--------------------------+-------------------------------+
-                           |
-                           v
-+----------------------------------------------------------+
-|                    9. OPTIMIZER                           |
-|                                                          |
-|  +------------------+   +-----------------------------+  |
-|  | AdamW / SGD      |   | FP32 Master Parameters      |  |
-|  | Optimizer States |   | FP32 Gradients              |  |
-|  +------------------+   +-----------------------------+  |
-|                                                          |
-|                  Parameter Update                        |
-+--------------------------+-------------------------------+
-                           |
-                           |
-                           +----------------------+
-                                                  |
-                                                  v
-                                    +-------------------------+
-                                    |   NEXT TRAINING STEP    |
-                                    |                         |
-                                    |   Updated Parameters    |
-                                    |           |             |
-                                    |           +-----> FORWARD
-                                    +-------------------------+
++-------------------+       +-------------------+       +-------------------+
+|  OPERATOR SYSTEM  |       | EXECUTION SYSTEM  |       |  PRECISION SYSTEM |
++-------------------+       +-------------------+       +-------------------+
+|                   |       |                   |       |                   |
+| MatMul            |       | Eager             |       | BF16 Compute      |
+| Attention         |       | Async DAG         |       | FP32 Master       |
+| MoE               |       | Worker Pool       |       | FP32 Gradients    |
+| Normalization     |       | Hybrid            |       | Optimizer States  |
+| Gated Delta       |       | Dependency Graph  |       |                   |
+| CrossEntropy      |       |                   |       |                   |
++-------------------+       +-------------------+       +-------------------+
 
 
-+----------------------------------------------------------+
-|                 10. MODEL PERSISTENCE                    |
-|                                                          |
-|  Tape::model::capture()                                  |
-|           |                                              |
-|           v                                              |
-|  Tape::model::save() / load()                            |
-|           |                                              |
-|           v                                              |
-|  +-------------------+   +----------------------------+  |
-|  | Safetensors       |   | PyTorch state_dict         |  |
-|  | Parameter Manifest|   | Interoperability           |  |
-|  +-------------------+   +----------------------------+  |
-+----------------------------------------------------------+
-
-
-+----------------------------------------------------------+
-|                   PRECISION MODEL                        |
-|                                                          |
-|       BF16 Compute  <---->  FP32 Master Weights           |
-|                              FP32 Gradients               |
-|                                                          |
-|       Shared Tensor / Operator Semantics                  |
-+----------------------------------------------------------+
++-------------------+       +-------------------+
+|   CPU BACKEND     |       |   CUDA BACKEND    |
++-------------------+       +-------------------+
+| OpenMP            |       | CUDA Driver API   |
+| SIMD              |       | NVRTC             |
+| Host Kernels      |       | cuBLAS            |
+| TensorN           |       | Lazy Device Mirror|
++-------------------+       +-------------------+
 ```
 
 ## 亮点
