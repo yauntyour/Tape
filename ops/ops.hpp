@@ -290,7 +290,9 @@ namespace Tape
 #include "attention.hpp"
 #include "delta.hpp"
 #include "moe.hpp"
+#include "moa.hpp"
 #include "reduction.hpp"
+#include "route.hpp"
 
 // Native CUDA backend (dynamic driver/NVRTC/cuBLAS; no CUDA headers needed).
 #include "cuda.hpp"

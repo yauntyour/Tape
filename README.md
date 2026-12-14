@@ -25,7 +25,11 @@ OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加�
 | 梯度复用 | 按 name+shape 复用梯度内存；`clear_ops()` 重置命名计数，重建图时自动复用 |
 | 分块 CE | `ce_head` 按词表分块，前向不物化 logits，反向重算 tile 并直接累加 dH/dW |
 | MoE | 稳定 top-k 路由、`stack` 专家权重、`grouped_linear` 分组 GEMM、`scatter` 回写 |
-| 线性注意力 | GLA / Retention / DeltaNet / GDN / KDA 统一 gated-delta 递推 + 反向伴随；FCDA 流控变体 |
+| 模块组合 | `Tape::Scope` / `merge()`：模块各自是子 Tape（共享同一张图、可独立开发单测），算子按构建顺序并入同一 op 列表 → 一次 `forward()`/`backward()`/优化器 |
+| MoA | 两阶段 token 级 SwiGLU 专家混合：up 路由 → 混合 → down 路由（携带 up logits 残差）→ 混合；解析梯度，两个平衡项融合为一个 aux 标量 |
+| 线性注意力 | GLA / Retention / DeltaNet / GDN / KDA 统一 gated-delta 递推 + 反向伴随；FCDA 流控变体；分头 ELU+1 分块前缀变体 |
+| FCDA 支撑 | `fcda_erase`（平行于键的擦除方向 + 写入增益截顶）、`heads_split`/`heads_merge`（位置主序 ↔ 头主序）、`unit_norm_heads`（逐头单位化键）、`expand_heads`（逐 token 门 → 逐头） |
+| 层间路由 | `summary` / `take_col` / `row_scale` / `scalar_scale` / `router_balance`：序列级路由评分、门控与均衡损失原语 |
 | 原生 CUDA | 运行时 NVRTC 编译；驱动 API + cuBLAS；设备镜像懒同步；BF16 语义与 CPU autocast 完全一致 |
 | 自描述模型包 | `Tape::model::capture/save/load`：参数 manifest + 层拓扑 + 属性；加载时自动分配参数并重建图 |
 | 工具集与 I/O | `Tape::util`（随机/设备/范数/CLI）+ `Tape::io` safetensors（复用 TensorN/core/HF，内置 single-header json.hpp） |
@@ -281,11 +285,15 @@ ops/
   norm.hpp softmax.hpp   # LayerNorm / RMSNorm / softmax / log_softmax / topk
   loss.hpp               # CE / MSE / KL / balance + 分块 ce_head
   embedding.hpp rope.hpp # embedding/gather/scatter、RoPE
-  attention.hpp delta.hpp# 因果 MHA、线性注意力族、FCDA
-  moe.hpp reduction.hpp  # MoE dispatch/stack/grouped_linear、归约/argmax
+  attention.hpp          # 因果 MHA、线性注意力族（含分头 ELU+1 分块前缀）、头主序重排/单位化、FCDA
+  delta.hpp              # GLA / Retention / DeltaNet / GDN / KDA / FCDA 递推 + 伴随、FCDA 擦除门
+  moe.hpp                # MoE dispatch/stack/grouped_linear
+  moa.hpp                # 两阶段 MoA（SwiGLU 专家混合 + 双平衡项 aux）
+  route.hpp              # 层间路由原语：summary/take_col/row_scale/scalar_scale/router_balance
+  reduction.hpp          # 归约/argmax
   cuda.hpp               # 原生 CUDA 后端（NVRTC + Driver + cuBLAS）
 TensorN/                 # TensorN 子模块（tensor/operations/BLAS/HF + json.hpp + cnpy）
-tests/                   # 8 组算子/优化器测试 + CUDA 对齐测试 + 运行脚本
+tests/                   # 9 组算子/优化器测试 + CUDA 对齐测试 + 运行脚本
 tools/                   # 基准与绘图脚本
 example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 架构图/基准图
 docs/                    # 设计指南、CUDA 后端、基准报告
@@ -293,8 +301,12 @@ docs/                    # 设计指南、CUDA 后端、基准报告
 
 ## 验证
 
-- 8 组算子/精度/优化器/MoE/权重版本测试：基础算子、扩展算子、BF16 门控、
-  GLA/GDN/KDA/FCDA、flow/ranges、优化器/CE/autocast、MoE 组合、权重缓存版本化。
+- 9 组算子/精度/优化器/MoE/MoA/权重版本测试：基础算子、扩展算子、BF16 门控、
+  GLA/GDN/KDA/FCDA、flow/ranges、优化器/CE/autocast、MoE 组合、权重缓存版本化，
+  以及 MoA（对独立 host 参考实现的前向语义 + 梯度）、分头 ELU+1 线性注意力
+  （梯度、因果性、Dk=1 时与精确前缀注意力一致）、路由原语（summary/take_col/
+  row_scale/scalar_scale/router_balance 的数值与梯度）、FCDA（首 token 闭式解、
+  八路输入梯度、因果性、擦除不变量 `b·κ = β‖κ‖²/(‖κ‖+ε)`）、头主序重排与逐头单位化。
 - 自描述模型包：capture/save/load、参数自动分配、loss/梯度一致、targets 覆盖。
 - 工具集与 I/O：随机/设备/范数/CLI、`num_params`、safetensors 写入→读回逐元素一致。
 - PyTorch 互操作：C++ 训练的精简 GPT 导出 safetensors，PyTorch `strict=True`

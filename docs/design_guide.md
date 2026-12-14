@@ -220,6 +220,27 @@ cross-entropy 的前向和反向语义。示例与运行命令见
 
 详见 [工具集与权重 I/O](utilities.md)。
 
+### 4.8 模块化：子 Tape、命名域与图合并
+
+模型可以拆成多个**模块 Tape**：每个模块在共享图上拿到一个命名域，构建自己的子图，
+算子按构建顺序并入同一份 `ops`/`order` —— 组合出来的模型在运行期就是**一个 Tape**
+（一次 `forward()`、一次 `backward()`、一个 `Optimizer`），中间张量名带模块前缀，
+排查时能直接看出是哪一层哪一块产生的。
+
+```cpp
+TVar moa_block(Tape<float> &t, TVar x) {          // 一个模块
+    Tape<float>::Scope sc(t, "layers.0.moa");     // 命名域（RAII）
+    auto h = x | flow::linear("...") | ...;       // 名字形如 layers.0.moa/lin#42
+    return h;
+}
+Tape<float> sub = t.sub();                        // 同一张图的另一个句柄
+```
+
+需要先独立开发、单测、再拼进模型的模块，可以建在自己的 `Tape` 上，用
+`merge(other, prefix, bind)` 折叠进来：算子按插入序重放，参数按值复制并保持参数
+身份，激活重新分配，`bind` 把模块输入接到目标图里已有的张量上，返回「源名 → 新名」
+映射。`tests/test9.cpp` 验证了三种建法（扁平 / 命名域 / merge）的数值与梯度逐位一致。
+
 ---
 
 ## 5. 执行与调度
@@ -378,6 +399,48 @@ auto out = flow::scatter(yg, gate, src_row, N);     // [N, O]
 - `grouped_linear` 按 expert 做 padded batched GEMM；
 - `scatter` 用路由权重把专家输出聚合回 token，反向按同一路由回传。
 
+### 9.1 MoA：两阶段专家混合（`ops/moa.hpp`）
+
+`moe.hpp` 给的是"一算一散"的 MoE 骨架，专家选择由主机侧 dispatch 决定；
+`moa.hpp` 则是把路由、混合与辅助损失整体做成**一个算子**的两阶段 MoA：
+
+```text
+up_logits   = x Wg^T + bg                       [N, E]
+(a, up_i)   = topk(softmax(up_logits), K);  up_w = a / (sum a + eps)
+h           = sum_k up_w[k] * swiglu(x; up_i[k])            [N, H]
+down_logits = h Wd^T + bd + up_logits           (残差路由信号)
+(b, down_i) = topk(softmax(down_logits), K); down_w = b / (sum b + eps)
+delta       = sum_k down_w[k] * (h W_down[k]^T)             [N, D]
+aux         = coef * [bal(up_scores) + bal(down_scores)]     [1]
+```
+
+```cpp
+auto cfg = moa::moa_cfg{N, D, E, K, H, /*coef=*/0.5f * moe_coef};
+auto [delta, aux] = flow::moa(x, {Wg, bg, Wd, bd, gu0, dn0, ...}, cfg);
+```
+
+- 输出 `delta` 与 `aux` 两个张量：`aux` 是 MoA 的负载均衡辅助损失，反向时按
+  `bcfg->aux_scale` 缩放，与引擎里其它 aux loss 的语义一致；
+- 反向是解析的：top-k 权重的归一化（含 eps 的除法）、两次 softmax、两个专家栈的
+  上下投影与路由器权重梯度全部手写，不依赖 autograd；
+- 与 `stack`/`grouped_linear`/`scatter` 组合相比，MoA 的专家选择在向**前向内部**
+  完成，因此主机侧不需要 dispatch 表，router 权重也能拿到梯度。
+
+### 9.2 层间路由原语（`ops/route.hpp`）
+
+稀疏层间路由（每层执行一次、由序列级 router 排序）需要几个额外的形状：
+
+| 算子 | 语义 | 反向 |
+|---|---|---|
+| `summary[B*L, D] -> [B, D]` | 整段序列的 latent（`mean` 或末位） | 平均回填 / 只回填末位 |
+| `take_col[B, C] + idx -> [B, 1]` | 取每行被选中的那一列（选中权重） | 只累加被选列 |
+| `row_scale[rows, D] * g[rows]` | 按序列门控整个序列的增量 | `dg[r] = Σ_d gout·x` |
+| `scalar_scale x * s[1]` | 可学习分支缩放（参数梯度回传给 `s`） | `ds = Σ gout·x` |
+| `router_balance scores[B, N] -> [1]` | `scale·Σ_j hw_j (mean_b s[b,j] − u_j)²` | `2·hw_j·(mean_j − u_j)/B`，`aux_scale` 生效 |
+
+`flow` 侧提供 `summary / take_col / row_scale / scalar_scale / router_balance` 与
+`split_qkv` 之外的组合接口，写法与 `flow::gather`/`flow::scatter` 一致。
+
 ---
 
 ## 10. 线性注意力族
@@ -388,6 +451,41 @@ auto out = flow::scatter(yg, gate, src_row, N);     // [N, O]
 - 递推状态 S 在每步更新，前向保存 snapshot，反向按时间逆序应用伴随；
 - FCDA 是带流控/门控的变体，额外接收 b/w/alpha/s/gamma；
 - 所有实现都提供解析反向，不依赖 autograd 或数值微分。
+
+### 10.1 FCDA 与它的门构造
+
+`make_fcda`（`flow::fcda`）实现 Flow-Controlled Delta Attention：
+
+```text
+P = α ⊙ S,  pred = κᵀP,  er = bᵀP
+u = w + γ ⊙ s ⊙ (v − pred)
+S ← (I − κbᵀ) P + κuᵀ,   o = qᵀS
+```
+
+输入的 b/w/α/s/γ 由模型侧的门投影给出，随后由
+
+- `make_unit_norm_heads`：逐头 L2 单位化键（`‖κ‖ ≤ 1`，写入增益有界）；
+- `make_expand_heads`：逐 token 的 β / γ 广播到每个头；
+- `make_fcda_erase`（`flow::fcda_erase`）：
+  `gain = γ·max_g s_g·‖κ‖²`、`β = min(β₀, 1.96 − gain)`、`b = β·κ/(‖κ‖+ε)`；
+- `make_heads_split` / `make_heads_merge`：位置主序 `[B*L, H*D]` ↔ 头主序 `[B·H, L, D]`
+  （FCDA / GLA / DeltaNet 等递推核都吃头主序，密排 kernel 吃位置主序）。
+
+擦除方向必须平行于键（否则 `‖I−κbᵀ‖₂ > 1`，见 Model-Design/docs/FCDA.md §3.1），
+因此 `b · κ = β‖κ‖²/(‖κ‖+ε) ≤ β`；`β` 被写入回路增益截顶后，
+单步乘子 `1 − (β + γs‖κ‖²)` 落在 `(−1, 1)`，递推非扩张不需要额外的谱范数投影。
+
+
+`ops/attention.hpp` 另外提供两个 ELU+1（`phi(x) = elu(x) + 1`）核注意力：
+
+- `make_linear_attn`：单头，显式 O(L²) 因果收缩，梯度按解析式直接求；
+- `make_linear_attn_heads`（`flow::linear_attn_heads`）：**分头 + 分块前缀**，
+  与 dense MHA 同布局（`[B*L, H*Dk]`），`chunk` 控制前缀块大小。它保留了参考
+  实现（MetaModel `LinearAttention`）的分母形式——块内用 `(Σq)·(Σk)`、跨块用
+  `q·(Σk)` 点积——以便逐位复现该模型；`Dk == 1` 时两者等价，可与精确前缀注意力
+  对齐（`tests/test9.cpp` 即用这一点做语义校验）。
+- 反向按时间序做两遍前缀/一遍逆序前缀：`dphi(q)` 用正向前缀，`dphi(k)`/`dphi(v)`
+  用逆序前缀（含 `s = t` 对角项）。
 
 这些算子与 dense MHA 共享 `flow` 接口，可以按层替换。
 
@@ -474,12 +572,20 @@ PyTorch 2.15.0+cu134、OpenBLAS 0.3.34、8 CPU 线程。
 - flow/ranges、adaptor 组合、编译期 `static_graph` 与动态图一致性；
 - Optimizer/CE/autocast/自定义 step 钩子/梯度累积；
 - MoE dispatch + stack + grouped_linear + scatter 组合；
+- MoA：前向对独立 host 参考实现（含 aux 平衡项）逐元素一致，全部输入/权重的解析梯度
+  与数值梯度一致；
+- 分头 ELU+1 线性注意力：梯度检查、因果性（改 `v_t` 不影响 `s < t`）、`Dk == 1` 时与
+  精确前缀注意力一致；
+- 路由原语：summary / take_col / row_scale / scalar_scale / router_balance 的数值与梯度；
 - 权重 bf16 缓存版本化；
 - CUDA 对 CPU 的 loss/梯度对齐（同权重下 loss 一致，梯度最大误差 < 1e-7）；
 - 自描述模型包：capture/save/load、参数自动分配、loss/梯度一致、targets 覆盖；
 - PyTorch 互操作：C++ 训练的精简 GPT 导出 safetensors，PyTorch strict 加载并复现
   logits/loss/梯度（示例中 ~1e-6 / ~1e-8）；
 - 工具集与 I/O：工厂/设备/CLI/范数/参数计数，safetensors 写入→读回一致。
+- FCDA：首 token 闭式解（`o = (q·κ)(w + γ s v)`）、八路输入梯度检查、因果性
+  （改 `v_t` 不移动 `s < t`）、擦除不变量 `b·κ = min(β, 1.96−gain)·‖κ‖²/(‖κ‖+ε)`；
+  `heads_split/heads_merge` 往返一致性与梯度、`unit_norm_heads` 的 `‖y‖² = 1`。
 
 ---
 

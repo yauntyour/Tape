@@ -532,6 +532,113 @@ namespace Tape
                 }
             }
         }
+        // ------------------- FCDA erase direction (beta budget) --------------
+        // Companion of fcda_fw: turns the erase logits into the direction b_t
+        // and applies the write-gain cap on the erase strength:
+        //   gain = gamma * max_g(s_g) * ||kappa||^2
+        //   beta = min(beta0, max(1.96 - gain, 0))
+        //   b    = beta * kappa / (||kappa|| + eps)
+        // Layout: beta/gamma are per (token, head) [R, H], kappa [R, H*Dk],
+        // s [R, H*G] with the G groups of head h contiguous.
+        struct fcda_erase_cfg
+        {
+            int R = 1, H = 1, Dk = 1, G = 1;
+            float eps = 1e-6f;
+        };
+
+        template <typename T>
+        void fcda_erase_fw(ExecContext<T> &c)
+        {
+            auto cf = std::any_cast<fcda_erase_cfg>(*c.cache);
+            const T *bt = c.in[0]->raw_data();
+            const T *kp = c.in[1]->raw_data();
+            const T *ga = c.in[2]->raw_data();
+            const T *sp = c.in[3]->raw_data();
+            auto &bo = *c.out[0];
+            bo = TensorN::Tensor<T>({(size_t)cf.R, (size_t)cf.H * cf.Dk});
+            T *pb = bo.raw_data();
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long rh = 0; rh < (long long)cf.R * cf.H; ++rh)
+            {
+                const int r = (int)(rh / cf.H), hh = (int)(rh % cf.H);
+                (void)r;
+                const size_t kb = (size_t)rh * cf.Dk;
+                float n2 = 0.f;
+                for (int d = 0; d < cf.Dk; ++d) n2 += num(kp[kb + d]) * num(kp[kb + d]);
+                float smax = num(sp[(size_t)rh * cf.G]);
+                for (int g = 1; g < cf.G; ++g) smax = std::max(smax, num(sp[(size_t)rh * cf.G + g]));
+                const float gain = num(ga[rh]) * smax * n2;
+                const float cap = std::max(1.96f - gain, 0.f);
+                const float beta = std::min(num(bt[rh]), cap);
+                const float inv = 1.f / (std::sqrt(n2) + cf.eps);
+                for (int d = 0; d < cf.Dk; ++d)
+                    pb[kb + d] = from_num<T>(beta * num(kp[kb + d]) * inv);
+                (void)hh;
+            }
+        }
+
+        template <typename T>
+        void fcda_erase_bw(ExecContext<T> &c)
+        {
+            auto cf = std::any_cast<fcda_erase_cfg>(*c.cache);
+            const T *bt = c.in[0]->raw_data();
+            const T *kp = c.in[1]->raw_data();
+            const T *ga = c.in[2]->raw_data();
+            const T *sp = c.in[3]->raw_data();
+            const T *g = c.gout[0]->raw_data();
+            T *dbt = (c.gin.size() > 0 && c.gin[0]) ? c.gin[0]->raw_data() : nullptr;
+            T *dkp = (c.gin.size() > 1 && c.gin[1]) ? c.gin[1]->raw_data() : nullptr;
+            T *dga = (c.gin.size() > 2 && c.gin[2]) ? c.gin[2]->raw_data() : nullptr;
+            T *dsp = (c.gin.size() > 3 && c.gin[3]) ? c.gin[3]->raw_data() : nullptr;
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long rh = 0; rh < (long long)cf.R * cf.H; ++rh)
+            {
+                const size_t kb = (size_t)rh * cf.Dk;
+                float n2 = 0.f;
+                for (int d = 0; d < cf.Dk; ++d) n2 += num(kp[kb + d]) * num(kp[kb + d]);
+                const float n = std::sqrt(n2);
+                int amax = 0;
+                float smax = num(sp[(size_t)rh * cf.G]);
+                for (int gg = 1; gg < cf.G; ++gg)
+                    if (num(sp[(size_t)rh * cf.G + (size_t)gg]) > smax)
+                    {
+                        smax = num(sp[(size_t)rh * cf.G + (size_t)gg]);
+                        amax = gg;
+                    }
+                const float gain = num(ga[rh]) * smax * n2;
+                const float cap = std::max(1.96f - gain, 0.f);
+                const bool capped = num(bt[rh]) > cap;
+                const bool cap_live = capped && (1.96f - gain) > 0.f;
+                const float beta = capped ? cap : num(bt[rh]);
+                const float inv = 1.f / (n + cf.eps);
+                float kdotg = 0.f;
+                for (int d = 0; d < cf.Dk; ++d) kdotg += num(g[kb + d]) * num(kp[kb + d]);
+                // dL/dbeta_out = kappa . g / (||kappa|| + eps)
+                const float dbeta = kdotg * inv;
+                if (cap_live)
+                {
+                    // beta = 1.96 - gain, so dL/dgain = -dbeta
+                    if (dga) dga[rh] = from_num<T>(num(dga[rh]) - dbeta * smax * n2);
+                    if (dsp)
+                    {
+                        T *dst = dsp + (size_t)rh * cf.G + (size_t)amax;
+                        *dst = from_num<T>(num(*dst) - dbeta * num(ga[rh]) * n2);
+                    }
+                }
+                if (dbt) dbt[rh] = from_num<T>(num(dbt[rh]) + (capped ? 0.f : dbeta));
+                if (dkp)
+                {
+                    const float c2 = n > 0.f ? kdotg / ((n + cf.eps) * (n + cf.eps) * n) : 0.f;
+                    const float viagain = cap_live ? -dbeta * num(ga[rh]) * smax * 2.f : 0.f;
+                    for (int d = 0; d < cf.Dk; ++d)
+                    {
+                        const float direct = beta * (num(g[kb + d]) * inv - c2 * num(kp[kb + d]));
+                        dkp[kb + d] = from_num<T>(num(dkp[kb + d]) + direct +
+                                                  viagain * num(kp[kb + d]));
+                    }
+                }
+            }
+        }
     } // namespace gd
 
     // ------------------------- factories ---------------------------------
@@ -616,7 +723,34 @@ namespace Tape
                                std::move(w), std::move(alpha), std::move(s), std::move(gamma)},
                               {std::move(o)}, &gd::fcda_fw<T>, &gd::fcda_bw<T>, dtype_t::Float32);
         op_.cache = st;
+        op_.kind = "fcda";
         return op_;
+    }
+
+    // FCDA erase direction, i.e. the "beta budget" half of the gate construction
+    // (see gd::fcda_fw for the recurrence it feeds):
+    //
+    //   n2    = ||kappa||^2                      (per token, per head)
+    //   gain  = gamma * max_g(s_g) * n2          (write feedback on the state)
+    //   beta  = min(beta0, clamp(1.96 - gain, 0))
+    //   b     = beta * kappa / (||kappa|| + eps)
+    //
+    // `b` is parallel to `kappa` on purpose: the one-step multiplier along
+    // kappa becomes 1 - (beta + gamma*s*||kappa||^2) in (-1, 1), which is what
+    // keeps the recurrence non-expansive.  Inputs are per head already
+    // (beta[R,H], kappa[R,H*Dk], gamma[R,H], s[R,H*G]).
+    template <typename T>
+    op<T> make_fcda_erase(std::string n, std::string beta, std::string kappa,
+                          std::string gamma, std::string s, std::string b,
+                          int R, int H, int Dk, int G = 1, float eps = 1e-6f)
+    {
+        auto o = make_op<T>(std::move(n),
+                            {std::move(beta), std::move(kappa), std::move(gamma), std::move(s)},
+                            {std::move(b)}, &gd::fcda_erase_fw<T>, &gd::fcda_erase_bw<T>,
+                            dtype_t::Float32);
+        o.cache = gd::fcda_erase_cfg{R, H, Dk, G, eps};
+        o.kind = "fcda_erase";
+        return o;
     }
 
 } // namespace Tape

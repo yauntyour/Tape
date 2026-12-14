@@ -289,11 +289,6 @@ namespace Tape
     public:
         using tensor_t = TensorN::Tensor<T>;
 
-        std::unordered_map<std::string, tensor_t> tensors;
-        std::unordered_map<std::string, tensor_t> grads;
-        std::unordered_map<std::string, op<T>> ops;
-        std::vector<std::string> order; // operator insertion order
-
         // Execution policy:
         //   Eager — every piped operator runs immediately on the calling thread
         //           (no DAG discovery, no pool); backward is a flat reverse loop.
@@ -319,11 +314,97 @@ namespace Tape
             CUDA
         };
 
-        Tape() : policy_(Policy::Eager), pool_(1) { init_threads(); }
+        // Compute precision policy (BF16 autocast / FP32).
+        enum class Precision
+        {
+            F32,
+            BFloat16
+        };
+
+        // ------------------------------------------------------------------
+        // Graph — the single store shared by a root Tape and all of its scopes.
+        //
+        // A "module Tape" is a Tape that points at the same Graph but mints its
+        // intermediate tensor names under its own prefix (see scope()).  Every
+        // operator a module records therefore lands in the *same* op list, in
+        // build order, so a composition of module Tapes is one graph at
+        // execution time: one forward(), one backward(), one optimizer.
+        // ------------------------------------------------------------------
+        struct Graph
+        {
+            explicit Graph(unsigned threads = 1) : pool(threads) {}
+
+            std::unordered_map<std::string, tensor_t> tensors;
+            std::unordered_map<std::string, tensor_t> grads;
+            std::unordered_map<std::string, op<T>> ops;
+            std::vector<std::string> order; // operator insertion order
+
+            std::unordered_set<std::string> param_names; // names marked as parameters
+            std::unordered_map<std::string, tensor_t> bf16_param_cache;
+            std::unordered_map<std::string, uint64_t> bf16_param_version;
+            std::mutex param_cache_mu;
+            uint64_t weight_version = 0;
+            size_t name_counter = 0;   // shared, so fresh names never collide
+
+            Precision precision = Precision::F32;
+            BackwardConfig bcfg{};
+            DataflowPool pool;
+            std::mutex hybrid_mu;
+            Device device = Device::CPU;
+
+            // Naming scopes: a module Tape pushes a prefix while it builds, so the
+            // intermediate tensors it mints are readable in logs/dumps and cannot
+            // collide even when the same module is instantiated twice.
+            std::vector<std::string> scopes;
+            std::string scope_prefix() const
+            {
+                std::string out;
+                for (auto &sc : scopes)
+                {
+                    out += sc;
+                    out += '/';
+                }
+                return out;
+            }
+            void push_scope(const std::string &p) { scopes.push_back(p); }
+            void pop_scope()
+            {
+                if (!scopes.empty()) scopes.pop_back();
+            }
+        };
+
+        Tape() : Tape(std::make_shared<Graph>(1), Policy::Eager) { init_threads(); }
         explicit Tape(unsigned threads)
-            : policy_(threads > 1 ? Policy::Async : Policy::Eager), pool_(threads) { init_threads(); }
+            : Tape(std::make_shared<Graph>(threads > 1 ? threads : 1),
+                   threads > 1 ? Policy::Async : Policy::Eager)
+        {
+            init_threads();
+        }
         Tape(Policy p, unsigned threads = std::thread::hardware_concurrency())
-            : policy_(p), pool_(p == Policy::Async || p == Policy::Hybrid ? threads : 1) { init_threads(); }
+            : Tape(std::make_shared<Graph>(p == Policy::Async || p == Policy::Hybrid ? threads : 1), p)
+        {
+            init_threads();
+        }
+        // Build a Tape on an existing graph: this is how a module (sub-)Tape is
+        // created — same tensors/ops/order/optimizer, its own handle.
+        Tape(std::shared_ptr<Graph> g, Policy p = Policy::Eager)
+            : tensors(g->tensors), grads(g->grads), ops(g->ops), order(g->order),
+              param_names_(g->param_names), bf16_param_cache_(g->bf16_param_cache),
+              bf16_param_version_(g->bf16_param_version), param_cache_mu_(g->param_cache_mu),
+              weight_version_(g->weight_version), name_counter_(g->name_counter),
+              precision_(g->precision), bcfg_(g->bcfg), pool_(g->pool),
+              hybrid_mu_(g->hybrid_mu), device_(g->device), g_(std::move(g)), policy_(p)
+        {
+        }
+
+        // Shared graph handle (module Tapes created from it see the same store).
+        std::shared_ptr<Graph> graph() const { return g_; }
+
+        // ---- graph tables (public API, shared with every scope) -----------
+        std::unordered_map<std::string, tensor_t> &tensors;
+        std::unordered_map<std::string, tensor_t> &grads;
+        std::unordered_map<std::string, op<T>> &ops;
+        std::vector<std::string> &order; // operator insertion order
         ~Tape()
         {
             if (device_ == Device::CUDA)
@@ -373,7 +454,7 @@ namespace Tape
                 auto it = tensors.find(std::string(name));
                 if (it != tensors.end())
                     cuda_be::backend().download(
-                        cuda_be::Backend::key(this, "t/", it->first), it->second);
+                        cuda_be::Backend::key(g_.get(), "t/", it->first), it->second);
             }
         }
 
@@ -401,11 +482,6 @@ namespace Tape
         // bf16-rounded inputs/weights (versioned copies for parameters) and
         // stores bf16-rounded outputs; FP32-tagged ops (norm/softmax/loss/
         // reductions) are untouched. Gradients and master weights stay FP32.
-        enum class Precision
-        {
-            F32,
-            BFloat16
-        };
         Precision precision() const { return precision_; }
         void set_precision(Precision p) { precision_ = p; }
         bool bf16_autocast() const { return precision_ == Precision::BFloat16 && std::is_same_v<T, float>; }
@@ -425,6 +501,105 @@ namespace Tape
 
         void set_backward_config(const BackwardConfig &b) { bcfg_ = b; }
         const BackwardConfig &backward_config() const { return bcfg_; }
+
+        // ---------------- module Tapes and naming scopes --------------------
+        // A module (attention, MoA, FFN, router, ...) is written as its own
+        // builder over the *same* graph: `sub()` hands out another Tape handle on
+        // this graph, and `Scope` pushes a naming prefix for the duration of the
+        // module.  The operators a module records are appended to the shared op
+        // list in build order, so composing module Tapes yields one Tape at run
+        // time — one forward(), one backward(), one optimizer — while the
+        // intermediates of each module keep a readable name
+        // ("layers.0.moa/lin#42") and cannot collide with another instance.
+        //
+        //   TVar attn(Tape<T> &t, TVar x) {
+        //       Tape<T>::Scope sc(t, "attn");
+        //       auto h = x | flow::rmsnorm(...) | ...;   // names prefixed
+        //       return h;                                // scope pops here
+        //   }
+        Tape sub() const { return Tape(g_, policy_); }
+        struct Scope
+        {
+            Scope(const Tape &t, std::string prefix) : g_(t.graph())
+            {
+                g_->push_scope(prefix);
+            }
+            ~Scope() { g_->pop_scope(); }
+            Scope(const Scope &) = delete;
+            Scope &operator=(const Scope &) = delete;
+
+        private:
+            std::shared_ptr<Graph> g_;
+        };
+        // Concatenation of the active scopes ("" at the root).
+        std::string scope_name() const { return g_->scope_prefix(); }
+
+        // ---------------- merging independent Tapes ------------------------
+        // Absorb the graph of a Tape built on its own Graph (a module developed
+        // and unit-tested standalone) into this one:
+        //
+        //   * operators are replayed in insertion order under `prefix`;
+        //   * parameters keep their values and their parameter status;
+        //   * activations are re-allocated and recomputed by the kernels;
+        //   * `bind` maps source tensor names onto existing names here (that is
+        //     how the module's inputs are wired);
+        //   * the returned map translates every source name to its new name.
+        //
+        // With an Eager target the replayed operators run immediately, so the
+        // tensors named in `bind` must already be computed.
+        std::unordered_map<std::string, std::string>
+        merge(const Tape &other, std::string prefix = {},
+              const std::unordered_map<std::string, std::string> &bind = {})
+        {
+            if (other.g_ == g_) tape_fail("merge: source and target share one graph");
+            std::unordered_map<std::string, std::string> name_map;
+            if (other.g_->order.empty()) return name_map;
+            auto mapped = [&](const std::string &n) -> const std::string & {
+                auto it = name_map.find(n);
+                if (it == name_map.end()) tape_fail("merge: unmapped tensor '" + n + "'");
+                return it->second;
+            };
+            for (auto &kv : other.g_->tensors)
+            {
+                auto b = bind.find(kv.first);
+                if (b != bind.end())
+                {
+                    name_map.emplace(kv.first, b->second);
+                    ensure(b->second);
+                    continue;
+                }
+                const std::string dst =
+                    prefix.empty() ? kv.first : prefix + "/" + kv.first;
+                name_map.emplace(kv.first, dst);
+                if (other.is_param(kv.first))
+                {
+                    ensure(dst) = kv.second.shallow_copy();
+                    param_names_.insert(dst);
+                }
+                else if (!tensors.count(dst))
+                {
+                    ensure(dst) = tensor_t(kv.second.shape());
+                }
+            }
+            for (auto &oname : other.g_->order)
+            {
+                op<T> src = other.g_->ops.at(oname);
+                op<T> dst;
+                dst.name = prefix.empty() ? oname : prefix + "/" + oname;
+                dst.kind = src.kind;
+                for (auto &n : src.in_names) dst.in_names.push_back(mapped(n));
+                for (auto &n : src.out_names) dst.out_names.push_back(mapped(n));
+                dst.fw = src.fw;
+                dst.bw = src.bw;
+                dst.min_dtype = src.min_dtype;
+                dst.compute_dtype = src.compute_dtype;
+                dst.cache = std::move(src.cache);
+                add(std::move(dst));
+                if (policy_ == Policy::Eager) run_op((int)order.size() - 1);
+            }
+            bump_weight_version();
+            return name_map;
+        }
 
         // ---------------- tensor table ------------------------------------
         tensor_t &ensure(std::string_view name)
@@ -447,18 +622,22 @@ namespace Tape
         }
         void set(std::string_view name, tensor_t t)
         {
+            const std::string k(name);
             ensure(name) = std::move(t);
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
-                    cuda_be::backend().invalidate(
-                        cuda_be::Backend::key(this, "t/", std::string(name)));
+                    cuda_be::backend().invalidate(cuda_be::Backend::key(g_.get(), "t/", k));
         }
         bool has(std::string_view name) const { return tensors.count(std::string(name)) != 0; }
 
         // ---------------- raw tensor <-> Var bridge -----------------------
         std::string fresh_name(std::string_view hint = "v")
         {
-            return std::string(hint) + "#" + std::to_string(name_counter_++);
+            std::string n = g_->scope_prefix();
+            n += hint;
+            n += '#';
+            n += std::to_string(name_counter_++);
+            return n;
         }
         Var<T> var(std::string_view name)
         {
@@ -709,7 +888,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
                     cuda_be::backend().download(
-                        cuda_be::Backend::key(this, "g/", std::string(name)), g);
+                        cuda_be::Backend::key(g_.get(), "g/", std::string(name)), g);
             return g;
         }
 
@@ -1158,7 +1337,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
                     for (auto &n : o.out_names)
-                        cuda_be::backend().invalidate(cuda_be::Backend::key(this, "t/", n));
+                        cuda_be::backend().invalidate(cuda_be::Backend::key(g_.get(), "t/", n));
         }
 
         // A CPU kernel accumulated into host gradients; the device mirror (if
@@ -1168,7 +1347,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
                     for (auto &n : o.in_names)
-                        cuda_be::backend().invalidate(cuda_be::Backend::key(this, "g/", n));
+                        cuda_be::backend().invalidate(cuda_be::Backend::key(g_.get(), "g/", n));
         }
 
         void maybe_download(const std::string &name, tensor_t &t)
@@ -1176,7 +1355,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
             {
                 if (device_ != Device::CUDA) return;
-                cuda_be::backend().download(cuda_be::Backend::key(this, "t/", name), t);
+                cuda_be::backend().download(cuda_be::Backend::key(g_.get(), "t/", name), t);
             }
         }
 
@@ -1195,21 +1374,24 @@ namespace Tape
             }
         }
 
+        // ---- graph state: aliases into the shared block -------------------
+        // (tensors/grads/ops/order are public API and declared above; the rest
+        //  stay private.)  Reference members keep every use site (`t.grads`,
+        // `pool_`, ...) valid while the storage is shared with the scopes.
+        std::unordered_set<std::string> &param_names_;
+        std::unordered_map<std::string, tensor_t> &bf16_param_cache_;
+        std::unordered_map<std::string, uint64_t> &bf16_param_version_;
+        std::mutex &param_cache_mu_;
+        uint64_t &weight_version_;
+        size_t &name_counter_;
+        Precision &precision_;
+        BackwardConfig &bcfg_;
+        DataflowPool &pool_;
+        std::mutex &hybrid_mu_;
+        Device &device_;
+
+        std::shared_ptr<Graph> g_;
         Policy policy_ = Policy::Eager;
-        Precision precision_ = Precision::F32;
-        BackwardConfig bcfg_{};
-        size_t name_counter_ = 0;
-
-        // Parameter-side BF16 compute cache (versioned by Optimizer::step).
-        std::unordered_set<std::string> param_names_;
-        std::unordered_map<std::string, tensor_t> bf16_param_cache_;
-        std::unordered_map<std::string, uint64_t> bf16_param_version_;
-        uint64_t weight_version_ = 0;
-        std::mutex param_cache_mu_;
-
-        DataflowPool pool_;
-        std::mutex hybrid_mu_;
-        Device device_ = Device::CPU;
     };
 
     // ======================================================================
@@ -2127,6 +2309,113 @@ namespace Tape
             if (sp.size() != (size_t)N * (size_t)E)
                 tape_fail("dispatch: scores must be [N,E]");
             return moe::make_dispatch(sp.data(), N, E, K, bucket);
+        }
+        // Two-stage mixture of active experts: (delta, aux) as graph tensors.
+        template <typename T>
+        std::pair<Var<T>, Var<T>> moa(Var<T> x, std::vector<Var<T>> params,
+                                      const moa::moa_cfg &cfg)
+        {
+            auto &tp = x.tape();
+            std::vector<std::string> pn;
+            pn.reserve(params.size());
+            for (auto &p : params) pn.push_back(p.key());
+            auto delta = tp.fresh_name("moa");
+            auto aux = tp.fresh_name("moa_aux");
+            return {tp.run(make_moa<T>(delta + "/op", x.key(), pn, delta, aux, cfg)),
+                    tp.var(aux)};
+        }
+
+        // ---- chunked per-head ELU+1 causal linear attention ----------------
+        template <typename T>
+        Var<T> linear_attn_heads(Var<T> q, Var<T> k, Var<T> v, int B, int L, int H, int Dk,
+                                 int Dv, int chunk = 512, float clamp_min = 1e-6f)
+        {
+            auto &tp = q.tape();
+            auto out = tp.fresh_name("linh");
+            return tp.run(make_linear_attn_heads<T>(out + "/op", q.key(), k.key(), v.key(), out,
+                                                    B, L, H, Dk, Dv, chunk, clamp_min));
+        }
+
+        // ---- head layout helpers (attention kernels run head-major) --------
+        template <typename T>
+        Var<T> heads_split(Var<T> x, int B, int L, int H, int D)
+        {
+            auto &tp = x.tape();
+            auto out = tp.fresh_name("hsplit");
+            return tp.run(make_heads_split<T>(out + "/op", x.key(), out, B, L, H, D));
+        }
+        template <typename T>
+        Var<T> heads_merge(Var<T> y, int B, int L, int H, int D)
+        {
+            auto &tp = y.tape();
+            auto out = tp.fresh_name("hmerge");
+            return tp.run(make_heads_merge<T>(out + "/op", y.key(), out, B, L, H, D));
+        }
+        // y = x / (||x_head|| + eps): the unit-norm keys a delta rule needs.
+        template <typename T>
+        Var<T> unit_norm_heads(Var<T> x, int H, int D, float eps = 1e-6f)
+        {
+            auto &tp = x.tape();
+            auto out = tp.fresh_name("unorm");
+            return tp.run(make_unit_norm_heads<T>(out + "/op", x.key(), out, H, D, eps));
+        }
+        // broadcast a per-token gate to every head
+        template <typename T>
+        Var<T> expand_heads(Var<T> x, int H)
+        {
+            auto &tp = x.tape();
+            auto out = tp.fresh_name("expand");
+            return tp.run(make_expand_heads<T>(out + "/op", x.key(), out, H));
+        }
+        // FCDA erase direction b = beta * kappa / ||kappa||, beta capped by the
+        // write gain (see ops/delta.hpp).
+        template <typename T>
+        Var<T> fcda_erase(Var<T> beta, Var<T> kappa, Var<T> gamma, Var<T> s, int R, int H,
+                          int Dk, int G = 1, float eps = 1e-6f)
+        {
+            auto &tp = beta.tape();
+            auto out = tp.fresh_name("erase");
+            return tp.run(make_fcda_erase<T>(out + "/op", beta.key(), kappa.key(), gamma.key(),
+                                             s.key(), out, R, H, Dk, G, eps));
+        }
+
+        // ---- inter-layer router plumbing (ops/route.hpp) -------------------
+        template <typename T>
+        Var<T> summary(Var<T> x, int B, int L, bool mean = true)
+        {
+            auto &tp = x.tape();
+            auto out = tp.fresh_name("rsum");
+            return tp.run(make_summary<T>(out + "/op", x.key(), out, B, L, mean));
+        }
+        template <typename T>
+        Var<T> take_col(Var<T> x, std::vector<int64_t> idx)
+        {
+            auto &tp = x.tape();
+            auto out = tp.fresh_name("take");
+            return tp.run(make_take_col<T>(out + "/op", x.key(), out, std::move(idx)));
+        }
+        template <typename T>
+        Var<T> row_scale(Var<T> x, Var<T> g)
+        {
+            auto &tp = x.tape();
+            auto out = tp.fresh_name("rscale");
+            return tp.run(make_row_scale<T>(out + "/op", x.key(), g.key(), out));
+        }
+        template <typename T>
+        Var<T> scalar_scale(Var<T> x, Var<T> s)
+        {
+            auto &tp = x.tape();
+            auto out = tp.fresh_name("sscale");
+            return tp.run(make_scalar_scale<T>(out + "/op", x.key(), s.key(), out));
+        }
+        template <typename T>
+        Var<T> router_balance(Var<T> scores, std::vector<float> target, std::vector<float> hw,
+                              float scale)
+        {
+            auto &tp = scores.tape();
+            auto out = tp.fresh_name("rbal");
+            return tp.run(make_router_balance<T>(out + "/op", scores.key(), out,
+                                                 std::move(target), std::move(hw), scale));
         }
 
         // ---- std::ranges interop -----------------------------------------
