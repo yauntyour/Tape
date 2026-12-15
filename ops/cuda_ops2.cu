@@ -8,6 +8,23 @@
 #define TAPE_OPS2_BLOCKS(n) (unsigned)(((long long)(n) + 255) / 256)
 #define TAPE_OPS2_END() return (int)cudaGetLastError()
 
+extern "C" __global__ void tape_fcda_fw_split_k(const float *q, const float *k, const float *v,
+                                                const float *b, const float *w, const float *alpha,
+                                                const float *s, const float *gamma, float *o,
+                                                float *states, int R, int L, int Dk, int Dv,
+                                                int G, int C);
+extern "C" __global__ void tape_fcda_bw_split_k(const float *q, const float *k, const float *v,
+                                                const float *b, const float *w, const float *alpha,
+                                                const float *s, const float *gamma,
+                                                const float *dop, const float *states, float *dq,
+                                                float *dk, float *dv, float *db, float *dw,
+                                                float *dal, float *ds, float *dga, float *adj,
+                                                int R, int L, int Dk, int Dv, int G, int C,
+                                                float *scratch);
+extern "C" __global__ void tape_fcda_bw_split_reduce_k(const float *scratch, float *dq, float *dk,
+                                                       float *db, float *dal, float *dga, int R,
+                                                       int L, int Dk, int C);
+
 // ===========================================================================
 // FCDA recurrence (sequential per (batch, head); one block per r)
 // ===========================================================================
@@ -164,6 +181,19 @@ extern "C" int tape_launch_fcda_fw(const float *q, const float *k, const float *
 {
     if (R > 0)
     {
+        const int C = 8;
+        if (Dv % C == 0)
+        {
+            const int Ec = Dv / C;
+            const size_t smem_split =
+                ((size_t)Dk * Ec + (size_t)4 * Dk + (size_t)3 * Ec) * sizeof(float);
+            if (smem_split <= 44 * 1024)
+            {
+                TAPE_PDL_LAUNCH(tape_fcda_fw_split_k, (unsigned)(R * C), 128, smem_split, st,
+                                q, k, v, b, w, alpha, s, gamma, o, states, R, L, Dk, Dv, G, C);
+                TAPE_OPS2_END();
+            }
+        }
         const size_t dd = (size_t)Dk * (size_t)Dv;
         const size_t smem_bytes = (dd + (size_t)4 * Dk + (size_t)3 * Dv) * sizeof(float);
         if (smem_bytes <= 44 * 1024)
@@ -547,10 +577,29 @@ extern "C" int tape_launch_fcda_bw(const float *q, const float *k, const float *
                                    const float *gamma, const float *dop, const float *states,
                                    float *dq, float *dk, float *dv, float *db, float *dw,
                                    float *dal, float *ds, float *dga, float *adj, int R, int L,
-                                   int Dk, int Dv, int G, cudaStream_t st)
+                                   int Dk, int Dv, int G, cudaStream_t st, float *scratch)
 {
     if (R > 0)
     {
+        const int C = 8;
+        if (scratch && Dv % C == 0 && G % C == 0)
+        {
+            const int Ec = Dv / C;
+            const size_t smem_split =
+                ((size_t)Dk * Ec + (size_t)4 * Dk + (size_t)8 * Ec) * sizeof(float);
+            if (smem_split <= 44 * 1024)
+            {
+                TAPE_PDL_LAUNCH(tape_fcda_bw_split_k, (unsigned)(R * C), 128, smem_split, st,
+                                q, k, v, b, w, alpha, s, gamma, dop, states, dq, dk, dv, db,
+                                dw, dal, ds, dga, adj, R, L, Dk, Dv, G, C, scratch);
+                const long long total = (long long)R * L * Dk;
+                const unsigned blocks = (unsigned)((total + 255) / 256);
+                if (blocks > 0)
+                    TAPE_PDL_LAUNCH(tape_fcda_bw_split_reduce_k, blocks, 256, 0, st, scratch,
+                                    dq, dk, db, dal, dga, R, L, Dk, C);
+                TAPE_OPS2_END();
+            }
+        }
         const size_t dd = (size_t)Dk * (size_t)Dv;
         const size_t smem_bytes = (dd + (size_t)4 * Dk + (size_t)8 * Dv + 256) * sizeof(float);
         if (smem_bytes <= 44 * 1024)
@@ -568,6 +617,347 @@ extern "C" int tape_launch_fcda_bw(const float *q, const float *k, const float *
         }
     }
     TAPE_OPS2_END();
+}
+
+
+// ===========================================================================
+// FCDA column-split kernels (value-dimension parallel, higher SM occupancy).
+// The FCDA state columns Dv are independent given the per-row decay/erase and
+// per-column z/output; splitting Dv across C blocks per (batch,head) turns
+// R=16 blocks into R*C=64 blocks.  Cross-column gradient reductions go through
+// per-chunk partial buffers + one reduce kernel (no per-token atomics).
+// ===========================================================================
+extern "C" __global__ void tape_fcda_fw_split_k(const float *q, const float *k, const float *v,
+                                                const float *b, const float *w, const float *alpha,
+                                                const float *s, const float *gamma, float *o,
+                                                float *states, int R, int L, int Dk, int Dv,
+                                                int G, int C)
+{
+    TAPE_PDL_SYNC();
+    const int rc = blockIdx.x;
+    const int r = rc / C;
+    const int c = rc - r * C;
+    if (r >= R) return;
+    const int Ec = Dv / C;
+    const int e0 = c * Ec;
+    extern __shared__ float sm[];
+    const int DDc = Dk * Ec;
+    float *S = sm;
+    float *k_s = S + DDc;
+    float *al_s = k_s + Dk;
+    float *q_s = al_s + Dk;
+    float *b_s = q_s + Dk;
+    float *pred = b_s + Dk;
+    float *er = pred + Ec;
+    float *z = er + Ec;
+    for (int i = threadIdx.x; i < DDc; i += blockDim.x) S[i] = 0.f;
+    __syncthreads();
+    const long long DD = (long long)Dk * Dv;
+    for (int t = 0; t < L; ++t)
+    {
+        const long long rt = (long long)r * L + t;
+        for (int i = threadIdx.x; i < DDc; i += blockDim.x)
+        {
+            const int d = i / Ec;
+            const int ee = i - d * Ec;
+            states[rt * DD + (long long)d * Dv + (e0 + ee)] = S[i];
+        }
+        if (threadIdx.x < Dk)
+        {
+            const int d = threadIdx.x;
+            k_s[d] = k[rt * Dk + d];
+            al_s[d] = alpha[rt * Dk + d];
+            q_s[d] = q[rt * Dk + d];
+            b_s[d] = b[rt * Dk + d];
+        }
+        __syncthreads();
+        for (int ee = threadIdx.x; ee < Ec; ee += blockDim.x)
+        {
+            float pr = 0.f, er_v = 0.f;
+            for (int d = 0; d < Dk; ++d)
+            {
+                const float P = al_s[d] * S[d * Ec + ee];
+                pr += k_s[d] * P;
+                er_v += b_s[d] * P;
+            }
+            pred[ee] = pr;
+            er[ee] = er_v;
+        }
+        __syncthreads();
+        const float gam = gamma[rt];
+        for (int ee = threadIdx.x; ee < Ec; ee += blockDim.x)
+        {
+            const int e = e0 + ee;
+            const int g = fcda_group_of(e, Dv, G);
+            const float sv = s[rt * G + g];
+            z[ee] = w[rt * Dv + e] + gam * sv * (v[rt * Dv + e] - pred[ee]) - er[ee];
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < DDc; i += blockDim.x)
+        {
+            const int d = i / Ec;
+            const int ee = i - d * Ec;
+            S[i] = al_s[d] * S[i] + k_s[d] * z[ee];
+        }
+        __syncthreads();
+        for (int ee = threadIdx.x; ee < Ec; ee += blockDim.x)
+        {
+            float acc = 0.f;
+            for (int d = 0; d < Dk; ++d) acc += q_s[d] * S[d * Ec + ee];
+            o[rt * Dv + (e0 + ee)] = acc;
+        }
+        __syncthreads();
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_fcda_bw_split_k(const float *q, const float *k, const float *v,
+                                                const float *b, const float *w, const float *alpha,
+                                                const float *s, const float *gamma,
+                                                const float *dop, const float *states, float *dq,
+                                                float *dk, float *dv, float *db, float *dw,
+                                                float *dal, float *ds, float *dga, float *adj,
+                                                int R, int L, int Dk, int Dv, int G, int C,
+                                                float *scratch)
+{
+    (void)adj;
+    TAPE_PDL_SYNC();
+    const int rc = blockIdx.x;
+    const int r = rc / C;
+    const int c = rc - r * C;
+    if (r >= R) return;
+    const int Ec = Dv / C;
+    const int e0 = c * Ec;
+    extern __shared__ float sm[];
+    const int DDc = Dk * Ec;
+    float *Adj = sm;
+    float *k_s = Adj + DDc;
+    float *al_s = k_s + Dk;
+    float *q_s = al_s + Dk;
+    float *b_s = q_s + Dk;
+    float *pred = b_s + Dk;
+    float *er = pred + Ec;
+    float *z_s = er + Ec;
+    float *dop_s = z_s + Ec;
+    float *dz_s = dop_s + Ec;
+    float *djs_s = dz_s + Ec;
+    float *v_s = djs_s + Ec;
+    float *w_s = v_s + Ec;
+    __shared__ float red[128];
+    for (int i = threadIdx.x; i < DDc; i += blockDim.x) Adj[i] = 0.f;
+    __syncthreads();
+    const long long DD = (long long)Dk * Dv;
+    const long long RLDk = (long long)R * L * Dk;
+    const long long RL = (long long)R * L;
+    float *pdq = scratch + (long long)c * RLDk;
+    float *pdk = scratch + (long long)C * RLDk + (long long)c * RLDk;
+    float *pdb = scratch + 2 * (long long)C * RLDk + (long long)c * RLDk;
+    float *pdal = scratch + 3 * (long long)C * RLDk + (long long)c * RLDk;
+    float *pdga = scratch + 4 * (long long)C * RLDk + (long long)c * RL;
+    for (int t = L - 1; t >= 0; --t)
+    {
+        const long long rt = (long long)r * L + t;
+        const float *stp = states + rt * DD;
+        if (threadIdx.x < Dk)
+        {
+            const int d = threadIdx.x;
+            k_s[d] = k[rt * Dk + d];
+            al_s[d] = alpha[rt * Dk + d];
+            q_s[d] = q[rt * Dk + d];
+            b_s[d] = b[rt * Dk + d];
+        }
+        for (int ee = threadIdx.x; ee < Ec; ee += blockDim.x)
+        {
+            const int e = e0 + ee;
+            dop_s[ee] = dop[rt * Dv + e];
+            v_s[ee] = v[rt * Dv + e];
+            w_s[ee] = w[rt * Dv + e];
+        }
+        __syncthreads();
+        for (int ee = threadIdx.x; ee < Ec; ee += blockDim.x)
+        {
+            const int e = e0 + ee;
+            float pr = 0.f, er_v = 0.f;
+            for (int d = 0; d < Dk; ++d)
+            {
+                const float P = al_s[d] * stp[d * Dv + e];
+                pr += k_s[d] * P;
+                er_v += b_s[d] * P;
+            }
+            pred[ee] = pr;
+            er[ee] = er_v;
+        }
+        __syncthreads();
+        const float gam = gamma[rt];
+        for (int ee = threadIdx.x; ee < Ec; ee += blockDim.x)
+        {
+            const int e = e0 + ee;
+            const int g = fcda_group_of(e, Dv, G);
+            const float sv = s[rt * G + g];
+            z_s[ee] = w_s[ee] + gam * sv * (v_s[ee] - pred[ee]) - er[ee];
+        }
+        __syncthreads();
+        if (dq)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                const float ad = al_s[d];
+                const float kd = k_s[d];
+                for (int ee = 0; ee < Ec; ++ee)
+                {
+                    const int e = e0 + ee;
+                    const float P = ad * stp[d * Dv + e];
+                    acc += (P + kd * z_s[ee]) * dop_s[ee];
+                }
+                pdq[(long long)rt * Dk + d] = acc;
+            }
+        }
+        for (int i = threadIdx.x; i < DDc; i += blockDim.x)
+        {
+            const int d = i / Ec;
+            const int ee = i - d * Ec;
+            Adj[i] += q_s[d] * dop_s[ee];
+        }
+        __syncthreads();
+        for (int ee = threadIdx.x; ee < Ec; ee += blockDim.x)
+        {
+            float acc = 0.f;
+            for (int d = 0; d < Dk; ++d) acc += k_s[d] * Adj[d * Ec + ee];
+            dz_s[ee] = acc;
+        }
+        __syncthreads();
+        if (dk)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                for (int ee = 0; ee < Ec; ++ee) acc += Adj[d * Ec + ee] * z_s[ee];
+                pdk[(long long)rt * Dk + d] = acc;
+            }
+        }
+        if (db)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                const float ad = al_s[d];
+                for (int ee = 0; ee < Ec; ++ee)
+                {
+                    const int e = e0 + ee;
+                    acc += (ad * stp[d * Dv + e]) * (-dz_s[ee]);
+                }
+                pdb[(long long)rt * Dk + d] = acc;
+            }
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < DDc; i += blockDim.x)
+        {
+            const int d = i / Ec;
+            const int ee = i - d * Ec;
+            Adj[i] += b_s[d] * (-dz_s[ee]);
+        }
+        float local_dga = 0.f;
+        for (int ee = threadIdx.x; ee < Ec; ee += blockDim.x)
+        {
+            const int e = e0 + ee;
+            const float du = dz_s[ee];
+            if (dw) dw[rt * Dv + e] += du;
+            const int g = fcda_group_of(e, Dv, G);
+            const float sv = s[rt * G + g];
+            const float djs = gam * sv * du;
+            djs_s[ee] = djs;
+            if (dv) dv[rt * Dv + e] += djs;
+            const float vp = v_s[ee] - pred[ee];
+            if (ds) atomicAdd(ds + rt * G + g, gam * vp * du);
+            local_dga += sv * vp * du;
+        }
+        red[threadIdx.x] = local_dga;
+        __syncthreads();
+        for (int st = blockDim.x / 2; st > 0; st >>= 1)
+        {
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+            __syncthreads();
+        }
+        if (dga && threadIdx.x == 0) pdga[rt] = red[0];
+        __syncthreads();
+        if (dk)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                const float ad = al_s[d];
+                for (int ee = 0; ee < Ec; ++ee)
+                {
+                    const int e = e0 + ee;
+                    acc += (ad * stp[d * Dv + e]) * (-djs_s[ee]);
+                }
+                pdk[(long long)rt * Dk + d] += acc;
+            }
+        }
+        for (int i = threadIdx.x; i < DDc; i += blockDim.x)
+        {
+            const int d = i / Ec;
+            const int ee = i - d * Ec;
+            Adj[i] += k_s[d] * (-djs_s[ee]);
+        }
+        __syncthreads();
+        for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+        {
+            if (dal)
+            {
+                float acc = 0.f;
+                for (int ee = 0; ee < Ec; ++ee)
+                {
+                    const int e = e0 + ee;
+                    acc += Adj[d * Ec + ee] * stp[d * Dv + e];
+                }
+                pdal[(long long)rt * Dk + d] = acc;
+            }
+        }
+        for (int i = threadIdx.x; i < DDc; i += blockDim.x)
+        {
+            const int d = i / Ec;
+            Adj[i] *= al_s[d];
+        }
+        __syncthreads();
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_fcda_bw_split_reduce_k(const float *scratch, float *dq, float *dk,
+                                                       float *db, float *dal, float *dga, int R,
+                                                       int L, int Dk, int C)
+{
+    TAPE_PDL_SYNC();
+    const long long n = (long long)R * L * Dk;
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n)
+    {
+        float sq = 0.f, sk = 0.f, sb = 0.f, sal = 0.f;
+        for (int c = 0; c < C; ++c)
+        {
+            const long long base = (long long)c * n + idx;
+            if (dq) sq += scratch[base];
+            if (dk) sk += scratch[(long long)C * n + base];
+            if (db) sb += scratch[2 * (long long)C * n + base];
+            if (dal) sal += scratch[3 * (long long)C * n + base];
+        }
+        if (dq) dq[idx] += sq;
+        if (dk) dk[idx] += sk;
+        if (db) db[idx] += sb;
+        if (dal) dal[idx] += sal;
+    }
+    const long long rl = (long long)R * L;
+    const long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (dga && j < rl)
+    {
+        const float *pg = scratch + 4 * (long long)C * n;
+        float sg = 0.f;
+        for (int c = 0; c < C; ++c) sg += pg[(long long)c * rl + j];
+        dga[j] += sg;
+    }
+    TAPE_PDL_TRIGGER();
 }
 
 // ===========================================================================
@@ -1188,5 +1578,292 @@ extern "C" int tape_launch_moa_scatter_add_dot(const float *src, const int *rows
     if (M > 0)
         TAPE_PDL_LAUNCH(tape_moa_scatter_add_dot_k, M, 128, 0, s, src, rows, hrows, wts, dst, dwr,
                         stride, col, M, H);
+    TAPE_OPS2_END();
+}
+
+// ---------------------------------------------------------------------------
+// Padded fixed-shape MoA helpers (host-sync-free path).
+//
+// Each expert owns a fixed slice of N row/wts slots (an expert can receive at
+// most N token assignments).  Grouping runs on the GPU; padded kernels check
+// i < cnt[e] (device count) and ignore the tail.  This lets the host launch
+// every expert GEMM with the fixed shape M=N, so forward and backward contain
+// no D2H (except the final loss scalars) and no cudaStreamSynchronize.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void tape_moa_build_groups_pad_k(const int *idx, const float *w, int *rows,
+                                                       float *wts, int *cursor, int N, int E,
+                                                       int K)
+{
+    TAPE_PDL_SYNC();
+    const long long nk = (long long)N * K;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nk)
+    {
+        const int n = (int)(i / K);
+        const int e = idx[i];
+        if (e >= 0 && e < E)
+        {
+            const int pos = atomicAdd(cursor + e, 1);
+            if (pos < N)
+            {
+                rows[(long long)e * N + pos] = n;
+                wts[(long long)e * N + pos] = w[i];
+            }
+        }
+    }
+    TAPE_PDL_TRIGGER();
+}
+extern "C" int tape_launch_moa_build_groups_pad(const int *idx, const float *w, int *rows,
+                                                float *wts, int *cursor, int N, int E, int K,
+                                                cudaStream_t s)
+{
+    cudaMemsetAsync(cursor, 0, (size_t)E * sizeof(int), s);
+    const long long nk = (long long)N * K;
+    if (nk > 0)
+        TAPE_PDL_LAUNCH(tape_moa_build_groups_pad_k, (unsigned)((nk + 127) / 128), 128, 0, s,
+                        idx, w, rows, wts, cursor, N, E, K);
+    TAPE_OPS2_END();
+}
+
+extern "C" __global__ void tape_moa_gather_rows_pad_k(const float *x, const int *rows,
+                                                      const float *cnt_e, float *out, int N,
+                                                      int D)
+{
+    TAPE_PDL_SYNC();
+    const long long total = (long long)N * D;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total)
+    {
+        const int r = (int)(i / D);
+        const int d = (int)(i - (long long)r * D);
+        if (r < (int)(*cnt_e))
+        {
+            const int n = rows[r];
+            out[i] = x[(long long)n * D + d];
+        }
+        else
+        {
+            out[i] = 0.f;
+        }
+    }
+    TAPE_PDL_TRIGGER();
+}
+extern "C" int tape_launch_moa_gather_rows_pad(const float *x, const int *rows,
+                                               const float *cnt_e, float *out, int N, int D,
+                                               cudaStream_t s)
+{
+    const long long total = (long long)N * D;
+    if (total > 0)
+        TAPE_PDL_LAUNCH(tape_moa_gather_rows_pad_k, TAPE_OPS2_BLOCKS(total), 256, 0, s, x, rows,
+                        cnt_e, out, N, D);
+    TAPE_OPS2_END();
+}
+
+extern "C" __global__ void tape_moa_gather_rows_scale_pad_k(const float *x, const int *rows,
+                                                            const float *wts, const float *cnt_e,
+                                                            float *out, int N, int D)
+{
+    TAPE_PDL_SYNC();
+    const long long total = (long long)N * D;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total)
+    {
+        const int r = (int)(i / D);
+        const int d = (int)(i - (long long)r * D);
+        if (r < (int)(*cnt_e))
+            out[i] = wts[r] * x[(long long)rows[r] * D + d];
+        else
+            out[i] = 0.f;
+    }
+    TAPE_PDL_TRIGGER();
+}
+extern "C" int tape_launch_moa_gather_rows_scale_pad(const float *x, const int *rows,
+                                                     const float *wts, const float *cnt_e,
+                                                     float *out, int N, int D, cudaStream_t s)
+{
+    const long long total = (long long)N * D;
+    if (total > 0)
+        TAPE_PDL_LAUNCH(tape_moa_gather_rows_scale_pad_k, TAPE_OPS2_BLOCKS(total), 256, 0, s,
+                        x, rows, wts, cnt_e, out, N, D);
+    TAPE_OPS2_END();
+}
+
+extern "C" __global__ void tape_moa_sparse_swiglu_acc_pad_k(const float *gu, const int *rows,
+                                                            const float *wts, const float *cnt_e,
+                                                            float *h, int N, int H)
+{
+    TAPE_PDL_SYNC();
+    const int i = blockIdx.x;
+    if (i >= N || i >= (int)(*cnt_e)) return;
+    const int n = rows[i];
+    const float w = wts[i];
+    for (int hh = threadIdx.x; hh < H; hh += blockDim.x)
+    {
+        const float gv = gu[(long long)i * 2 * H + hh];
+        const float uv = gu[(long long)i * 2 * H + H + hh];
+        const float s = 1.f / (1.f + expf(-gv));
+        h[(long long)n * H + hh] += w * gv * s * uv;
+    }
+    TAPE_PDL_TRIGGER();
+}
+extern "C" int tape_launch_moa_sparse_swiglu_acc_pad(const float *gu, const int *rows,
+                                                     const float *wts, const float *cnt_e,
+                                                     float *h, int N, int H, cudaStream_t s)
+{
+    if (N > 0)
+        TAPE_PDL_LAUNCH(tape_moa_sparse_swiglu_acc_pad_k, N, 128, 0, s, gu, rows, wts, cnt_e, h,
+                        N, H);
+    TAPE_OPS2_END();
+}
+
+extern "C" __global__ void tape_moa_sparse_acc_pad_k(const float *src, const int *rows,
+                                                     const float *wts, const float *cnt_e,
+                                                     float *dst, int N, int D)
+{
+    TAPE_PDL_SYNC();
+    const long long total = (long long)N * D;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total)
+    {
+        const int r = (int)(i / D);
+        if (r < (int)(*cnt_e))
+        {
+            const int d = (int)(i - (long long)r * D);
+            dst[(long long)rows[r] * D + d] += wts[r] * src[i];
+        }
+    }
+    TAPE_PDL_TRIGGER();
+}
+extern "C" int tape_launch_moa_sparse_acc_pad(const float *src, const int *rows,
+                                              const float *wts, const float *cnt_e, float *dst,
+                                              int N, int D, cudaStream_t s)
+{
+    const long long total = (long long)N * D;
+    if (total > 0)
+        TAPE_PDL_LAUNCH(tape_moa_sparse_acc_pad_k, TAPE_OPS2_BLOCKS(total), 256, 0, s, src, rows,
+                        wts, cnt_e, dst, N, D);
+    TAPE_OPS2_END();
+}
+
+extern "C" __global__ void tape_moa_scatter_add_pad_k(const float *src, const int *rows,
+                                                      const float *cnt_e, float *dst, int N,
+                                                      int D)
+{
+    TAPE_PDL_SYNC();
+    const long long total = (long long)N * D;
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total)
+    {
+        const int r = (int)(i / D);
+        if (r < (int)(*cnt_e))
+        {
+            const int d = (int)(i - (long long)r * D);
+            dst[(long long)rows[r] * D + d] += src[i];
+        }
+    }
+    TAPE_PDL_TRIGGER();
+}
+extern "C" int tape_launch_moa_scatter_add_pad(const float *src, const int *rows,
+                                               const float *cnt_e, float *dst, int N, int D,
+                                               cudaStream_t s)
+{
+    const long long total = (long long)N * D;
+    if (total > 0)
+        TAPE_PDL_LAUNCH(tape_moa_scatter_add_pad_k, TAPE_OPS2_BLOCKS(total), 256, 0, s, src, rows,
+                        cnt_e, dst, N, D);
+    TAPE_OPS2_END();
+}
+
+extern "C" __global__ void tape_moa_sparse_swiglu_bw_pad_k(const float *gu, const float *dh,
+                                                           const int *rows, const float *wts,
+                                                           const float *cnt_e, float *dgu,
+                                                           float *dwr, int stride, int col,
+                                                           int N, int H)
+{
+    TAPE_PDL_SYNC();
+    const int i = blockIdx.x;
+    if (i >= N) return;
+    if (i >= (int)(*cnt_e))
+    {
+        for (int hh = threadIdx.x; hh < 2 * H; hh += blockDim.x)
+            dgu[(long long)i * 2 * H + hh] = 0.f;
+        return;
+    }
+    __shared__ float red[128];
+    const int n = rows[i];
+    const float w = wts[i];
+    float dot = 0.f;
+    for (int hh = threadIdx.x; hh < H; hh += blockDim.x)
+    {
+        const float gv = gu[(long long)i * 2 * H + hh];
+        const float uv = gu[(long long)i * 2 * H + H + hh];
+        const float s = 1.f / (1.f + expf(-gv));
+        const float hn = dh[(long long)n * H + hh];
+        dot += hn * (gv * s * uv);
+        const float du = w * hn;
+        dgu[(long long)i * 2 * H + hh] = du * uv * s * (1.f + gv - gv * s);
+        dgu[(long long)i * 2 * H + H + hh] = du * gv * s;
+    }
+    red[threadIdx.x] = dot;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1)
+    {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) dwr[(long long)n * stride + col] = red[0];
+    TAPE_PDL_TRIGGER();
+}
+extern "C" int tape_launch_moa_sparse_swiglu_bw_pad(const float *gu, const float *dh,
+                                                    const int *rows, const float *wts,
+                                                    const float *cnt_e, float *dgu, float *dwr,
+                                                    int stride, int col, int N, int H,
+                                                    cudaStream_t s)
+{
+    if (N > 0)
+        TAPE_PDL_LAUNCH(tape_moa_sparse_swiglu_bw_pad_k, N, 128, 0, s, gu, dh, rows, wts, cnt_e,
+                        dgu, dwr, stride, col, N, H);
+    TAPE_OPS2_END();
+}
+
+extern "C" __global__ void tape_moa_scatter_add_dot_pad_k(const float *src, const int *rows,
+                                                          const float *hrows, const float *wts,
+                                                          const float *cnt_e, float *dst,
+                                                          float *dwr, int stride, int col, int N,
+                                                          int H)
+{
+    TAPE_PDL_SYNC();
+    const int i = blockIdx.x;
+    if (i >= N || i >= (int)(*cnt_e)) return;
+    __shared__ float red[128];
+    const int n = rows[i];
+    const float *sr = src + (long long)i * H;
+    const float *hr = hrows + (long long)i * H;
+    float acc = 0.f;
+    for (int hh = threadIdx.x; hh < H; hh += blockDim.x)
+    {
+        const float v = sr[hh];
+        acc += hr[hh] * v;
+        dst[(long long)n * H + hh] += v;
+    }
+    red[threadIdx.x] = acc;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1)
+    {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) dwr[(long long)n * stride + col] = red[0] / wts[i];
+    TAPE_PDL_TRIGGER();
+}
+extern "C" int tape_launch_moa_scatter_add_dot_pad(const float *src, const int *rows,
+                                                   const float *hrows, const float *wts,
+                                                   const float *cnt_e, float *dst, float *dwr,
+                                                   int stride, int col, int N, int H,
+                                                   cudaStream_t s)
+{
+    if (N > 0)
+        TAPE_PDL_LAUNCH(tape_moa_scatter_add_dot_pad_k, N, 128, 0, s, src, rows, hrows, wts,
+                        cnt_e, dst, dwr, stride, col, N, H);
     TAPE_OPS2_END();
 }

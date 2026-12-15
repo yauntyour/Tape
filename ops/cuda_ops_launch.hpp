@@ -97,7 +97,7 @@ extern "C"
                             const float *gamma, const float *dop, const float *states,
                             float *dq, float *dk, float *dv, float *db, float *dw, float *dal,
                             float *ds, float *dga, float *adj, int R, int L, int Dk, int Dv,
-                            int G, cudaStream_t st);
+                            int G, cudaStream_t st, float *scratch);
 
     // ---- MoA ---------------------------------------------------------------
     int tape_launch_moa_logits_add(const float *logits, const float *bias, const float *residual,
@@ -146,6 +146,30 @@ extern "C"
     int tape_launch_moa_scatter_add_dot(const float *src, const int *rows, const float *hrows,
                                         const float *wts, float *dst, float *dwr, int stride,
                                         int col, int M, int H, cudaStream_t s);
+    // Padded fixed-shape (device-side grouped, host-sync-free) MoA helpers.
+    int tape_launch_moa_build_groups_pad(const int *idx, const float *w, int *rows, float *wts,
+                                         int *cursor, int N, int E, int K, cudaStream_t s);
+    int tape_launch_moa_gather_rows_pad(const float *x, const int *rows, const float *cnt_e,
+                                        float *out, int N, int D, cudaStream_t s);
+    int tape_launch_moa_gather_rows_scale_pad(const float *x, const int *rows, const float *wts,
+                                              const float *cnt_e, float *out, int N, int D,
+                                              cudaStream_t s);
+    int tape_launch_moa_sparse_swiglu_acc_pad(const float *gu, const int *rows, const float *wts,
+                                              const float *cnt_e, float *h, int N, int H,
+                                              cudaStream_t s);
+    int tape_launch_moa_sparse_acc_pad(const float *src, const int *rows, const float *wts,
+                                       const float *cnt_e, float *dst, int N, int D,
+                                       cudaStream_t s);
+    int tape_launch_moa_scatter_add_pad(const float *src, const int *rows, const float *cnt_e,
+                                        float *dst, int N, int D, cudaStream_t s);
+    int tape_launch_moa_sparse_swiglu_bw_pad(const float *gu, const float *dh, const int *rows,
+                                             const float *wts, const float *cnt_e, float *dgu,
+                                             float *dwr, int stride, int col, int N, int H,
+                                             cudaStream_t s);
+    int tape_launch_moa_scatter_add_dot_pad(const float *src, const int *rows,
+                                            const float *hrows, const float *wts,
+                                            const float *cnt_e, float *dst, float *dwr,
+                                            int stride, int col, int N, int H, cudaStream_t s);
 }
 
 #endif // __TAPE_OPS_CUDA_OPS_LAUNCH_H__

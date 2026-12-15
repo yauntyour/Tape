@@ -676,6 +676,91 @@ namespace Tape
                 }
             }
 
+#if defined(TAPE_HAS_CUDA)
+            // GPU-direct gradient all-reduce (no host round trip / shared
+            // memory): pack each parameter's device gradient slot into
+            // `dev.bucket_ptr()` with D2D copies on the backend stream, run the
+            // device collective (CUDA IPC P2P over PCIe), then scatter the
+            // reduced bucket back into the device gradient slots.  The host
+            // mirrors stay stale on purpose (host=false), so the optimizer step
+            // consumes the device gradients directly.
+            template <class DevCommT>
+            void all_reduce_grads_device(DevCommT &dev, float *extra = nullptr,
+                                         size_t n_extra = 0)
+            {
+                auto &cb = cuda_be::backend();
+                if (!cb.ok()) tape_fail("all_reduce_grads_device: CUDA backend unavailable");
+                cudaStream_t st = cb.stream();
+                float *bucket = dev.bucket_ptr();
+                const size_t cap = dev.capacity_floats();
+                if (!bucket) tape_fail("all_reduce_grads_device: null device bucket");
+
+                size_t off = 0;
+                for (auto &nm : grad_names_)
+                {
+                    tape_.grad_meta(nm);
+                    size_t gn = 0;
+                    auto gp = cb.grad_dev_ptr(tape_, nm, gn);
+                    if (off + gn > cap)
+                        tape_fail("all_reduce_grads_device: bucket capacity exceeded");
+                    if (gn)
+                    {
+                        cudaError_t e = cudaMemcpyAsync(
+                            bucket + off, reinterpret_cast<const void *>(gp),
+                            gn * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                        if (e != cudaSuccess)
+                            tape_fail(std::string("device DDP gather: ") +
+                                      cudaGetErrorString(e));
+                    }
+                    off += gn;
+                }
+                if (n_extra)
+                {
+                    if (off + n_extra > cap)
+                        tape_fail("all_reduce_grads_device: extra payload exceeds bucket");
+                    cudaError_t e = cudaMemcpyAsync(bucket + off, extra,
+                                                    n_extra * sizeof(float),
+                                                    cudaMemcpyHostToDevice, st);
+                    if (e != cudaSuccess)
+                        tape_fail(std::string("device DDP extra H2D: ") +
+                                  cudaGetErrorString(e));
+                }
+                dev.all_reduce(off + n_extra);
+                if (n_extra)
+                {
+                    cudaError_t e = cudaMemcpyAsync(extra, bucket + off,
+                                                    n_extra * sizeof(float),
+                                                    cudaMemcpyDeviceToHost, st);
+                    if (e != cudaSuccess)
+                        tape_fail(std::string("device DDP extra D2H: ") +
+                                  cudaGetErrorString(e));
+                    cudaError_t se = cudaStreamSynchronize(st);
+                    if (se != cudaSuccess)
+                        tape_fail(std::string("device DDP extra sync: ") +
+                                  cudaGetErrorString(se));
+                }
+                off = 0;
+                for (auto &nm : grad_names_)
+                {
+                    size_t gn = 0;
+                    auto gp = cb.grad_dev_ptr(tape_, nm, gn);
+                    if (gn)
+                    {
+                        cudaError_t e = cudaMemcpyAsync(
+                            reinterpret_cast<void *>(gp), bucket + off,
+                            gn * sizeof(float), cudaMemcpyDeviceToDevice, st);
+                        if (e != cudaSuccess)
+                            tape_fail(std::string("device DDP scatter: ") +
+                                      cudaGetErrorString(e));
+                    }
+                    cb.mark_grad_device(tape_, nm);
+                    off += gn;
+                }
+                pending_collectives_ = 0;
+                pending_bytes_ = 0;
+            }
+#endif
+
             // ---- steps (3)..(7) in protocol order ----------------------------
             // Reads this rank's loss tensor (`loss_key`), runs the backward with
             // the loss gradient scaled by n_r/N, sums the gradients across ranks
@@ -877,6 +962,7 @@ namespace Tape
             }
 
             const std::vector<std::string> &grad_names() const { return grad_names_; }
+            size_t grad_floats() const { return grad_floats_; }
 
         private:
             // One loud warning per DataParallel holding multi-rank weights that

@@ -1584,6 +1584,13 @@ namespace Tape
             return g;
         }
 
+        // Ensure a gradient entry (shape metadata) exists without allocating
+        // or syncing a host buffer — used by the device-direct DDP path.
+        tensor_t &grad_meta(std::string_view name)
+        {
+            return make_grad(name, /*meta_only=*/true);
+        }
+
         // Convenience overload: choose micro-batch accumulation explicitly.
         void backward(std::string_view seed, bool accumulate)
         {
@@ -4612,5 +4619,7 @@ namespace Tape
 // driver.  Included after the engine (it builds on Tape<float>::Optimizer) and
 // at global scope: the header opens Tape::dist itself.  See docs/data_parallel.md.
 #include "parallel/data_parallel.hpp"
+#include "parallel/shm_comm.hpp"
+#include "parallel/p2p_device_comm.hpp"
 
 #endif // __TAPE__H__

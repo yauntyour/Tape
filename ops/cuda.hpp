@@ -147,6 +147,8 @@ namespace Tape
             const std::string &error() const { return err_; }
             int sm_major() const { return major_; }
             int sm_minor() const { return minor_; }
+            int device_index() const { return device_index_; }
+            cudaStream_t stream() const { return stream_; }
             size_t peak_bytes() const { return peak_; }
             size_t current_bytes() const { return cur_; }
 
@@ -160,10 +162,20 @@ namespace Tape
                 cudaError_t ce = cudaGetDeviceCount(&count);
                 if (ce != cudaSuccess) return fail(std::string("cudaGetDeviceCount: ") + cudaGetErrorString(ce));
                 if (count <= 0) return fail("no CUDA device");
-                ce = cudaSetDevice(0);
+                int dev = 0;
+                if (const char *td = std::getenv("TAPE_CUDA_DEVICE"))
+                {
+                    char *end = nullptr;
+                    long v = std::strtol(td, &end, 10);
+                    if (!end || end == td || v < 0 || v >= count)
+                        return fail(std::string("TAPE_CUDA_DEVICE invalid: ") + td);
+                    dev = (int)v;
+                }
+                device_index_ = dev;
+                ce = cudaSetDevice(dev);
                 if (ce != cudaSuccess) return fail(std::string("cudaSetDevice: ") + cudaGetErrorString(ce));
                 cudaDeviceProp prop{};
-                ce = cudaGetDeviceProperties(&prop, 0);
+                ce = cudaGetDeviceProperties(&prop, dev);
                 if (ce != cudaSuccess) return fail(std::string("cudaGetDeviceProperties: ") + cudaGetErrorString(ce));
                 major_ = prop.major;
                 minor_ = prop.minor;
@@ -1155,6 +1167,36 @@ namespace Tape
                 }
             }
 
+            // Device-direct DDP support: return the device gradient slot of a
+            // parameter without a host round trip (allocating/zeroing it if the
+            // local graph never touched the parameter).
+            template <typename TapeT>
+            CUdeviceptr grad_dev_ptr(TapeT &tp, const std::string &name, size_t &n_floats)
+            {
+                auto git = tp.grads.find(name);
+                if (git == tp.grads.end()) tape_fail("CUDA: gradient buffer missing: " + name);
+                n_floats = git->second.size();
+                DevEntry &e = slot(key(&tp, "g/", name), n_floats * sizeof(float));
+                if (!e.dev || !e.d)
+                {
+                    if (n_floats) zero_dev(e.d, n_floats);
+                    e.dev = true;
+                    e.host = false;
+                    e.rounded = false;
+                }
+                return e.d;
+            }
+
+            template <typename TapeT>
+            void mark_grad_device(TapeT &tp, const std::string &name)
+            {
+                auto it = devs_.find(key(&tp, "g/", name));
+                if (it == devs_.end()) return;
+                it->second.dev = true;
+                it->second.host = false;
+                it->second.rounded = false;
+            }
+
             template <typename TapeT>
             void forward(TapeT &tp, op<float> &o);
             template <typename TapeT>
@@ -1251,6 +1293,7 @@ namespace Tape
             bool tried_ = false, ok_ = false;
             bool graph_enabled_ = true;
             bool tf32_ = false;
+            int device_index_ = 0;
             bool capturing_ = false, capture_ok_ = false;
             int saved_pdl_ = 1, capture_depth_ = 0;
             uint64_t mem_gen_ = 0;
@@ -2506,6 +2549,19 @@ namespace Tape
                 };
                 CUdeviceptr dq = gslot(0), dk = gslot(1), dv = gslot(2), db = gslot(3);
                 CUdeviceptr dw = gslot(4), dal = gslot(5), ds = gslot(6), dga = gslot(7);
+                float *fcda_scratch = nullptr;
+                const int fcda_C = 8;
+                if (Dv % fcda_C == 0 && G % fcda_C == 0)
+                {
+                    const size_t n_scratch =
+                        (size_t)4 * (size_t)fcda_C * (size_t)R * (size_t)L * (size_t)Dk +
+                        (size_t)fcda_C * (size_t)R * (size_t)L;
+                    DevEntry &fs = slot(key(&tp, "fcda_scratch/", std::string()), n_scratch * sizeof(float));
+                    fs.dev = true;
+                    fs.host = false;
+                    fs.rounded = false;
+                    fcda_scratch = fp(fs.d);
+                }
                 check_launch(tape_launch_fcda_bw(cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]),
                                                  cfp(ip[4]), cfp(ip[5]), cfp(ip[6]), cfp(ip[7]),
                                                  cfp(dop), cfp(states.d),
@@ -2514,7 +2570,7 @@ namespace Tape
                                                  dw ? fp(dw) : nullptr, dal ? fp(dal) : nullptr,
                                                  ds ? fp(ds) : nullptr, dga ? fp(dga) : nullptr,
                                                  adj_ptr ? fp(adj_ptr) : nullptr, R, L, Dk, Dv,
-                                                 G, stream_),
+                                                 G, stream_, fcda_scratch),
                              "tape_fcda_bw");
                 if (dq) wrote(key(&tp, "g/", o.in_names[0]), false);
                 if (dk) wrote(key(&tp, "g/", o.in_names[1]), false);
