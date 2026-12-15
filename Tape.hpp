@@ -4608,4 +4608,9 @@ namespace Tape
 
 } // namespace Tape
 
+// Data-parallel (multi-rank) training: Comm transport + DataParallel step
+// driver.  Included after the engine (it builds on Tape<float>::Optimizer) and
+// at global scope: the header opens Tape::dist itself.  See docs/data_parallel.md.
+#include "parallel/data_parallel.hpp"
+
 #endif // __TAPE__H__

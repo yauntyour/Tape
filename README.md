@@ -35,6 +35,7 @@ OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加�
 | 工具集与 I/O | `Tape::util`（随机/设备/范数/CLI）+ `Tape::io` safetensors（复用 TensorN/core/HF，内置 single-header json.hpp） |
 | PyTorch 互操作 | 训练后导出 safetensors（PyTorch state_dict 命名）；PyTorch 可 `strict=True` 加载并复现 logits/loss/梯度（~1e-6 / ~1e-8） |
 | 可观测性 | 前向/反向/优化器分段时间、Host RSS、设备分配峰值、loss 对齐 |
+| 数据并行 | `Tape::dist`：`Comm`（rank/world/barrier/all_reduce_sum/all_gather/broadcast）+ `DataParallel` 一步协议——相同初始化 → 广播 → 本地 loss → 本地反向（`n_r/N` 本地算）→ **一次**梯度桶全归约（loss 搭便车回来）→ 更新；与 loss 家族无关（CE / MSE / aux / sum 各按其归一化形状落因子，见 `LossMode`），batch 耦合 loss 用 `sync_tensor_mean` 先归约充分统计量 + `LossMode::GlobalSynced`；`ThreadComm` 用同进程多线程即可在单卡机器上验证 |
 
 ## 快速开始
 
@@ -293,7 +294,9 @@ ops/
   reduction.hpp          # 归约/argmax
   cuda.hpp               # 原生 CUDA 后端（NVRTC + Driver + cuBLAS）
 TensorN/                 # TensorN 子模块（tensor/operations/BLAS/HF + json.hpp + cnpy）
-tests/                   # 9 组算子/优化器测试 + CUDA 对齐测试 + 运行脚本
+parallel/
+  data_parallel.hpp      # 数据并行：Comm 传输接口 + ThreadComm（同进程多线程）+ DataParallel 一步协议
+tests/                   # 9 组算子/优化器测试 + 数据并行 + CUDA 对齐测试 + 运行脚本
 tools/                   # 基准与绘图脚本
 example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 架构图/基准图
 docs/                    # 设计指南、CUDA 后端、基准报告
@@ -312,6 +315,12 @@ docs/                    # 设计指南、CUDA 后端、基准报告
 - PyTorch 互操作：C++ 训练的精简 GPT 导出 safetensors，PyTorch `strict=True`
   加载并复现 logits（~1e-6）、loss 与梯度（~1e-8）。
 - CUDA 对齐测试：同权重下 CPU/CUDA 的 loss 与前向逐位一致，反向梯度最大误差 < 1e-7。
+- 数据并行（`tests/dp_threads.cpp`）：4 个 rank 各一线程各一份 Tape/优化器/shard，跑
+  "相同初始化 → 广播 → 本地 loss → 反向（`n_r/N` 本地算）→ **一次**梯度桶全归约（loss 搭便车）
+  → 更新"；对照单卡大 batch 参考，loss / 首步梯度 / 最终权重全部一致，各 rank 权重逐位相同。
+  `--loss` 覆盖六种归一化形状（`ce_head` / `xent` / `mse` / `bal` / `sumsq` / `kl`）全部对齐；
+  `--loss rbal` 演示 batch 耦合 loss 先 `sync_tensor_mean` 归约充分统计量后同样精确
+  （`--loss rbal_raw` 不同步 → 偏差 52% 的反证）；`--no-grad-reduce` 反证梯度归约不可省。
 - 基准脚本可重复生成上表与图表（见下）。
 
 ```bash
@@ -337,6 +346,7 @@ python tools/plot_benchmark.py --data tools/bench_results.json --out example/ben
 
 - [文档索引](docs/README.md)
 - [设计指南](docs/design_guide.md)：算子模型、调度、精度、优化器、MoE、CUDA、性能分析。
+- [数据并行](docs/data_parallel.md)：多 rank 一步协议、`LossMode`（CE/MSE/aux/sum 各自的因子落点）、loss 收集归约、梯度全归约、`Comm` 传输层、batch 耦合 loss 的边界与单机多线程验证。
 - [CUDA 后端](docs/cuda_backend.md)：运行时加载、设备镜像、流序、BF16、支持算子与排错。
 - [工具集与权重 I/O](docs/utilities.md)：Tape::util / Optimizer::num_params / Tape::io / TensorN HF。
 - [基准报告](docs/benchmark_report.md)：环境、方法、原始数据、拆解、限制与复现。
@@ -349,6 +359,11 @@ python tools/plot_benchmark.py --data tools/bench_results.json --out example/ben
 - `Hybrid` 适合分支图；顺序链仍建议 `Eager`（少一次 DAG/线程池调度）。
 - Windows + WDDM 的 kernel launch/同步开销高于 Linux；CUDA Graph、cuBLASLt 融合
   epilogue 与 BF16 tensor-core 是下一步优化点。
+- 数据并行：`Tape::dist` 的集合通信在 host 侧（多卡应换 NCCL 设备端）；**多个 Tape
+  （多个 rank 线程）共享同一张 CUDA 卡在该后端上是竞态的**（实测约 1/5 次分叉），
+  测试默认拒绝该配置（需 `--share-device`，且对比降为 INFO），多 rank 验证走 CPU 线程
+  或 `--cuda --ranks 1`。`sync_tensor`（batch 耦合 loss 的充分统计量同步）插在图中间，
+  要求 Eager 策略。
 
 ## License
 

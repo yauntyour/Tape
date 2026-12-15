@@ -6,6 +6,7 @@
 | [工具集与权重 I/O](utilities.md) | Tape::util、Optimizer::num_params、Tape::io safetensors（复用 TensorN/core/HF，内置 json.hpp） |
 | [自描述模型包](model_package.md) | capture/save/load、包格式、参数自动分配、训练状态边界、支持层与扩展方式 |
 | [CUDA 后端](cuda_backend.md) | NVRTC + Driver + cuBLAS 运行时加载、设备镜像、单流有序与竞态修复、BF16 语义、算子映射、Hybrid、排错 |
+| [数据并行](data_parallel.md) | 多 rank 一步协议（初始化→广播→本地 loss→收集归约→反向→梯度求和→更新）、`LossMode`（CE/MSE/aux/sum 因子落点）、`Comm` 传输层、batch 耦合 loss 边界、单机多线程验证方法 |
 | [基准报告](benchmark_report.md) | 环境、方法、延迟/拆解/内存/吞吐/数值对齐、PyTorch 对比、注意事项与复现命令 |
 
 ## 图
