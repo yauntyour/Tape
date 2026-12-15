@@ -1,14 +1,13 @@
 #ifndef __TAPE_OPS_CUDA_H__
 #define __TAPE_OPS_CUDA_H__
 // ============================================================================
-// ops/cuda.hpp — native CUDA execution backend.
+// ops/cuda.hpp — native CUDA execution backend (statically linked).
 //
 // Design notes
 // ------------
-// * Header-only and toolchain-agnostic: the host code never includes CUDA
-//   headers and never needs nvcc.  The driver API (nvcuda), NVRTC (runtime
-//   kernel compilation) and cuBLAS are loaded dynamically, so the same binary
-//   still runs on machines without a GPU (Tape simply stays on the CPU path).
+// * CUDA kernels live in ops/cuda_kernels.cu and are compiled by nvcc at build
+//   time.  The host side links CUDA::cudart and CUDA::cublas directly: there is
+//   no NVRTC runtime compilation and no LoadLibrary/dlopen of the CUDA runtime.
 // * Tensors remain host-resident (TensorN); the backend keeps lazily
 //   synchronised device mirrors keyed by (tape, namespace, tensor name).
 //   Kernels are launched asynchronously on one non-blocking stream; host reads
@@ -23,33 +22,31 @@
 //   with CPU work).
 // ============================================================================
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#ifdef near
-#undef near
-#endif
-#ifdef far
-#undef far
-#endif
-#else
-#include <dlfcn.h>
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+
+#include "cuda_launch.hpp"
+#include "cuda_ops_launch.hpp"
+#include "cuda_pdl.cuh"
+
+// Compile-time limit for cached CUDA Graph executables.  With a static forward
+// plan / fixed routing shapes the number of distinct backward graphs is known
+// from the build configuration (train/eval x precision x accumulate variants),
+// so the bound is fixed at compile time instead of growing dynamically.
+#ifndef TAPE_CUDA_GRAPH_CACHE_CAP
+#define TAPE_CUDA_GRAPH_CACHE_CAP 16
 #endif
 
 namespace Tape
@@ -58,587 +55,23 @@ namespace Tape
     {
         using tensor_f = TensorN::Tensor<float>;
 
-        // ------------------------------------------------------------------
-        // Opaque CUDA/driver handle types (ABI-stable across releases).
-        // ------------------------------------------------------------------
-        using CUdevice = int;
+        // Device pointers are kept as integer-typed handles internally (the
+        // host code does byte-offset arithmetic on weight tiles); the runtime
+        // and launcher boundary converts them back to typed pointers.
         using CUdeviceptr = unsigned long long;
-        struct CUctx_st;
-        struct CUmod_st;
-        struct CUfunc_st;
-        struct CUstream_st;
-        struct CUevent_st;
-        struct cublasContext;
-        struct nvrtcProgramOpaque;
 
-        inline const char *kernel_source() noexcept
+        inline float *fp(CUdeviceptr p) noexcept { return reinterpret_cast<float *>(p); }
+        inline const float *cfp(CUdeviceptr p) noexcept { return reinterpret_cast<const float *>(p); }
+        inline void *vp(CUdeviceptr p) noexcept { return reinterpret_cast<void *>(p); }
+        inline const long long *i64p(CUdeviceptr p) noexcept
         {
-            return R"CUDA(
-extern "C" __global__ void tape_fill(float* p, float v, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) p[i] = v;
-}
-
-// round-to-nearest-even, bit-identical to TensorN bfloat16
-extern "C" __global__ void tape_round_bf16(float* p, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-    {
-        unsigned u = __float_as_uint(p[i]);
-        u += ((u >> 16) & 1u) + 0x7FFFu;
-        p[i] = __uint_as_float(u & 0xFFFF0000u);
-    }
-}
-
-extern "C" __global__ void tape_round_copy(const float* x, float* y, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-    {
-        unsigned u = __float_as_uint(x[i]);
-        u += ((u >> 16) & 1u) + 0x7FFFu;
-        y[i] = __uint_as_float(u & 0xFFFF0000u);
-    }
-}
-
-extern "C" __global__ void tape_add(float* dst, const float* src, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] += src[i];
-}
-
-extern "C" __global__ void tape_add_fw(const float* a, const float* b, float* y, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = a[i] + b[i];
-}
-
-extern "C" __global__ void tape_add_bw(const float* g, float* da, float* db, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-    {
-        if (da) da[i] += g[i];
-        if (db) db[i] += g[i];
-    }
-}
-
-extern "C" __global__ void tape_gelu_fw(const float* x, float* y, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-    {
-        float v = x[i];
-        float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);
-        y[i] = 0.5f * v * (1.f + tanhf(u));
-    }
-}
-
-extern "C" __global__ void tape_gelu_bw(const float* x, const float* g, float* dx, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-    {
-        float v = x[i];
-        float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);
-        float t = tanhf(u);
-        float du = 0.7978845608028654f * (1.f + 3.f * 0.044715f * v * v);
-        dx[i] += g[i] * (0.5f * (1.f + t) + 0.5f * v * (1.f - t * t) * du);
-    }
-}
-
-extern "C" __global__ void tape_emb_fw(const float* w, const long long* ids, float* y, int D, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long total = n * D;
-    if (i < total)
-    {
-        long long r = i / D;
-        int c = (int)(i - r * D);
-        long long id = ids[r];
-        y[i] = id >= 0 ? w[id * D + c] : 0.f;
-    }
-}
-
-extern "C" __global__ void tape_emb_bw(const float* dy, const long long* ids, float* dw, int D, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long total = n * D;
-    if (i < total)
-    {
-        long long r = i / D;
-        int c = (int)(i - r * D);
-        long long id = ids[r];
-        if (id >= 0) atomicAdd(dw + id * D + c, dy[i]);
-    }
-}
-
-extern "C" __global__ void tape_gather_fw(const float* x, const long long* ids, float* y, int D, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long total = n * D;
-    if (i < total)
-    {
-        long long r = i / D;
-        int c = (int)(i - r * D);
-        y[i] = x[ids[r] * D + c];
-    }
-}
-
-extern "C" __global__ void tape_gather_bw(const float* dy, const long long* ids, float* dx, int D, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long total = n * D;
-    if (i < total)
-    {
-        long long r = i / D;
-        int c = (int)(i - r * D);
-        atomicAdd(dx + ids[r] * D + c, dy[i]);
-    }
-}
-
-// one block per row; D is the feature dimension.
-extern "C" __global__ void tape_rms_fw(const float* x, const float* w, float* y,
-                                       int D, float eps, int one_plus)
-{
-    __shared__ float red[128];
-    int r = blockIdx.x, d = threadIdx.x;
-    float s = 0.f;
-    for (int j = d; j < D; j += blockDim.x) s += x[(long long)r * D + j] * x[(long long)r * D + j];
-    red[d] = s;
-    __syncthreads();
-    for (int st = blockDim.x / 2; st > 0; st >>= 1)
-    {
-        if (d < st) red[d] += red[d + st];
-        __syncthreads();
-    }
-    float rstd = rsqrtf(red[0] / (float)D + eps);
-    for (int j = d; j < D; j += blockDim.x)
-    {
-        float wi = w[j] + (one_plus ? 1.f : 0.f);
-        y[(long long)r * D + j] = x[(long long)r * D + j] * rstd * wi;
-    }
-}
-
-extern "C" __global__ void tape_rms_bw(const float* x, const float* w, const float* dy,
-                                       float* dx, float* dw, int D, float eps, int one_plus)
-{
-    __shared__ float red[128];
-    int r = blockIdx.x, d = threadIdx.x;
-    float s = 0.f;
-    for (int j = d; j < D; j += blockDim.x) s += x[(long long)r * D + j] * x[(long long)r * D + j];
-    red[d] = s;
-    __syncthreads();
-    for (int st = blockDim.x / 2; st > 0; st >>= 1)
-    {
-        if (d < st) red[d] += red[d + st];
-        __syncthreads();
-    }
-    float rstd = rsqrtf(red[0] / (float)D + eps);
-    float dot = 0.f;
-    for (int j = d; j < D; j += blockDim.x)
-    {
-        float wi = w[j] + (one_plus ? 1.f : 0.f);
-        dot += dy[(long long)r * D + j] * wi * x[(long long)r * D + j];
-    }
-    red[d] = dot;
-    __syncthreads();
-    for (int st = blockDim.x / 2; st > 0; st >>= 1)
-    {
-        if (d < st) red[d] += red[d + st];
-        __syncthreads();
-    }
-    dot = red[0];
-    float c2 = rstd * rstd * rstd / (float)D;
-    for (int j = d; j < D; j += blockDim.x)
-    {
-        float wi = w[j] + (one_plus ? 1.f : 0.f);
-        float xv = x[(long long)r * D + j];
-        float dv = dy[(long long)r * D + j];
-        if (dx) dx[(long long)r * D + j] += dv * rstd * wi - c2 * xv * dot;
-        if (dw) atomicAdd(dw + j, dv * xv * rstd);
-    }
-}
-
-extern "C" __global__ void tape_silu_fw(const float* x, float* y, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = x[i] / (1.f + __expf(-x[i]));
-}
-
-extern "C" __global__ void tape_silu_bw(const float* x, const float* g, float* dx, long long n)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-    {
-        float s = 1.f / (1.f + __expf(-x[i]));
-        dx[i] += g[i] * s * (1.f + x[i] - x[i] * s);
-    }
-}
-
-extern "C" __global__ void tape_bias_add(const float* x, const float* b, float* y, long long n, int D)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = x[i] + b[(int)(i % D)];
-}
-
-extern "C" __global__ void tape_bias_db(const float* g, float* db, int M, int D)
-{
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < D)
-    {
-        float s = 0.f;
-        for (int m = 0; m < M; ++m) s += g[(long long)m * D + c];
-        db[c] += s;
-    }
-}
-
-// row-wise log-sum-exp + mean NLL; loss is atomically accumulated.
-extern "C" __global__ void tape_ce_rows(const float* logits, const long long* tgt,
-                                        float* lse, float* loss, int N, int V)
-{
-    __shared__ float red[256];
-    int r = blockIdx.x;
-    const float* row = logits + (long long)r * V;
-    float mx = -1e38f;
-    for (int v = threadIdx.x; v < V; v += blockDim.x) mx = fmaxf(mx, row[v]);
-    red[threadIdx.x] = mx;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1)
-    {
-        if (threadIdx.x < s) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + s]);
-        __syncthreads();
-    }
-    mx = red[0];
-    float sum = 0.f;
-    for (int v = threadIdx.x; v < V; v += blockDim.x) sum += __expf(row[v] - mx);
-    red[threadIdx.x] = sum;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s > 0; s >>= 1)
-    {
-        if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
-        __syncthreads();
-    }
-    if (threadIdx.x == 0)
-    {
-        float l = mx + __logf(red[0]);
-        lse[r] = l;
-        atomicAdd(loss, (l - row[tgt[r]]) / (float)N);
-    }
-}
-
-extern "C" __global__ void tape_dlogits(const float* logits, const float* lse,
-                                        const long long* tgt, const float* gout,
-                                        float* p, float scale, int N, int V)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    long long total = (long long)N * V;
-    if (i < total)
-    {
-        int r = (int)(i / V);
-        int v = (int)(i - (long long)r * V);
-        float pv = __expf(logits[i] - lse[r]);
-        if (v == (int)tgt[r]) pv -= 1.f;
-        p[i] = pv * scale * gout[0];
-    }
-}
-
-extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float* v,
-                                      long long n, float lr, float b1, float b2,
-                                      float eps, float wd, float bc1, float bc2, float gs)
-{
-    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-    {
-        float gi = g[i] * gs;
-        m[i] = b1 * m[i] + (1.f - b1) * gi;
-        v[i] = b2 * v[i] + (1.f - b2) * gi * gi;
-        float mh = m[i] / bc1;
-        float vh = v[i] / bc2;
-        w[i] -= lr * (mh / (sqrtf(vh) + eps) + wd * w[i]);
-    }
-}
-)CUDA";
+            return reinterpret_cast<const long long *>(p);
         }
 
-        // ------------------------------------------------------------------
-        // Dynamic library helpers
-        // ------------------------------------------------------------------
-#ifdef _WIN32
-        using lib_t = HMODULE;
-        inline lib_t lib_open(const char *name) { return ::LoadLibraryA(name); }
-        inline void *lib_sym(lib_t h, const char *n) { return h ? (void *)::GetProcAddress(h, n) : nullptr; }
-        inline void lib_close(lib_t h) { if (h) ::FreeLibrary(h); }
-#else
-        using lib_t = void *;
-        inline lib_t lib_open(const char *name) { return ::dlopen(name, RTLD_NOW | RTLD_GLOBAL); }
-        inline void *lib_sym(lib_t h, const char *n) { return h ? ::dlsym(h, n) : nullptr; }
-        inline void lib_close(lib_t h) { if (h) ::dlclose(h); }
-#endif
-
-        inline std::vector<std::string> cuda_roots()
+        inline const char *i32p(CUdeviceptr p) noexcept
         {
-            std::vector<std::string> v;
-            if (const char *e = std::getenv("TAPE_CUDA_DIR")) v.emplace_back(e);
-            if (const char *e = std::getenv("CUDA_PATH")) v.emplace_back(e);
-            if (const char *e = std::getenv("CUDA_HOME")) v.emplace_back(e);
-            v.emplace_back("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA");
-            v.emplace_back("D:/x64/CUDA Kit");
-            return v;
+            return reinterpret_cast<const char *>(p);
         }
-
-        inline std::vector<std::string> dll_dirs()
-        {
-            namespace fs = std::filesystem;
-            std::vector<std::string> out;
-            std::error_code ec;
-            for (auto &r : cuda_roots())
-            {
-                std::vector<fs::path> bases;
-                bases.emplace_back(r);
-                if (fs::is_directory(r, ec))
-                    for (auto &e : fs::directory_iterator(r, ec))
-                        if (e.is_directory()) bases.push_back(e.path());
-                for (auto &b : bases)
-                {
-                    out.push_back((b / "bin" / "x64").string());
-                    out.push_back((b / "bin").string());
-                }
-            }
-            return out;
-        }
-
-        inline lib_t open_named(const std::vector<std::string> &names,
-                                const std::vector<std::string> &prefixes)
-        {
-            namespace fs = std::filesystem;
-            for (auto &n : names)
-                if (lib_t h = lib_open(n.c_str())) return h;
-#ifdef _WIN32
-            std::error_code ec;
-            for (auto &d : dll_dirs())
-            {
-                if (!fs::is_directory(d, ec)) continue;
-                for (auto &e : fs::directory_iterator(d, ec))
-                {
-                    const std::string f = e.path().filename().string();
-                    bool hit = false;
-                    for (auto &p : prefixes)
-                        if (f.rfind(p, 0) == 0) hit = true;
-                    if (!hit) continue;
-                    if (f.size() < 4 || f.substr(f.size() - 4) != ".dll") continue;
-                    if (lib_t h = lib_open(e.path().string().c_str())) return h;
-                }
-            }
-#else
-            (void)prefixes;
-#endif
-            return nullptr;
-        }
-
-        // ------------------------------------------------------------------
-        // Driver API
-        // ------------------------------------------------------------------
-        struct Driver
-        {
-            using PFN_cuInit = int (*)(unsigned);
-            using PFN_cuDeviceGet = int (*)(CUdevice *, int);
-            using PFN_cuDeviceGetAttribute = int (*)(int *, int, CUdevice);
-            using PFN_cuCtxCreate = int (*)(CUctx_st **, unsigned, CUdevice);
-            using PFN_cuCtxDestroy = int (*)(CUctx_st *);
-            using PFN_cuCtxSetCurrent = int (*)(CUctx_st *);
-            using PFN_cuModuleLoadData = int (*)(CUmod_st **, const void *);
-            using PFN_cuModuleGetFunction = int (*)(CUfunc_st **, CUmod_st *, const char *);
-            using PFN_cuMemAlloc = int (*)(CUdeviceptr *, size_t);
-            using PFN_cuMemFree = int (*)(CUdeviceptr);
-            using PFN_cuMemcpyH2D = int (*)(CUdeviceptr, const void *, size_t);
-            using PFN_cuMemcpyD2H = int (*)(void *, CUdeviceptr, size_t);
-            using PFN_cuMemcpyH2DAsync = int (*)(CUdeviceptr, const void *, size_t, CUstream_st *);
-            using PFN_cuMemcpyD2HAsync = int (*)(void *, CUdeviceptr, size_t, CUstream_st *);
-            using PFN_cuMemsetD32 = int (*)(CUdeviceptr, unsigned int, size_t);
-            using PFN_cuMemsetD32Async = int (*)(CUdeviceptr, unsigned int, size_t, CUstream_st *);
-            using PFN_cuStreamCreate = int (*)(CUstream_st **, unsigned);
-            using PFN_cuStreamDestroy = int (*)(CUstream_st *);
-            using PFN_cuStreamSynchronize = int (*)(CUstream_st *);
-            using PFN_cuCtxSynchronize = int (*)();
-            using PFN_cuLaunchKernel = int (*)(CUfunc_st *, unsigned, unsigned, unsigned,
-                                               unsigned, unsigned, unsigned, unsigned,
-                                               CUstream_st *, void **, void **);
-
-            lib_t lib = nullptr;
-            int major = 0, minor = 0;
-            std::string name;
-
-            PFN_cuInit Init = nullptr;
-            PFN_cuDeviceGet DeviceGet = nullptr;
-            PFN_cuDeviceGetAttribute DeviceGetAttribute = nullptr;
-            PFN_cuCtxCreate CtxCreate = nullptr;
-            PFN_cuCtxDestroy CtxDestroy = nullptr;
-            PFN_cuCtxSetCurrent CtxSetCurrent = nullptr;
-            PFN_cuModuleLoadData ModuleLoadData = nullptr;
-            PFN_cuModuleGetFunction ModuleGetFunction = nullptr;
-            PFN_cuMemAlloc MemAlloc = nullptr;
-            PFN_cuMemFree MemFree = nullptr;
-            PFN_cuMemcpyH2D MemcpyH2D = nullptr;
-            PFN_cuMemcpyD2H MemcpyD2H = nullptr;
-            PFN_cuMemcpyH2DAsync MemcpyH2DAsync = nullptr;
-            PFN_cuMemcpyD2HAsync MemcpyD2HAsync = nullptr;
-            PFN_cuMemsetD32 MemsetD32 = nullptr;
-            PFN_cuMemsetD32Async MemsetD32Async = nullptr;
-            PFN_cuStreamCreate StreamCreate = nullptr;
-            PFN_cuStreamDestroy StreamDestroy = nullptr;
-            PFN_cuStreamSynchronize StreamSynchronize = nullptr;
-            PFN_cuCtxSynchronize CtxSynchronize = nullptr;
-            PFN_cuLaunchKernel LaunchKernel = nullptr;
-
-            template <typename F>
-            bool bind(F &f, const char *a, const char *b = nullptr)
-            {
-                f = reinterpret_cast<F>(lib_sym(lib, a));
-                if (!f && b) f = reinterpret_cast<F>(lib_sym(lib, b));
-                return f != nullptr;
-            }
-
-            bool load(std::string &err);
-        };
-
-        inline bool Driver::load(std::string &err)
-        {
-#ifdef _WIN32
-            lib = lib_open("nvcuda.dll");
-#else
-            lib = lib_open("libcuda.so.1");
-            if (!lib) lib = lib_open("libcuda.so");
-#endif
-            if (!lib)
-            {
-                err = "CUDA driver library (nvcuda.dll / libcuda.so) not found";
-                return false;
-            }
-            bind(Init, "cuInit");
-            bind(DeviceGet, "cuDeviceGet");
-            bind(DeviceGetAttribute, "cuDeviceGetAttribute");
-            bind(CtxCreate, "cuCtxCreate_v2", "cuCtxCreate");
-            bind(CtxDestroy, "cuCtxDestroy_v2", "cuCtxDestroy");
-            bind(CtxSetCurrent, "cuCtxSetCurrent");
-            bind(ModuleLoadData, "cuModuleLoadData");
-            bind(ModuleGetFunction, "cuModuleGetFunction");
-            bind(MemAlloc, "cuMemAlloc_v2", "cuMemAlloc");
-            bind(MemFree, "cuMemFree_v2", "cuMemFree");
-            bind(MemcpyH2D, "cuMemcpyHtoD_v2", "cuMemcpyHtoD");
-            bind(MemcpyD2H, "cuMemcpyDtoH_v2", "cuMemcpyDtoH");
-            bind(MemcpyH2DAsync, "cuMemcpyHtoDAsync_v2", "cuMemcpyHtoDAsync");
-            bind(MemcpyD2HAsync, "cuMemcpyDtoHAsync_v2", "cuMemcpyDtoHAsync");
-            bind(MemsetD32, "cuMemsetD32_v2", "cuMemsetD32");
-            bind(MemsetD32Async, "cuMemsetD32Async_v2", "cuMemsetD32Async");
-            bind(StreamCreate, "cuStreamCreate");
-            bind(StreamDestroy, "cuStreamDestroy_v2", "cuStreamDestroy");
-            bind(StreamSynchronize, "cuStreamSynchronize");
-            bind(CtxSynchronize, "cuCtxSynchronize");
-            bind(LaunchKernel, "cuLaunchKernel");
-            if (!Init || !DeviceGet || !CtxCreate || !MemAlloc || !LaunchKernel ||
-                !StreamCreate || !StreamSynchronize)
-            {
-                err = "CUDA driver exports incomplete";
-                return false;
-            }
-            return true;
-        }
-
-        // ------------------------------------------------------------------
-        // NVRTC
-        // ------------------------------------------------------------------
-        struct Nvrtc
-        {
-            using PFN_create = int (*)(void **, const char *, const char *, int,
-                                       const char *const *, const char *const *);
-            using PFN_compile = int (*)(void *, int, const char *const *);
-            using PFN_size = int (*)(void *, size_t *);
-            using PFN_get = int (*)(void *, char *);
-            using PFN_destroy = int (*)(void **);
-
-            lib_t lib = nullptr;
-            PFN_create Create = nullptr;
-            PFN_compile Compile = nullptr;
-            PFN_size GetPTXSize = nullptr;
-            PFN_size GetLogSize = nullptr;
-            PFN_get GetPTX = nullptr;
-            PFN_get GetLog = nullptr;
-            PFN_destroy Destroy = nullptr;
-
-            bool load(std::string &err)
-            {
-                lib = open_named({"nvrtc64_134_0.dll", "nvrtc64_133_0.dll", "nvrtc64_130_0.dll",
-                                  "nvrtc64_120_0.dll", "nvrtc64_112_0.dll", "nvrtc.dll",
-                                  "libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12"},
-                                 {"nvrtc", "libnvrtc"});
-                if (!lib)
-                {
-                    err = "NVRTC library not found (set TAPE_CUDA_DIR to the CUDA toolkit)";
-                    return false;
-                }
-                Create = reinterpret_cast<PFN_create>(lib_sym(lib, "nvrtcCreateProgram"));
-                Compile = reinterpret_cast<PFN_compile>(lib_sym(lib, "nvrtcCompileProgram"));
-                GetPTXSize = reinterpret_cast<PFN_size>(lib_sym(lib, "nvrtcGetPTXSize"));
-                GetLogSize = reinterpret_cast<PFN_size>(lib_sym(lib, "nvrtcGetProgramLogSize"));
-                GetPTX = reinterpret_cast<PFN_get>(lib_sym(lib, "nvrtcGetPTX"));
-                GetLog = reinterpret_cast<PFN_get>(lib_sym(lib, "nvrtcGetProgramLog"));
-                Destroy = reinterpret_cast<PFN_destroy>(lib_sym(lib, "nvrtcDestroyProgram"));
-                if (!Create || !Compile || !GetPTXSize || !GetPTX)
-                {
-                    err = "NVRTC exports incomplete";
-                    return false;
-                }
-                return true;
-            }
-        };
-
-        // ------------------------------------------------------------------
-        // cuBLAS
-        // ------------------------------------------------------------------
-        struct Cublas
-        {
-            using PFN_create = int (*)(cublasContext **);
-            using PFN_destroy = int (*)(cublasContext *);
-            using PFN_setstream = int (*)(cublasContext *, CUstream_st *);
-            using PFN_sgemm = int (*)(cublasContext *, int, int, int, int, int,
-                                      const float *, const float *, int,
-                                      const float *, int, const float *, float *, int);
-
-            lib_t lib = nullptr;
-            PFN_create Create = nullptr;
-            PFN_destroy Destroy = nullptr;
-            PFN_setstream SetStream = nullptr;
-            PFN_sgemm Sgemm = nullptr;
-
-            bool load(std::string &err)
-            {
-                lib = open_named({"cublas64_13.dll", "cublas64_12.dll", "cublas64_11.dll",
-                                  "libcublas.so", "libcublas.so.13", "libcublas.so.12"},
-                                 {"cublas", "libcublas"});
-                if (!lib)
-                {
-                    err = "cuBLAS library not found";
-                    return false;
-                }
-                Create = reinterpret_cast<PFN_create>(lib_sym(lib, "cublasCreate_v2"));
-                if (!Create) Create = reinterpret_cast<PFN_create>(lib_sym(lib, "cublasCreate"));
-                Destroy = reinterpret_cast<PFN_destroy>(lib_sym(lib, "cublasDestroy_v2"));
-                if (!Destroy) Destroy = reinterpret_cast<PFN_destroy>(lib_sym(lib, "cublasDestroy"));
-                SetStream = reinterpret_cast<PFN_setstream>(lib_sym(lib, "cublasSetStream_v2"));
-                if (!SetStream) SetStream = reinterpret_cast<PFN_setstream>(lib_sym(lib, "cublasSetStream"));
-                Sgemm = reinterpret_cast<PFN_sgemm>(lib_sym(lib, "cublasSgemm_v2"));
-                if (!Sgemm) Sgemm = reinterpret_cast<PFN_sgemm>(lib_sym(lib, "cublasSgemm"));
-                if (!Create || !SetStream || !Sgemm)
-                {
-                    err = "cuBLAS exports incomplete";
-                    return false;
-                }
-                return true;
-            }
-        };
 
         // ------------------------------------------------------------------
         // Backend
@@ -648,7 +81,7 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
             struct AuxI64
             {
                 CUdeviceptr d = 0;
-                size_t n = 0;
+                size_t n = 0, cap = 0;
                 std::vector<int64_t> host;
             };
 
@@ -656,16 +89,25 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
             struct DevEntry
             {
                 CUdeviceptr d = 0;
-                size_t bytes = 0;
+                size_t bytes = 0;    // current logical bytes used
+                size_t cap = 0;      // allocated capacity (>= bytes, 256B aligned)
                 bool dev = false;    // device mirror current
                 bool host = true;    // host mirror current
                 bool rounded = false; // values are bf16-rounded
+                bool persistent = false; // Tape-owned weight/grad/optimizer storage
+            };
+            struct GraphEntry
+            {
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                uint64_t mem_gen = 0;
+                std::vector<std::pair<std::string, CUdeviceptr>> ptrs;
             };
 
             bool ok() const { return ok_; }
             const std::string &error() const { return err_; }
-            int sm_major() const { return drv_.major; }
-            int sm_minor() const { return drv_.minor; }
+            int sm_major() const { return major_; }
+            int sm_minor() const { return minor_; }
             size_t peak_bytes() const { return peak_; }
             size_t current_bytes() const { return cur_; }
 
@@ -675,22 +117,31 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 if (tried_) return ok_;
                 tried_ = true;
                 auto fail = [&](const std::string &e) { err_ = e; ok_ = false; return false; };
-                if (!drv_.load(err_)) return false;
-                nvrtc_.load(err_); // optional log; compile below reports the real error
-                if (!blas_.load(err_)) return fail(err_);
-                if (drv_.Init(0) != 0) return fail("cuInit failed");
-                CUdevice dev = 0;
-                if (drv_.DeviceGet(&dev, 0) != 0) return fail("no CUDA device");
-                drv_.DeviceGetAttribute(&drv_.major, 75, dev); // compute capability major
-                drv_.DeviceGetAttribute(&drv_.minor, 76, dev);
-                if (drv_.CtxCreate(&ctx_, 0, dev) != 0) return fail("cuCtxCreate failed");
-                drv_.CtxSetCurrent(ctx_);
-                if (drv_.StreamCreate(&stream_, 1 /*non-blocking*/) != 0) return fail("cuStreamCreate failed");
-                if (blas_.Create(&blas_handle_) != 0) return fail("cublasCreate failed");
-                blas_.SetStream(blas_handle_, stream_);
-                if (!compile_module()) return false;
-                int threads = 0;
-                drv_.DeviceGetAttribute(&threads, 0, dev);
+                int count = 0;
+                cudaError_t ce = cudaGetDeviceCount(&count);
+                if (ce != cudaSuccess) return fail(std::string("cudaGetDeviceCount: ") + cudaGetErrorString(ce));
+                if (count <= 0) return fail("no CUDA device");
+                ce = cudaSetDevice(0);
+                if (ce != cudaSuccess) return fail(std::string("cudaSetDevice: ") + cudaGetErrorString(ce));
+                cudaDeviceProp prop{};
+                ce = cudaGetDeviceProperties(&prop, 0);
+                if (ce != cudaSuccess) return fail(std::string("cudaGetDeviceProperties: ") + cudaGetErrorString(ce));
+                major_ = prop.major;
+                minor_ = prop.minor;
+                ce = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
+                if (ce != cudaSuccess) return fail(std::string("cudaStreamCreateWithFlags: ") + cudaGetErrorString(ce));
+                cublasStatus_t bs = cublasCreate(&blas_handle_);
+                if (bs != CUBLAS_STATUS_SUCCESS) return fail("cublasCreate failed");
+                bs = cublasSetStream(blas_handle_, stream_);
+                if (bs != CUBLAS_STATUS_SUCCESS) return fail("cublasSetStream failed");
+                if (const char *g = std::getenv("TAPE_CUDA_GRAPH"))
+                    graph_enabled_ = !(g[0] == '0' || g[0] == 'n' || g[0] == 'N');
+                else
+                    graph_enabled_ = true;
+                if (const char *t32 = std::getenv("TAPE_TF32"))
+                    tf32_ = (t32[0] == '1' || t32[0] == 'y' || t32[0] == 'Y');
+                else
+                    tf32_ = (major_ >= 8); // TF32 GEMMs on Ampere+ by default
                 ok_ = true;
                 return true;
             }
@@ -698,20 +149,377 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
             void sync()
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (ok_) { drv_.CtxSetCurrent(ctx_); drv_.StreamSynchronize(stream_); }
+                if (ok_) cudaStreamSynchronize(stream_);
+            }
+
+            // ---- CUDA Graph / preallocated backward graph ----------------
+            bool graphs_enabled() const { return ok_ && graph_enabled_; }
+
+            // Refresh host-owned index/target vectors into their device slots
+            // outside of any capture/replay so a captured graph always reads
+            // the current step's data through stable device pointers.
+            template <typename TapeT>
+            void preupload_dynamic(TapeT &tp, op<float> &o)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!ok_) return;
+                if (op_kind_id(o) == (uint16_t)OK::embedding || op_kind_id(o) == (uint16_t)OK::gather || op_kind_id(o) == (uint16_t)OK::take_col)
+                {
+                    const auto &ids = std::any_cast<const std::vector<int64_t> &>(o.cache);
+                    idx_dev(key(&tp, "idx/", o.name), ids);
+                }
+                else if (op_kind_id(o) == (uint16_t)OK::scatter)
+                {
+                    const auto &cf = std::any_cast<const emb::scatter_cfg &>(o.cache);
+                    idx_dev(key(&tp, "idx/", o.name), cf.idx);
+                }
+                else if (op_kind_id(o) == (uint16_t)OK::router_balance)
+                {
+                    const auto &cf = std::any_cast<const rt::router_balance_cfg &>(o.cache);
+                    const int G = (int)cf.target.size();
+                    const std::string ak = key(&tp, "rb/", o.name);
+                    slot(ak + "/target", (size_t)G * sizeof(float));
+                    slot(ak + "/hw", (size_t)G * sizeof(float));
+                }
+            }
+
+            static uint64_t sig_hash(const std::string &s)
+            {
+                uint64_t h = 1469598103934665603ull;
+                for (unsigned char c : s)
+                {
+                    h ^= c;
+                    h *= 1099511628211ull;
+                }
+                return h;
+            }
+            bool graph_ptrs_valid(const GraphEntry &ge) const
+            {
+                for (auto &kv : ge.ptrs)
+                {
+                    auto iit = idxs_.find(kv.first);
+                    if (iit != idxs_.end())
+                    {
+                        if (iit->second.d != kv.second) return false;
+                        continue;
+                    }
+                    auto dit = devs_.find(kv.first);
+                    if (dit != devs_.end())
+                    {
+                        if (dit->second.d != kv.second) return false;
+                        continue;
+                    }
+                    return false;
+                }
+                return true;
+            }
+            bool graph_can_replay(const std::string &sig)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = graphs_.find(sig);
+                if (it == graphs_.end()) return false;
+                if (!it->second.exec || !graph_ptrs_valid(it->second))
+                {
+                    if (it->second.exec) cudaGraphExecDestroy(it->second.exec);
+                    if (it->second.graph) cudaGraphDestroy(it->second.graph);
+                    graphs_.erase(it);
+                    return false;
+                }
+                return true;
+            }
+            bool graph_was_seen(const std::string &sig)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                const uint64_t h = sig_hash(sig);
+                return graph_seen_.count(h) != 0 && graph_failed_.count(h) == 0;
+            }
+            void graph_mark_seen(const std::string &sig)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (graph_seen_.size() < 4096) graph_seen_.insert(sig_hash(sig));
+            }
+            void graph_mark_failed(const std::string &sig)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                graph_failed_.insert(sig_hash(sig));
+                ++graph_failures_;
+            }
+            // Returns true when this signature should stop being retried.
+            bool graph_note_capture_error(const std::string &sig)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                int &n = graph_fail_attempts_[sig_hash(sig)];
+                ++n;
+                ++graph_failures_;
+                if (n >= 2) graph_failed_.insert(sig_hash(sig));
+                return n >= 2;
+            }
+            std::string graph_report()
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                char b[192];
+                std::snprintf(b, sizeof b,
+                              "cuda graph: %zu captured, %zu replayed, %zu failed (cached %zu)",
+                              graph_captures_, graph_launches_, graph_failures_,
+                              graphs_.size());
+                return b;
+            }
+
+            // ---- memory accounting ----------------------------------------
+            bool memory_info(size_t &free_bytes, size_t &total_bytes)
+            {
+                size_t f = 0, t = 0;
+                cudaError_t e = cudaMemGetInfo(&f, &t);
+                if (e != cudaSuccess)
+                {
+                    cudaGetLastError();
+                    return false;
+                }
+                free_bytes = f;
+                total_bytes = t;
+                if (t) total_vram_ = t;
+                return true;
+            }
+            // Drop device slots / index buffers / graph entries that do not
+            // belong to the current graph (used when routing changes shape so
+            // stale topology buffers do not accumulate across steps).
+            template <typename TapeT>
+            void trim(TapeT &tp, const std::unordered_set<std::string> &tensor_names,
+                      const std::unordered_set<std::string> &op_names)
+            {
+                auto is_live_op = [&](const std::string &tail) -> bool {
+                    if (op_names.count(tail)) return true;
+                    for (auto &n : op_names)
+                        if (tail.size() > n.size() && tail.compare(0, n.size(), n) == 0 &&
+                            tail[n.size()] == '/')
+                            return true;
+                    return false;
+                };
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!ok_) return;
+                const std::string pre = prefix(&tp);
+                std::vector<std::string> victims;
+                for (auto &kv : devs_)
+                {
+                    if (kv.second.persistent) continue;
+                    const std::string &k = kv.first;
+                    if (k.rfind(pre, 0) != 0) continue;
+                    const std::string rest = k.substr(pre.size());
+                    bool keep = true;
+                    if (rest.rfind("t/", 0) == 0 || rest.rfind("g/", 0) == 0 ||
+                        rest.rfind("w/", 0) == 0 || rest.rfind("r/", 0) == 0)
+                        keep = tensor_names.count(rest.substr(2)) != 0;
+                    else if (rest.rfind("m/", 0) == 0 || rest.rfind("v/", 0) == 0)
+                        keep = tensor_names.count(rest.substr(2)) != 0;
+                    else if (rest.rfind("idx/", 0) == 0)
+                        keep = op_names.count(rest.substr(4)) != 0;
+                    else if (rest.rfind("fc/", 0) == 0 || rest.rfind("moa/", 0) == 0 ||
+                             rest.rfind("lce/", 0) == 0 || rest.rfind("ce/", 0) == 0 ||
+                             rest.rfind("rb/", 0) == 0)
+                    {
+                        const size_t slash = rest.find('/');
+                        keep = slash != std::string::npos && is_live_op(rest.substr(slash + 1));
+                    }
+                    if (!keep) victims.push_back(k);
+                }
+                std::vector<std::string> idx_victims;
+                for (auto &kv : idxs_)
+                {
+                    const std::string &k = kv.first;
+                    if (k.rfind(pre, 0) != 0) continue;
+                    const std::string rest = k.substr(pre.size());
+                    if (rest.rfind("idx/", 0) == 0 && !op_names.count(rest.substr(4)))
+                        idx_victims.push_back(k);
+                }
+                if (victims.empty() && idx_victims.empty()) return;
+                if (std::getenv("MM_ALLOC_TRACE"))
+                {
+                    size_t fb = 0;
+                    for (auto &k : victims) { auto it = devs_.find(k); if (it != devs_.end()) fb += it->second.bytes; }
+                    std::fprintf(stderr, "[alloc] trim free %zu dev slots %.1f MB, %zu idx slots\n", victims.size(), (double)fb/1048576.0, idx_victims.size());
+                }
+                cudaStreamSynchronize(stream_);
+                for (auto &k : victims)
+                {
+                    auto it = devs_.find(k);
+                    if (it == devs_.end()) continue;
+                    if (it->second.d)
+                    {
+                        free_raw(it->second.d, it->second.cap);
+                        cur_ -= it->second.cap;
+                    }
+                    devs_.erase(it);
+                }
+                for (auto &k : idx_victims)
+                {
+                    auto it = idxs_.find(k);
+                    if (it == idxs_.end()) continue;
+                    if (it->second.d)
+                    {
+                        free_raw(it->second.d, it->second.cap * sizeof(int64_t));
+                        cur_ -= it->second.cap * sizeof(int64_t);
+                    }
+                    idxs_.erase(it);
+                }
+                for (auto it = ce_.begin(); it != ce_.end();)
+                    if (it->first.rfind(pre, 0) == 0)
+                    {
+                        const std::string rest = it->first.substr(pre.size());
+                        if (rest.rfind("ce/", 0) == 0 && !is_live_op(rest.substr(3)))
+                            it = ce_.erase(it);
+                        else ++it;
+                    }
+                    else ++it;
+                // Graphs whose slots were freed fail graph_ptrs_valid on replay
+                // and are evicted then; unaffected routing partitions stay cached.
+            }
+
+            size_t device_bytes_of(const void *owner)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                const std::string pre = prefix(owner);
+                size_t total = 0;
+                for (auto &kv : devs_)
+                    if (kv.first.rfind(pre, 0) == 0) total += kv.second.bytes;
+                for (auto &kv : idxs_)
+                    if (kv.first.rfind(pre, 0) == 0) total += kv.second.n * sizeof(int64_t);
+                return total;
+            }
+
+            bool graph_begin_capture()
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                capturing_ = false;
+                capture_ok_ = false;
+                capture_ptrs_.clear();
+                if (!ok_) return false;
+                cudaStreamSynchronize(stream_);
+                saved_pdl_ = tape_pdl_enabled;
+                tape_pdl_enabled = 0; // plain launches inside stream capture
+                cudaError_t e = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+                if (e != cudaSuccess)
+                {
+                    tape_pdl_enabled = saved_pdl_;
+                    cudaGetLastError();
+                    return false;
+                }
+                capturing_ = true;
+                capture_ok_ = true;
+                ++capture_depth_;
+                return true;
+            }
+            bool graph_end_capture(const std::string &sig)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!capturing_)
+                {
+                    tape_pdl_enabled = saved_pdl_;
+                    return false;
+                }
+                capturing_ = false;
+                cudaGraph_t g = nullptr;
+                cudaError_t e = cudaStreamEndCapture(stream_, &g);
+                tape_pdl_enabled = saved_pdl_;
+                if (!capture_ok_ || e != cudaSuccess || !g)
+                {
+                    if (g) cudaGraphDestroy(g);
+                    cudaGetLastError();
+                    return false;
+                }
+                cudaGraphExec_t exec = nullptr;
+                e = cudaGraphInstantiate(&exec, g, 0);
+                if (e != cudaSuccess || !exec)
+                {
+                    cudaGraphDestroy(g);
+                    cudaGetLastError();
+                    return false;
+                }
+                auto old = graphs_.find(sig);
+                if (old != graphs_.end())
+                {
+                    if (old->second.exec) cudaGraphExecDestroy(old->second.exec);
+                    if (old->second.graph) cudaGraphDestroy(old->second.graph);
+                    graphs_.erase(old);
+                }
+                // Bound cached graph executables; routing partitions that recur
+                // stay hot while one-off partitions are evicted.
+                static constexpr size_t kGraphCacheCap = TAPE_CUDA_GRAPH_CACHE_CAP;
+                while (graphs_.size() >= kGraphCacheCap)
+                {
+                    auto ev = graphs_.begin();
+                    if (ev->second.exec) cudaGraphExecDestroy(ev->second.exec);
+                    if (ev->second.graph) cudaGraphDestroy(ev->second.graph);
+                    graphs_.erase(ev);
+                }
+                GraphEntry ge;
+                ge.graph = g;
+                ge.exec = exec;
+                ge.mem_gen = mem_gen_;
+                ge.ptrs.reserve(capture_ptrs_.size());
+                for (auto &kv : capture_ptrs_) ge.ptrs.push_back(kv);
+                capture_ptrs_.clear();
+                graphs_[sig] = std::move(ge);
+                graph_seen_.insert(sig_hash(sig));
+                ++graph_captures_;
+                if (capture_depth_ > 0) --capture_depth_;
+                return true;
+            }
+            void graph_abort_capture()
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                capture_ptrs_.clear();
+                if (capturing_)
+                {
+                    cudaGraph_t g = nullptr;
+                    cudaStreamEndCapture(stream_, &g);
+                    if (g) cudaGraphDestroy(g);
+                    capturing_ = false;
+                }
+                tape_pdl_enabled = saved_pdl_;
+                capture_ok_ = false;
+                if (capture_depth_ > 0) --capture_depth_;
+                cudaGetLastError();
+            }
+            void graph_launch(const std::string &sig)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = graphs_.find(sig);
+                if (it == graphs_.end() || !it->second.exec ||
+                    !graph_ptrs_valid(it->second))
+                    tape_fail("CUDA graph: captured backward graph is stale");
+                cudaError_t e = cudaGraphLaunch(it->second.exec, stream_);
+                if (e != cudaSuccess)
+                    tape_fail(std::string("CUDA graph: launch failed (") +
+                              cudaGetErrorString(e) + ")");
+                ++graph_launches_;
             }
 
             void release(const void *owner)
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!ok_) return;
-                drv_.CtxSetCurrent(ctx_);
-                drv_.StreamSynchronize(stream_);
+                cudaStreamSynchronize(stream_);
                 const std::string pre = prefix(owner);
+                for (auto git = graphs_.begin(); git != graphs_.end();)
+                    if (git->first.rfind(pre, 0) == 0)
+                    {
+                        if (git->second.exec) cudaGraphExecDestroy(git->second.exec);
+                        if (git->second.graph) cudaGraphDestroy(git->second.graph);
+                        git = graphs_.erase(git);
+                    }
+                    else ++git;
+                graph_seen_.clear();
+                graph_failed_.clear();
+                graph_fail_attempts_.clear();
+                ++mem_gen_;
                 for (auto it = devs_.begin(); it != devs_.end();)
                     if (it->first.rfind(pre, 0) == 0)
                     {
-                        if (it->second.d) { drv_.MemFree(it->second.d); cur_ -= it->second.bytes; }
+                        if (it->second.d)
+                        {
+                            free_raw(it->second.d, it->second.cap);
+                            cur_ -= it->second.cap;
+                        }
                         it = devs_.erase(it);
                     }
                     else ++it;
@@ -722,8 +530,8 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                     {
                         if (it->second.d)
                         {
-                            drv_.MemFree(it->second.d);
-                            cur_ -= it->second.n * sizeof(int64_t);
+                            free_raw(it->second.d, it->second.cap * sizeof(int64_t));
+                            cur_ -= it->second.cap * sizeof(int64_t);
                         }
                         it = idxs_.erase(it);
                     }
@@ -732,36 +540,198 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
 
             bool supports(const op<float> &o) const
             {
-                return ok_ && (o.kind == "linear" || o.kind == "matmul" ||
-                               o.kind == "bias_add" || o.kind == "silu" ||
-                               o.kind == "ce_head" || o.kind == "add" ||
-                               o.kind == "gelu_tanh" || o.kind == "embedding" ||
-                               o.kind == "gather" || o.kind == "rmsnorm");
+                if (!ok_) return false;
+                switch ((OK)op_kind_id(o))
+                {
+                case OK::scatter: return o.in_names.size() == 1;
+                case OK::linear: case OK::matmul: case OK::bias_add: case OK::silu:
+                case OK::ce_head: case OK::linear_ce: case OK::add: case OK::gelu_tanh:
+                case OK::embedding: case OK::gather: case OK::rmsnorm: case OK::tanh:
+                case OK::sigmoid: case OK::mul: case OK::scale: case OK::swiglu:
+                case OK::softmax: case OK::split_qkv: case OK::heads_split:
+                case OK::heads_merge: case OK::unit_norm_heads: case OK::expand_heads:
+                case OK::row_scale: case OK::scalar_scale: case OK::take_col:
+                case OK::summary: case OK::router_balance: case OK::fcda_erase:
+                case OK::fcda: case OK::moa:
+                    return true;
+                default:
+                    return false;
+                }
             }
 
             // ---- device memory / mirror management -----------------------
-            DevEntry &slot(const std::string &key, size_t bytes)
+            DevEntry &slot(const std::string &key, size_t bytes, bool persistent = false)
             {
                 auto it = devs_.find(key);
                 if (it == devs_.end()) it = devs_.emplace(key, DevEntry{}).first;
                 DevEntry &e = it->second;
-                if (e.bytes != bytes || !e.d)
+                // Shapes of routed sub-graphs change as the router history
+                // evolves. Grow slots monotonically and reuse capacity when the
+                // requested size shrinks, so varying routing partitions do not
+                // re-allocate VRAM every step.
+                if (!e.d || bytes > e.cap)
                 {
-                    if (e.d) { drv_.MemFree(e.d); cur_ -= e.bytes; }
+                    ++mem_gen_;
+                    if (e.d)
+                    {
+                        free_raw(e.d, e.cap);
+                        cur_ -= e.cap;
+                    }
                     e.d = 0;
+                    e.cap = 0;
+                    e.bytes = 0;
                     if (bytes)
                     {
-                        if (drv_.MemAlloc(&e.d, bytes) != 0)
-                            tape_fail("CUDA: out of device memory allocating " + std::to_string(bytes) + " bytes");
+                        const size_t want = bucket_bytes(bytes);
+                        e.d = alloc_raw(want);
+                        e.cap = want;
                         e.bytes = bytes;
-                        cur_ += bytes;
+                        cur_ += want;
                         if (cur_ > peak_) peak_ = cur_;
                     }
-                    else e.bytes = 0;
                     e.dev = e.host = false;
                     e.rounded = false;
                 }
+                else if (e.bytes != bytes)
+                {
+                    // Same allocation (pointer unchanged); only logical shape
+                    // changed. The backward signature includes tensor shapes, so
+                    // cached graphs are keyed correctly without bumping mem_gen_
+                    // (which would needlessly evict every cached graph).
+                    e.bytes = bytes;
+                    e.dev = e.host = false;
+                    e.rounded = false;
+                }
+                if (persistent) e.persistent = true;
+                if (capturing_) capture_ptrs_[key] = e.d;
                 return e;
+            }
+
+            // Persistent Tape-owned storage for weights / gradients / optimizer
+            // state: allocated once, reused for the lifetime of the Tape and
+            // never returned by topology trimming.
+            CUdeviceptr upload_persistent(const std::string &key, tensor_f &host)
+            {
+                DevEntry &e = slot(key, host.size() * sizeof(float), true);
+                if (!e.dev)
+                {
+                    if (e.bytes)
+                        cudaMemcpyAsync(vp(e.d), host.raw_data(), e.bytes,
+                                        cudaMemcpyHostToDevice, stream_);
+                    e.dev = true;
+                    e.host = true;
+                    e.rounded = false;
+                }
+                return e.d;
+            }
+            CUdeviceptr reserve_persistent(const std::string &key, size_t bytes)
+            {
+                DevEntry &e = slot(key, bytes, true);
+                return e.d;
+            }
+            size_t pooled_bytes()
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                return pool_bytes_;
+            }
+            size_t resident_bytes()
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                return resident_bytes_;
+            }
+            // Return cold pooled blocks to the driver after the stream is idle.
+            // Called at safe points (end of step / topology switch) so stale
+            // routing capacities do not accumulate into shared GPU memory.
+            size_t shrink_pool(size_t keep_bytes)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!ok_) return 0;
+                if (pool_bytes_ <= keep_bytes) return 0;
+                cudaStreamSynchronize(stream_);
+                size_t freed = 0;
+                while (pool_bytes_ > keep_bytes && !free_blocks_.empty())
+                {
+                    FreeBlock b = free_blocks_.back();
+                    free_blocks_.pop_back();
+                    pool_bytes_ -= b.bytes;
+                    if (cudaFree(reinterpret_cast<void *>(b.p)) == cudaSuccess)
+                    {
+                        if (resident_bytes_ >= b.bytes) resident_bytes_ -= b.bytes;
+                        freed += b.bytes;
+                    }
+                    else
+                    {
+                        cudaGetLastError();
+                    }
+                }
+                return freed;
+            }
+            size_t resident_peak_bytes()
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                return resident_peak_;
+            }
+            // Warn when device allocations approach the dedicated VRAM budget.
+            // On Windows/WDDM the driver silently backs overcommitted segments
+            // with shared system memory, which keeps utilisation high but cuts
+            // power draw and throughput; warn early so the graph can be trimmed.
+            bool warn_vram_pressure(const char *tag = nullptr)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!ok_) return false;
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || !total_b)
+                    return false;
+                const size_t used_b = total_b > free_b ? total_b - free_b : 0;
+                const size_t demand = resident_bytes_ > used_b ? resident_bytes_ : used_b;
+                const double frac = (double)demand / (double)total_b;
+                const int level = (frac >= 0.95 || free_b < total_b / 32)   ? 2
+                                  : (frac >= 0.85 || free_b < total_b / 8) ? 1
+                                                                           : 0;
+                if (level == 0)
+                {
+                    last_warn_level_ = 0;
+                    return false;
+                }
+                if (level <= last_warn_level_ && ++warn_skip_ < 64) return false;
+                warn_skip_ = 0;
+                last_warn_level_ = level;
+                const char *who = tag ? tag : "cuda";
+                std::fprintf(stderr,
+                             "[Tape][VRAM WARNING] %s: %.0f%% of dedicated GPU memory in use "
+                             "(tape resident %.1f MB, free %.1f / %.1f MB) - the compute graph "
+                             "may spill into shared GPU memory over PCIe and throttle "
+                             "throughput; reduce activation peak (batch/seq_len, free cached "
+                             "graph buffers) to stay within dedicated VRAM\n",
+                             who, frac * 100.0, (double)resident_bytes_ / 1048576.0,
+                             (double)free_b / 1048576.0, (double)total_b / 1048576.0);
+                return true;
+            }
+
+            template <typename TapeT>
+            double grad_norm_sq(TapeT &tp, const std::vector<std::string> &names)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!ok_) return 0.0;
+                DevEntry &acc = slot(key(&tp, "gn/", "acc"), sizeof(double), true);
+                cudaMemsetAsync(vp(acc.d), 0, sizeof(double), stream_);
+                for (auto &name : names)
+                {
+                    auto git = tp.grads.find(name);
+                    if (git == tp.grads.end()) continue;
+                    auto dit = devs_.find(key(&tp, "g/", name));
+                    if (dit == devs_.end() || !dit->second.dev || !dit->second.d) continue;
+                    check_launch(tape_launch_sum_sq(cfp(dit->second.d),
+                                                    (long long)git->second.size(),
+                                                    reinterpret_cast<double *>(vp(acc.d)),
+                                                    stream_),
+                                 "tape_sum_sq");
+                }
+                double value = 0.0;
+                cudaMemcpyAsync(&value, vp(acc.d), sizeof(double), cudaMemcpyDeviceToHost,
+                                stream_);
+                cudaStreamSynchronize(stream_);
+                return value;
             }
 
             CUdeviceptr upload(const std::string &key, tensor_f &host)
@@ -770,7 +740,8 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 if (!e.dev)
                 {
                     if (e.bytes)
-                        drv_.MemcpyH2DAsync(e.d, host.raw_data(), e.bytes, stream_);
+                        cudaMemcpyAsync(vp(e.d), host.raw_data(), e.bytes,
+                                        cudaMemcpyHostToDevice, stream_);
                     e.dev = true;
                     e.host = true;
                     e.rounded = false;
@@ -786,8 +757,9 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 if (!e.dev || e.host) return;
                 if (e.bytes == host.size() * sizeof(float))
                 {
-                    drv_.MemcpyD2HAsync(host.raw_data(), e.d, e.bytes, stream_);
-                    drv_.StreamSynchronize(stream_);
+                    cudaMemcpyAsync(host.raw_data(), vp(e.d), e.bytes,
+                                    cudaMemcpyDeviceToHost, stream_);
+                    cudaStreamSynchronize(stream_);
                     e.host = true;
                 }
             }
@@ -814,30 +786,38 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
             {
                 AuxI64 &a = idxs_[key];
                 const size_t bytes = ids.size() * sizeof(int64_t);
-                if (a.n != ids.size() || (!a.d && bytes))
+                if (!a.d || ids.size() > a.cap)
                 {
+                    ++mem_gen_;
                     if (a.d)
                     {
-                        drv_.MemFree(a.d);
-                        cur_ -= a.n * sizeof(int64_t);
+                        free_raw(a.d, a.cap * sizeof(int64_t));
+                        cur_ -= a.cap * sizeof(int64_t);
                     }
                     a.d = 0;
-                    a.n = ids.size();
+                    a.cap = 0;
+                    a.n = 0;
                     if (bytes)
                     {
-                        if (drv_.MemAlloc(&a.d, bytes) != 0)
-                            tape_fail("CUDA: out of device memory for an index buffer");
+                        a.d = alloc_raw(bytes);
+                        a.cap = ids.size();
                         cur_ += bytes;
                         if (cur_ > peak_) peak_ = cur_;
                     }
                     a.host.clear();
                 }
+                if (a.n != ids.size())
+                {
+                    a.n = ids.size();
+                }
                 if (a.host != ids)
                 {
                     if (bytes)
-                        drv_.MemcpyH2DAsync(a.d, ids.data(), bytes, stream_);
-                    a.host = ids;
+                        cudaMemcpyAsync(vp(a.d), ids.data(), bytes,
+                                        cudaMemcpyHostToDevice, stream_);
+                    a.host.assign(ids.begin(), ids.end());
                 }
+                if (capturing_) capture_ptrs_[key] = a.d;
                 return a.d;
             }
 
@@ -869,26 +849,55 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                       float beta, CUdeviceptr C, int ldc)
             {
                 const float alpha = 1.f;
-                blas_.Sgemm(blas_handle_, ta, tb, m, n, k, &alpha,
-                            reinterpret_cast<const float *>(A), lda,
-                            reinterpret_cast<const float *>(B), ldb,
-                            &beta, reinterpret_cast<float *>(C), ldc);
+                cublasStatus_t st;
+                if (tf32_)
+                {
+                    st = cublasGemmEx(blas_handle_, static_cast<cublasOperation_t>(ta),
+                                      static_cast<cublasOperation_t>(tb), m, n, k, &alpha,
+                                      cfp(A), CUDA_R_32F, lda, cfp(B), CUDA_R_32F, ldb, &beta,
+                                      fp(C), CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32,
+                                      CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                }
+                else
+                {
+                    st = cublasSgemm(blas_handle_, static_cast<cublasOperation_t>(ta),
+                                     static_cast<cublasOperation_t>(tb), m, n, k, &alpha,
+                                     cfp(A), lda, cfp(B), ldb, &beta, fp(C), ldc);
+                }
+                if (st != CUBLAS_STATUS_SUCCESS)
+                    tape_fail("CUDA: cublasSgemm failed (status " + std::to_string((int)st) + ")");
             }
 
-            void launch(void *fn, unsigned gx, unsigned bx, void **args)
+            // A kernel that cannot be launched has to fail loudly: a silent
+            // no-op leaves zeroed buffers behind and the step trains on
+            // nothing (that is exactly how a broken CE head looks: loss 0,
+            // every gradient 0, weights frozen).
+            void check_launch(int rc, const char *what)
             {
-                drv_.LaunchKernel(reinterpret_cast<CUfunc_st *>(fn), gx, 1, 1, bx, 1, 1,
-                                  0, stream_, args, nullptr);
+                if (rc != 0)
+                    tape_fail(std::string("CUDA: launching '") + (what ? what : "kernel") +
+                              "' failed (cudaError " + std::to_string(rc) + ": " +
+                              cudaGetErrorString(static_cast<cudaError_t>(rc)) + ")");
             }
 
             void round_bf16(CUdeviceptr p, size_t n)
             {
-                long long nn = (long long)n;
-                void *args[] = {&p, &nn};
-                launch(fn_round_, (unsigned)((n + 255) / 256), 256, args);
+                check_launch(tape_launch_round_bf16(fp(p), (long long)n, stream_), "tape_round_bf16");
             }
 
-            CUfunc_st *fn(const char *n) { return fns_[n]; }
+            void fill_dev(CUdeviceptr p, float v, size_t n)
+            {
+                check_launch(tape_launch_fill(fp(p), v, (long long)n, stream_), "tape_fill");
+            }
+
+            void zero_dev(CUdeviceptr p, size_t n)
+            {
+                if (n)
+                {
+                    cudaError_t ce = cudaMemsetAsync(vp(p), 0, n * sizeof(float), stream_);
+                    if (ce != cudaSuccess) check_launch((int)ce, "cudaMemsetAsync");
+                }
+            }
 
             // ---- file-scope helpers (templates live below) ----------------
             template <typename TapeT>
@@ -913,9 +922,8 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                     if (!e.dev || vit == wver_.end() || vit->second != tp.weight_version())
                     {
                         long long nn = (long long)host.size();
-                        CUdeviceptr src = raw, dst = e.d;
-                        void *args[] = {&src, &dst, &nn};
-                        launch(fn_round_copy_, (unsigned)((host.size() + 255) / 256), 256, args);
+                        check_launch(tape_launch_round_copy(cfp(raw), fp(e.d), nn, stream_),
+                                     "tape_round_copy");
                         e.dev = true;
                         e.host = false;
                         e.rounded = true;
@@ -928,9 +936,7 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 const std::string rk = key(&tp, "r/", nm);
                 DevEntry &e = slot(rk, host.size() * sizeof(float));
                 long long nn = (long long)host.size();
-                CUdeviceptr src = raw, dst = e.d;
-                void *args[] = {&src, &dst, &nn};
-                launch(fn_round_copy_, (unsigned)((host.size() + 255) / 256), 256, args);
+                check_launch(tape_launch_round_copy(cfp(raw), fp(e.d), nn, stream_), "tape_round_copy");
                 e.dev = true;
                 e.host = false;
                 e.rounded = true;
@@ -958,7 +964,6 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!ok_) return;
-                drv_.CtxSetCurrent(ctx_);
                 for (auto &n : o.in_names) download(key(&tp, "t/", n), tp.tensors.at(n));
             }
 
@@ -967,7 +972,6 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (!ok_) return;
-                drv_.CtxSetCurrent(ctx_);
                 for (auto &n : o.in_names) download(key(&tp, "g/", n), tp.grads.at(n));
                 for (auto &n : o.out_names) download(key(&tp, "g/", n), tp.grads.at(n));
             }
@@ -976,7 +980,6 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
             void begin_backward(TapeT &tp, std::string_view seed, const BackwardConfig &bc)
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                drv_.CtxSetCurrent(ctx_);
                 for (auto &kv : tp.grads)
                 {
                     const std::string &nm = kv.first;
@@ -987,13 +990,13 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                     {
                         if (!e.dev)
                         {
-                            drv_.MemsetD32Async(e.d, 0, host.size(), stream_);
+                            zero_dev(e.d, host.size());
                             e.dev = true;
                         }
                     }
                     else
                     {
-                        drv_.MemsetD32Async(e.d, 0, host.size(), stream_);
+                        zero_dev(e.d, host.size());
                         e.dev = true;
                     }
                     e.host = false;
@@ -1005,10 +1008,7 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 {
                     const std::string gk = key(&tp, "g/", sname);
                     DevEntry &e = slot(gk, it->second.size() * sizeof(float));
-                    unsigned bits;
-                    const float v = bc.accum_scale;
-                    std::memcpy(&bits, &v, sizeof bits);
-                    drv_.MemsetD32Async(e.d, bits, it->second.size(), stream_);
+                    fill_dev(e.d, bc.accum_scale, it->second.size());
                     e.dev = true;
                     e.host = false;
                 }
@@ -1018,12 +1018,11 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
             void zero_grads(TapeT &tp)
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                drv_.CtxSetCurrent(ctx_);
                 for (auto &kv : tp.grads)
                 {
                     const std::string gk = key(&tp, "g/", kv.first);
                     DevEntry &e = slot(gk, kv.second.size() * sizeof(float));
-                    drv_.MemsetD32Async(e.d, 0, kv.second.size(), stream_);
+                    zero_dev(e.d, kv.second.size());
                     e.dev = true;
                     e.host = false;
                     e.rounded = false;
@@ -1041,108 +1040,112 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                        float bc1, float bc2, float gs);
 
         private:
-            bool compile_module()
+            struct FreeBlock
             {
-                if (!nvrtc_.lib)
+                CUdeviceptr p = 0;
+                size_t bytes = 0;
+            };
+            static size_t align_alloc(size_t bytes)
+            {
+                return (bytes + 255u) & ~(size_t)255u;
+            }
+            // Round allocations to fine size classes (12.5% steps within each
+            // power-of-two range) so whole cudaMalloc blocks are always reused
+            // or released intact: no splitting (cudaFree needs base pointers)
+            // and no per-row growth churn as routed shapes fluctuate.
+            static size_t bucket_bytes(size_t bytes)
+            {
+                if (!bytes) return 0;
+                bytes = align_alloc(bytes);
+                size_t p = 256;
+                while (p < bytes) p <<= 1;
+                if (p == 256) return bytes;
+                size_t step = p / 8;
+                if (step < 256) step = 256;
+                return ((bytes + step - 1) / step) * step;
+            }
+            CUdeviceptr alloc_raw(size_t bytes)
+            {
+                bytes = bucket_bytes(bytes);
+                int best_i = -1;
+                for (int i = 0; i < (int)free_blocks_.size(); ++i)
+                    if (free_blocks_[(size_t)i].bytes == bytes)
+                    {
+                        best_i = i;
+                        break;
+                    }
+                if (best_i >= 0)
                 {
-                    err_ = "NVRTC unavailable (set TAPE_CUDA_DIR to the CUDA toolkit bin dir)";
-                    return false;
+                    CUdeviceptr p = free_blocks_[(size_t)best_i].p;
+                    pool_bytes_ -= bytes;
+                    free_blocks_[(size_t)best_i] = free_blocks_.back();
+                    free_blocks_.pop_back();
+                    return p;
                 }
-                const char *src = kernel_source();
-                void *prog = nullptr;
-                if (nvrtc_.Create(&prog, src, "tape.cu", 0, nullptr, nullptr) != 0)
+                void *p = nullptr;
+                cudaError_t ce = cudaMalloc(&p, bytes);
+                if (ce != cudaSuccess)
+                    tape_fail(std::string("CUDA: out of device memory allocating ") +
+                              std::to_string(bytes) + " bytes (" + cudaGetErrorString(ce) + ")");
+                resident_bytes_ += bytes;
+                if (std::getenv("MM_ALLOC_TRACE"))
+                    std::fprintf(stderr, "[alloc] cudaMalloc %.2f MB (pool %.1f MB, blocks %zu)\n", (double)bytes/1048576.0, (double)pool_bytes_/1048576.0, free_blocks_.size());
+                if (resident_bytes_ > resident_peak_) resident_peak_ = resident_bytes_;
+                if (total_vram_)
                 {
-                    err_ = "nvrtcCreateProgram failed";
-                    return false;
+                    const int pct = (int)((double)resident_bytes_ * 100.0 /
+                                          (double)total_vram_);
+                    if (pct >= next_warn_pct_)
+                    {
+                        next_warn_pct_ = pct + 5;
+                        std::fprintf(stderr,
+                                     "[Tape][VRAM WARNING] tape resident %.1f MB is %d%% of "
+                                     "dedicated GPU memory (%.1f MB) - the compute graph may "
+                                     "spill into shared GPU memory and throttle throughput; "
+                                     "reduce activation peak to stay within dedicated VRAM\n",
+                                     (double)resident_bytes_ / 1048576.0, pct,
+                                     (double)total_vram_ / 1048576.0);
+                    }
                 }
-                char arch[64];
-                std::snprintf(arch, sizeof arch, "--gpu-architecture=compute_%d%d", drv_.major, drv_.minor);
-                const char *opts[] = {"--std=c++17", arch, "--fmad=true"};
-                int rc = nvrtc_.Compile(prog, 3, opts);
-                if (rc != 0)
-                {
-                    size_t n = 0;
-                    if (nvrtc_.GetLogSize) nvrtc_.GetLogSize(prog, &n);
-                    std::string log(n + 1, '\0');
-                    if (n && nvrtc_.GetLog) nvrtc_.GetLog(prog, log.data());
-                    err_ = "NVRTC compile failed: " + log;
-                    return false;
-                }
-                size_t n = 0;
-                nvrtc_.GetPTXSize(prog, &n);
-                std::string ptx(n + 1, '\0');
-                nvrtc_.GetPTX(prog, ptx.data());
-                if (drv_.ModuleLoadData(&module_, ptx.c_str()) != 0)
-                {
-                    err_ = "cuModuleLoadData failed";
-                    return false;
-                }
-                const char *names[] = {"tape_fill", "tape_round_bf16", "tape_round_copy",
-                                       "tape_silu_fw", "tape_silu_bw", "tape_bias_add",
-                                       "tape_bias_db", "tape_ce_rows", "tape_dlogits",
-                                       "tape_adamw", "tape_add",
-                                       "tape_add_fw", "tape_add_bw", "tape_gelu_fw", "tape_gelu_bw",
-                                       "tape_emb_fw", "tape_emb_bw", "tape_gather_fw", "tape_gather_bw",
-                                       "tape_rms_fw", "tape_rms_bw"};
-                (void)names;
-                auto get = [&](const char *n) -> CUfunc_st * {
-                    CUfunc_st *f = nullptr;
-                    if (drv_.ModuleGetFunction(&f, module_, n) != 0)
-                        tape_fail(std::string("CUDA: missing kernel ") + n);
-                    fns_[n] = f;
-                    return f;
-                };
-                fn_fill_ = get("tape_fill");
-                fn_round_ = get("tape_round_bf16");
-                fn_round_copy_ = get("tape_round_copy");
-                fn_silu_fw_ = get("tape_silu_fw");
-                fn_silu_bw_ = get("tape_silu_bw");
-                fn_bias_add_ = get("tape_bias_add");
-                fn_bias_db_ = get("tape_bias_db");
-                fn_ce_rows_ = get("tape_ce_rows");
-                fn_dlogits_ = get("tape_dlogits");
-                fn_adamw_ = get("tape_adamw");
-                fn_add_ = get("tape_add");
-                fn_add_fw_ = get("tape_add_fw");
-                fn_add_bw_ = get("tape_add_bw");
-                fn_gelu_fw_ = get("tape_gelu_fw");
-                fn_gelu_bw_ = get("tape_gelu_bw");
-                fn_emb_fw_ = get("tape_emb_fw");
-                fn_emb_bw_ = get("tape_emb_bw");
-                fn_gather_fw_ = get("tape_gather_fw");
-                fn_gather_bw_ = get("tape_gather_bw");
-                fn_rms_fw_ = get("tape_rms_fw");
-                fn_rms_bw_ = get("tape_rms_bw");
-                return true;
+                return reinterpret_cast<CUdeviceptr>(p);
+            }
+            void free_raw(CUdeviceptr p, size_t bytes)
+            {
+                if (!p) return;
+                bytes = bucket_bytes(bytes);
+                free_blocks_.push_back(FreeBlock{p, bytes});
+                pool_bytes_ += bytes;
             }
 
             bool tried_ = false, ok_ = false;
+            bool graph_enabled_ = true;
+            bool tf32_ = false;
+            bool capturing_ = false, capture_ok_ = false;
+            int saved_pdl_ = 1, capture_depth_ = 0;
+            uint64_t mem_gen_ = 0;
+            std::vector<FreeBlock> free_blocks_;
+            size_t pool_bytes_ = 0;
+            size_t pool_budget_ = (size_t)512 * 1024 * 1024;
+            size_t resident_bytes_ = 0, resident_peak_ = 0;
+            size_t total_vram_ = 0;
+            int next_warn_pct_ = 85;
+            int last_warn_level_ = 0, warn_skip_ = 0;
+            size_t graph_captures_ = 0, graph_launches_ = 0, graph_failures_ = 0;
+            std::unordered_map<std::string, GraphEntry> graphs_;
+            std::unordered_set<uint64_t> graph_seen_;
+            std::unordered_set<uint64_t> graph_failed_;
+            std::unordered_map<uint64_t, int> graph_fail_attempts_;
+            std::unordered_map<std::string, CUdeviceptr> capture_ptrs_;
             std::string err_;
-            Driver drv_;
-            Nvrtc nvrtc_;
-            Cublas blas_;
-            CUctx_st *ctx_ = nullptr;
-            CUstream_st *stream_ = nullptr;
-            CUmod_st *module_ = nullptr;
-            cublasContext *blas_handle_ = nullptr;
+            int major_ = 0, minor_ = 0;
+            cudaStream_t stream_ = nullptr;
+            cublasHandle_t blas_handle_ = nullptr;
             std::unordered_map<std::string, DevEntry> devs_;
             std::unordered_map<std::string, AuxI64> idxs_;
             std::unordered_map<std::string, uint64_t> wver_;
-            std::unordered_map<std::string, CUfunc_st *> fns_;
             std::mutex mu_;
             size_t cur_ = 0, peak_ = 0;
             uint64_t weight_epoch_ = 0;
-
-            CUfunc_st *fn_fill_ = nullptr, *fn_round_ = nullptr, *fn_round_copy_ = nullptr;
-            CUfunc_st *fn_silu_fw_ = nullptr, *fn_silu_bw_ = nullptr;
-            CUfunc_st *fn_bias_add_ = nullptr, *fn_bias_db_ = nullptr;
-            CUfunc_st *fn_ce_rows_ = nullptr, *fn_dlogits_ = nullptr, *fn_adamw_ = nullptr;
-            CUfunc_st *fn_add_ = nullptr;
-            CUfunc_st *fn_add_fw_ = nullptr, *fn_add_bw_ = nullptr;
-            CUfunc_st *fn_gelu_fw_ = nullptr, *fn_gelu_bw_ = nullptr;
-            CUfunc_st *fn_emb_fw_ = nullptr, *fn_emb_bw_ = nullptr;
-            CUfunc_st *fn_gather_fw_ = nullptr, *fn_gather_bw_ = nullptr;
-            CUfunc_st *fn_rms_fw_ = nullptr, *fn_rms_bw_ = nullptr;
 
             struct CeAux
             {
@@ -1169,57 +1172,54 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
 
         inline void shape_out(tensor_f &t, std::vector<size_t> sh)
         {
-            if (t.shape() != sh) t = tensor_f(sh);
+            // GPU outputs keep only shape metadata on the host; host storage is
+            // allocated lazily if something actually reads the tensor back.
+            if (t.shape() != sh) t = tensor_f::meta(sh);
         }
 
         template <typename TapeT>
         inline void Backend::forward(TapeT &tp, op<float> &o)
         {
             std::lock_guard<std::mutex> lk(mu_);
-            drv_.CtxSetCurrent(ctx_);
             const bool bf16 = tp.bf16_autocast() && is_bf16_op(o);
             const std::string &okey = o.out_names[0];
 
-            if (o.kind == "silu")
+            if (op_kind_id(o) == (uint16_t)OK::silu)
             {
                 shape_out(*o.out[0], o.in[0]->shape());
                 const size_t n = o.in[0]->size();
                 CUdeviceptr x = eff(tp, o, 0, bf16);
                 DevEntry &y = slot(key(&tp, "t/", okey), n * sizeof(float));
-                long long nn = (long long)n;
-                void *args[] = {&x, &y.d, &nn};
-                launch(fn_silu_fw_, (unsigned)((n + 255) / 256), 256, args);
+                check_launch(tape_launch_silu_fw(cfp(x), fp(y.d), (long long)n, stream_), "tape_silu_fw");
                 if (bf16) round_bf16(y.d, n);
                 wrote(key(&tp, "t/", okey), bf16);
                 return;
             }
-            if (o.kind == "add")
+            if (op_kind_id(o) == (uint16_t)OK::add)
             {
                 shape_out(*o.out[0], o.in[0]->shape());
                 const size_t n = o.in[0]->size();
                 CUdeviceptr a = eff(tp, o, 0, bf16), b = eff(tp, o, 1, bf16);
                 DevEntry &y = slot(key(&tp, "t/", okey), n * sizeof(float));
-                long long nn = (long long)n;
-                void *args[] = {&a, &b, &y.d, &nn};
-                launch(fn_add_fw_, (unsigned)((n + 255) / 256), 256, args);
+                check_launch(tape_launch_add_fw(cfp(a), cfp(b), fp(y.d), (long long)n, stream_),
+                             "tape_add_fw");
                 if (bf16) round_bf16(y.d, n);
                 wrote(key(&tp, "t/", okey), bf16);
                 return;
             }
-            if (o.kind == "gelu_tanh")
+            if (op_kind_id(o) == (uint16_t)OK::gelu_tanh)
             {
                 shape_out(*o.out[0], o.in[0]->shape());
                 const size_t n = o.in[0]->size();
                 CUdeviceptr x = eff(tp, o, 0, bf16);
                 DevEntry &y = slot(key(&tp, "t/", okey), n * sizeof(float));
-                long long nn = (long long)n;
-                void *args[] = {&x, &y.d, &nn};
-                launch(fn_gelu_fw_, (unsigned)((n + 255) / 256), 256, args);
+                check_launch(tape_launch_gelu_fw(cfp(x), fp(y.d), (long long)n, stream_),
+                             "tape_gelu_fw");
                 if (bf16) round_bf16(y.d, n);
                 wrote(key(&tp, "t/", okey), bf16);
                 return;
             }
-            if (o.kind == "embedding")
+            if (op_kind_id(o) == (uint16_t)OK::embedding)
             {
                 const auto &ids = std::any_cast<const std::vector<int64_t> &>(o.cache);
                 const int D = (int)o.in[0]->shape()[1];
@@ -1228,15 +1228,13 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 CUdeviceptr w = eff(tp, o, 0, bf16);
                 CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids);
                 DevEntry &y = slot(key(&tp, "t/", okey), (size_t)n * D * sizeof(float));
-                long long nn = n;
-                int D32 = D;
-                void *args[] = {&w, &idp, &y.d, &D32, &nn};
-                launch(fn_emb_fw_, (unsigned)((n * D + 255) / 256), 256, args);
+                check_launch(tape_launch_emb_fw(cfp(w), i64p(idp), fp(y.d), D, n, stream_),
+                             "tape_emb_fw");
                 if (bf16) round_bf16(y.d, (size_t)n * D);
                 wrote(key(&tp, "t/", okey), bf16);
                 return;
             }
-            if (o.kind == "gather")
+            if (op_kind_id(o) == (uint16_t)OK::gather)
             {
                 const auto &ids = std::any_cast<const std::vector<int64_t> &>(o.cache);
                 const int D = (int)o.in[0]->shape().back();
@@ -1245,15 +1243,13 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 CUdeviceptr x = eff(tp, o, 0, bf16);
                 CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids);
                 DevEntry &y = slot(key(&tp, "t/", okey), (size_t)n * D * sizeof(float));
-                long long nn = n;
-                int D32 = D;
-                void *args[] = {&x, &idp, &y.d, &D32, &nn};
-                launch(fn_gather_fw_, (unsigned)((n * D + 255) / 256), 256, args);
+                check_launch(tape_launch_gather_fw(cfp(x), i64p(idp), fp(y.d), D, n, stream_),
+                             "tape_gather_fw");
                 if (bf16) round_bf16(y.d, (size_t)n * D);
                 wrote(key(&tp, "t/", okey), bf16);
                 return;
             }
-            if (o.kind == "rmsnorm")
+            if (op_kind_id(o) == (uint16_t)OK::rmsnorm)
             {
                 auto cfg = std::any_cast<std::pair<float, bool>>(o.cache);
                 const int D = (int)o.in[0]->shape().back();
@@ -1262,29 +1258,28 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
                 CUdeviceptr w = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
                 DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
-                int D32 = D, one_plus = cfg.second ? 1 : 0;
-                float eps = cfg.first;
-                void *args[] = {&x, &w, &y.d, &D32, &eps, &one_plus};
-                drv_.LaunchKernel(fn_rms_fw_, (unsigned)rows, 1, 1, 128, 1, 1, 0, stream_, args, nullptr);
+                int one_plus = cfg.second ? 1 : 0;
+                check_launch(tape_launch_rms_fw(cfp(x), cfp(w), fp(y.d), D, cfg.first, one_plus,
+                                                (unsigned)rows, stream_),
+                             "tape_rms_fw");
                 wrote(key(&tp, "t/", okey), false);
                 return;
             }
-            if (o.kind == "bias_add")
+            if (op_kind_id(o) == (uint16_t)OK::bias_add)
             {
                 shape_out(*o.out[0], o.in[0]->shape());
                 const size_t n = o.in[0]->size();
                 const size_t D = o.in[0]->shape().back();
                 CUdeviceptr x = eff(tp, o, 0, bf16), b = eff(tp, o, 1, bf16);
                 DevEntry &y = slot(key(&tp, "t/", okey), n * sizeof(float));
-                long long nn = (long long)n;
-                int D32 = (int)D;
-                void *args[] = {&x, &b, &y.d, &nn, &D32};
-                launch(fn_bias_add_, (unsigned)((n + 255) / 256), 256, args);
+                check_launch(tape_launch_bias_add(cfp(x), cfp(b), fp(y.d), (long long)n, (int)D,
+                                                  stream_),
+                             "tape_bias_add");
                 if (bf16) round_bf16(y.d, n);
                 wrote(key(&tp, "t/", okey), bf16);
                 return;
             }
-            if (o.kind == "linear")
+            if (op_kind_id(o) == (uint16_t)OK::linear)
             {
                 const auto &xs = o.in[0]->shape();
                 const auto &ws = o.in[1]->shape();
@@ -1297,16 +1292,15 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 if (has_bias)
                 {
                     CUdeviceptr b = eff(tp, o, 2, bf16);
-                    long long nn = (long long)(M * N);
-                    int D32 = (int)N;
-                    void *args[] = {&y.d, &b, &y.d, &nn, &D32};
-                    launch(fn_bias_add_, (unsigned)((nn + 255) / 256), 256, args);
+                    check_launch(tape_launch_bias_add(cfp(y.d), cfp(b), fp(y.d),
+                                                      (long long)(M * N), (int)N, stream_),
+                                 "tape_bias_add");
                 }
                 if (bf16) round_bf16(y.d, M * N);
                 wrote(key(&tp, "t/", okey), bf16);
                 return;
             }
-            if (o.kind == "matmul")
+            if (op_kind_id(o) == (uint16_t)OK::matmul)
             {
                 const auto &as = o.in[0]->shape();
                 const auto &bs = o.in[1]->shape();
@@ -1319,7 +1313,7 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 wrote(key(&tp, "t/", okey), bf16);
                 return;
             }
-            if (o.kind == "ce_head")
+            if (op_kind_id(o) == (uint16_t)OK::ce_head)
             {
                 auto st = std::any_cast<std::shared_ptr<loss::ce_head_state<float>>>(o.cache);
                 const auto &hs = o.in[0]->shape();
@@ -1330,7 +1324,6 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 CeAux &a = ce_[akey];
                 a.n = (size_t)N;
                 a.v = (size_t)V;
-                if (a.logits) { /* sized below */ }
                 DevEntry &lg = slot(akey + "/logits", (size_t)N * V * sizeof(float));
                 DevEntry &ls = slot(akey + "/lse", (size_t)N * sizeof(float));
                 DevEntry &wk = slot(akey + "/work", (size_t)N * V * sizeof(float));
@@ -1341,19 +1334,405 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 if (a.tgt_host != st->cfg.tgt)
                 {
                     a.tgt_host = st->cfg.tgt;
-                    drv_.MemcpyH2DAsync(tg.d, a.tgt_host.data(), a.tgt_host.size() * sizeof(int64_t), stream_);
+                    cudaMemcpyAsync(vp(tg.d), a.tgt_host.data(),
+                                    a.tgt_host.size() * sizeof(int64_t),
+                                    cudaMemcpyHostToDevice, stream_);
                 }
                 a.tgt = tg.d;
                 CUdeviceptr h = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
                 CUdeviceptr w = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
                 const std::string lk = key(&tp, "t/", okey);
                 DevEntry &loss = slot(lk, sizeof(float));
-                drv_.MemsetD32Async(loss.d, 0, 1, stream_);
+                zero_dev(loss.d, 1);
                 gemm(1, 0, V, N, D, w, D, h, D, 0.f, lg.d, V);
-                int N32 = N, V32 = V;
-                void *args[] = {&lg.d, &tg.d, &ls.d, &loss.d, &N32, &V32};
-                drv_.LaunchKernel(fn_ce_rows_, (unsigned)N, 1, 1, 256, 1, 1, 0, stream_, args, nullptr);
+                check_launch(tape_launch_ce_rows(cfp(lg.d), i64p(tg.d), fp(ls.d), fp(loss.d),
+                                                 N, V, stream_),
+                             "tape_ce_rows");
                 wrote(lk, false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::linear_ce)
+            {
+                // Streaming CE: walk vocabulary tiles and keep only the running
+                // (max, sumexp) — no N*V logits buffer, no N*V work buffer.
+                auto st = std::any_cast<std::shared_ptr<loss::linear_ce_state<float>>>(o.cache);
+                const auto &hs = o.in[0]->shape();
+                const auto &ws = o.in[1]->shape();
+                const int N = (int)hs[0], D = (int)hs[1], V = (int)ws[0];
+                const int C = std::max(1, std::min(V, st->cfg.chunk));
+                shape_out(*o.out[0], {1});
+                CUdeviceptr h = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr w = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                const std::string ak = key(&tp, "lce/", o.name);
+                DevEntry &dmx = slot(ak + "/mx", (size_t)N * sizeof(float));
+                DevEntry &dsum = slot(ak + "/sum", (size_t)N * sizeof(float));
+                DevEntry &dtl = slot(ak + "/tl", (size_t)N * sizeof(float));
+                DevEntry &dlse = slot(ak + "/lse", (size_t)N * sizeof(float));
+                DevEntry &dtile = slot(ak + "/tile", (size_t)N * C * sizeof(float));
+                DevEntry &dtgt = slot(ak + "/tgt", (size_t)N * sizeof(int64_t));
+                zero_dev(dmx.d, (size_t)N);  // neutral seed
+                zero_dev(dsum.d, (size_t)N);
+                zero_dev(dtl.d, (size_t)N);
+                cudaMemcpyAsync(vp(dtgt.d), st->cfg.tgt.data(), (size_t)N * sizeof(int64_t),
+                                cudaMemcpyHostToDevice, stream_);
+                for (int v0 = 0; v0 < V; v0 += C)
+                {
+                    const int c = std::min(C, V - v0);
+                    gemm(1, 0, c, N, D, w + (size_t)v0 * D * sizeof(float), D, h, D, 0.f,
+                         dtile.d, c);
+                    check_launch(tape_launch_lce_reduce(cfp(dtile.d), i64p(dtgt.d), fp(dmx.d),
+                                                        fp(dsum.d), fp(dtl.d), N, c, v0, stream_),
+                                 "tape_lce_reduce");
+                }
+                const std::string lk = key(&tp, "t/", okey);
+                DevEntry &loss = slot(lk, sizeof(float));
+                zero_dev(loss.d, 1);
+                check_launch(tape_launch_lce_loss(cfp(dmx.d), cfp(dsum.d), cfp(dtl.d), fp(dlse.d),
+                                                  fp(loss.d), N, stream_),
+                             "tape_lce_loss");
+                wrote(lk, false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::tanh || op_kind_id(o) == (uint16_t)OK::sigmoid)
+            {
+                shape_out(*o.out[0], o.in[0]->shape());
+                const size_t n = o.in[0]->size();
+                CUdeviceptr x = eff(tp, o, 0, bf16);
+                DevEntry &y = slot(key(&tp, "t/", okey), n * sizeof(float));
+                const bool is_tanh = op_kind_id(o) == (uint16_t)OK::tanh;
+                const int rc = is_tanh ? tape_launch_tanh_fw(cfp(x), fp(y.d), (long long)n, stream_)
+                                       : tape_launch_sigmoid_fw(cfp(x), fp(y.d), (long long)n, stream_);
+                check_launch(rc, is_tanh ? "tape_tanh_fw" : "tape_sigmoid_fw");
+                if (bf16) round_bf16(y.d, n);
+                wrote(key(&tp, "t/", okey), bf16);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::mul)
+            {
+                shape_out(*o.out[0], o.in[0]->shape());
+                const size_t n = o.in[0]->size();
+                CUdeviceptr a = eff(tp, o, 0, bf16), b = eff(tp, o, 1, bf16);
+                DevEntry &y = slot(key(&tp, "t/", okey), n * sizeof(float));
+                check_launch(tape_launch_mul_fw(cfp(a), cfp(b), fp(y.d), (long long)n, stream_),
+                             "tape_mul_fw");
+                if (bf16) round_bf16(y.d, n);
+                wrote(key(&tp, "t/", okey), bf16);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::scale)
+            {
+                shape_out(*o.out[0], o.in[0]->shape());
+                const size_t n = o.in[0]->size();
+                const float alpha = std::any_cast<float>(o.cache);
+                CUdeviceptr x = eff(tp, o, 0, bf16);
+                DevEntry &y = slot(key(&tp, "t/", okey), n * sizeof(float));
+                check_launch(tape_launch_scale_fw(cfp(x), fp(y.d), alpha, (long long)n, stream_),
+                             "tape_scale_fw");
+                if (bf16) round_bf16(y.d, n);
+                wrote(key(&tp, "t/", okey), bf16);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::swiglu)
+            {
+                const int H = std::any_cast<int>(o.cache);
+                const long long rows = (long long)o.in[0]->shape()[0];
+                shape_out(*o.out[0], {(size_t)rows, (size_t)H});
+                CUdeviceptr gu = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)rows * H * sizeof(float));
+                check_launch(tape_launch_swiglu_fw(cfp(gu), fp(y.d), H, rows, stream_),
+                             "tape_swiglu_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::softmax)
+            {
+                const int causal_off = std::any_cast<int>(o.cache);
+                const auto &sh = o.in[0]->shape();
+                const int cols = (int)(sh.empty() ? 1 : sh.back());
+                long long rows = 1;
+                for (size_t i = 0; i + 1 < sh.size(); ++i) rows *= (long long)sh[i];
+                shape_out(*o.out[0], sh);
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_softmax_fw(cfp(x), fp(y.d), rows, cols, causal_off,
+                                                    stream_),
+                             "tape_softmax_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::split_qkv)
+            {
+                const auto &xs = o.in[0]->shape();
+                const long long rows = (long long)xs[0];
+                const int D = (int)(xs[1] / 3);
+                for (int p = 0; p < 3; ++p)
+                    shape_out(*o.out[(size_t)p], {(size_t)rows, (size_t)D});
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                DevEntry &q = slot(key(&tp, "t/", o.out_names[0]), (size_t)rows * D * sizeof(float));
+                DevEntry &k = slot(key(&tp, "t/", o.out_names[1]), (size_t)rows * D * sizeof(float));
+                DevEntry &v = slot(key(&tp, "t/", o.out_names[2]), (size_t)rows * D * sizeof(float));
+                check_launch(tape_launch_split_qkv_fw(cfp(x), fp(q.d), fp(k.d), fp(v.d), rows, D,
+                                                      stream_),
+                             "tape_split_qkv_fw");
+                wrote(key(&tp, "t/", o.out_names[0]), false);
+                wrote(key(&tp, "t/", o.out_names[1]), false);
+                wrote(key(&tp, "t/", o.out_names[2]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::heads_split)
+            {
+                const auto cf = std::any_cast<attn::heads_cfg>(o.cache);
+                shape_out(*o.out[0], {(size_t)cf.B * cf.H, (size_t)cf.L, (size_t)cf.D});
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_heads_split_fw(cfp(x), fp(y.d), cf.B, cf.L, cf.H, cf.D,
+                                                        stream_),
+                             "tape_heads_split_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::heads_merge)
+            {
+                const auto cf = std::any_cast<attn::heads_cfg>(o.cache);
+                shape_out(*o.out[0], {(size_t)cf.B * cf.L, (size_t)cf.H * cf.D});
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_heads_merge_fw(cfp(x), fp(y.d), cf.B, cf.L, cf.H, cf.D,
+                                                        stream_),
+                             "tape_heads_merge_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::unit_norm_heads)
+            {
+                const auto cf = std::any_cast<attn::unit_cfg>(o.cache);
+                const long long rows = (long long)(o.in[0]->size() / (size_t)cf.D);
+                shape_out(*o.out[0], o.in[0]->shape());
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_unit_norm_fw(cfp(x), fp(y.d), cf.D, rows, cf.eps, stream_),
+                             "tape_unit_norm_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::expand_heads)
+            {
+                const auto cf = std::any_cast<attn::heads_cfg>(o.cache);
+                const long long rows = (long long)o.in[0]->size();
+                shape_out(*o.out[0], {(size_t)rows, (size_t)cf.H});
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)rows * cf.H * sizeof(float));
+                check_launch(tape_launch_expand_heads_fw(cfp(x), fp(y.d), cf.H, rows, stream_),
+                             "tape_expand_heads_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::row_scale)
+            {
+                const int D = (int)o.in[0]->shape().back();
+                const long long rows = (long long)(o.in[0]->size() / (size_t)D);
+                shape_out(*o.out[0], o.in[0]->shape());
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr g = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_row_scale_fw(cfp(x), cfp(g), fp(y.d), rows, D, stream_),
+                             "tape_row_scale_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::scalar_scale)
+            {
+                const long long n = (long long)o.in[0]->size();
+                shape_out(*o.out[0], o.in[0]->shape());
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr s = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)n * sizeof(float));
+                check_launch(tape_launch_scalar_scale_fw(cfp(x), cfp(s), fp(y.d), n, stream_),
+                             "tape_scalar_scale_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::take_col)
+            {
+                const auto &idx = std::any_cast<const std::vector<int64_t> &>(o.cache);
+                const long long rows = (long long)idx.size();
+                const int C = (int)o.in[0]->shape().back();
+                shape_out(*o.out[0], {(size_t)rows, 1});
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), idx);
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)rows * sizeof(float));
+                check_launch(tape_launch_take_col_fw(cfp(x), i64p(idp), fp(y.d), rows, C, stream_),
+                             "tape_take_col_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::summary)
+            {
+                const auto cf = std::any_cast<rt::summary_cfg>(o.cache);
+                const int D = (int)o.in[0]->shape().back();
+                shape_out(*o.out[0], {(size_t)cf.B, (size_t)D});
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)cf.B * D * sizeof(float));
+                check_launch(tape_launch_summary_fw(cfp(x), fp(y.d), cf.B, cf.L, D,
+                                                    cf.mean ? 1 : 0, stream_),
+                             "tape_summary_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::router_balance)
+            {
+                const auto cf = std::any_cast<rt::router_balance_cfg>(o.cache);
+                const int B = (int)o.in[0]->shape()[0];
+                const int G = (int)cf.target.size();
+                shape_out(*o.out[0], {1});
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                const std::string ak = key(&tp, "rb/", o.name);
+                DevEntry &tg = slot(ak + "/target", (size_t)G * sizeof(float));
+                DevEntry &hw = slot(ak + "/hw", (size_t)G * sizeof(float));
+                cudaMemcpyAsync(vp(tg.d), cf.target.data(), (size_t)G * sizeof(float),
+                                cudaMemcpyHostToDevice, stream_);
+                cudaMemcpyAsync(vp(hw.d), cf.hw.data(), (size_t)G * sizeof(float),
+                                cudaMemcpyHostToDevice, stream_);
+                DevEntry &y = slot(key(&tp, "t/", okey), sizeof(float));
+                check_launch(tape_launch_router_balance_fw(cfp(x), cfp(tg.d), cfp(hw.d), fp(y.d),
+                                                           B, G, cf.scale, stream_),
+                             "tape_router_balance_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::scatter)
+            {
+                const auto cf = std::any_cast<emb::scatter_cfg>(o.cache);
+                const int D = (int)o.in[0]->shape().back();
+                const long long n = (long long)cf.idx.size();
+                shape_out(*o.out[0], {cf.rows, (size_t)D});
+                CUdeviceptr delta = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), cf.idx);
+                DevEntry &y = slot(key(&tp, "t/", okey), cf.rows * (size_t)D * sizeof(float));
+                zero_dev(y.d, cf.rows * (size_t)D);
+                check_launch(tape_launch_scatter_fw(cfp(delta), i64p(idp), fp(y.d), n, D, stream_),
+                             "tape_scatter_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::fcda_erase)
+            {
+                const auto cf = std::any_cast<gd::fcda_erase_cfg>(o.cache);
+                CUdeviceptr bt = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr kp = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                CUdeviceptr ga = upload(key(&tp, "t/", o.in_names[2]), *o.in[2]);
+                CUdeviceptr sp = upload(key(&tp, "t/", o.in_names[3]), *o.in[3]);
+                shape_out(*o.out[0], {(size_t)cf.R, (size_t)cf.H * cf.Dk});
+                DevEntry &y = slot(key(&tp, "t/", okey),
+                                   (size_t)cf.R * cf.H * cf.Dk * sizeof(float));
+                check_launch(tape_launch_fcda_erase_fw(cfp(bt), cfp(kp), cfp(ga), cfp(sp), fp(y.d),
+                                                       cf.R, cf.H, cf.Dk, cf.G, cf.eps, stream_),
+                             "tape_fcda_erase_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::fcda)
+            {
+                auto st = std::any_cast<std::shared_ptr<gd::fcda_state<float>>>(o.cache);
+                const gd::fcda_cfg &cf = st->cfg;
+                const int R = cf.B * cf.H, L = cf.L, Dk = cf.Dk, Dv = cf.Dv, G = cf.G;
+                std::vector<CUdeviceptr> ip(8);
+                for (size_t i = 0; i < 8; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                shape_out(*o.out[0], {(size_t)cf.B, (size_t)cf.H, (size_t)L, (size_t)Dv});
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)R * L * Dv * sizeof(float));
+                const std::string pk = key(&tp, "fc/", o.name);
+                DevEntry &states = slot(pk + "/states", (size_t)R * L * Dk * Dv * sizeof(float));
+                const size_t dd = (size_t)Dk * (size_t)Dv;
+                const bool fw_smem =
+                    (dd + (size_t)4 * Dk + (size_t)3 * Dv) * sizeof(float) <= 44 * 1024;
+                CUdeviceptr swork_ptr = 0;
+                if (!fw_smem)
+                    swork_ptr = slot(pk + "/s_work", (size_t)R * dd * sizeof(float)).d;
+                check_launch(tape_launch_fcda_fw(cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]),
+                                                 cfp(ip[4]), cfp(ip[5]), cfp(ip[6]), cfp(ip[7]),
+                                                 fp(y.d), fp(states.d),
+                                                 swork_ptr ? fp(swork_ptr) : nullptr, R, L, Dk,
+                                                 Dv, G, stream_),
+                             "tape_fcda_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::moa)
+            {
+                auto st = std::any_cast<std::shared_ptr<moa::moa_state<float>>>(o.cache);
+                const moa::moa_cfg &cf = st->cfg;
+                const int N = cf.N, D = cf.D, E = cf.E, K = cf.K, H = cf.H;
+                std::vector<CUdeviceptr> ip(o.in.size());
+                for (size_t i = 0; i < o.in.size(); ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                shape_out(*o.out[0], {(size_t)N, (size_t)D});
+                shape_out(*o.out[1], {1});
+                DevEntry &delta = slot(key(&tp, "t/", o.out_names[0]),
+                                       (size_t)N * D * sizeof(float));
+                DevEntry &aux_out = slot(key(&tp, "t/", o.out_names[1]), sizeof(float));
+                const std::string pk = key(&tp, "moa/", o.name);
+                DevEntry &up_logits = slot(pk + "/up_logits", (size_t)N * E * sizeof(float));
+                DevEntry &dn_logits = slot(pk + "/dn_logits", (size_t)N * E * sizeof(float));
+                DevEntry &sc_up = slot(pk + "/sc_up", (size_t)N * E * sizeof(float));
+                DevEntry &sc_dn = slot(pk + "/sc_dn", (size_t)N * E * sizeof(float));
+                DevEntry &idx_up = slot(pk + "/idx_up", (size_t)N * K * sizeof(int));
+                DevEntry &idx_dn = slot(pk + "/idx_dn", (size_t)N * K * sizeof(int));
+                DevEntry &a_up = slot(pk + "/a_up", (size_t)N * K * sizeof(float));
+                DevEntry &a_dn = slot(pk + "/a_dn", (size_t)N * K * sizeof(float));
+                DevEntry &w_up = slot(pk + "/w_up", (size_t)N * K * sizeof(float));
+                DevEntry &w_dn = slot(pk + "/w_dn", (size_t)N * K * sizeof(float));
+                DevEntry &wmat_up = slot(pk + "/wmat_up", (size_t)N * E * sizeof(float));
+                DevEntry &wmat_dn = slot(pk + "/wmat_dn", (size_t)N * E * sizeof(float));
+                DevEntry &cnt_up = slot(pk + "/cnt_up", (size_t)E * sizeof(float));
+                DevEntry &cnt_dn = slot(pk + "/cnt_dn", (size_t)E * sizeof(float));
+                DevEntry &h = slot(pk + "/h", (size_t)N * H * sizeof(float));
+                DevEntry &gu = slot(pk + "/gu", (size_t)N * 2 * H * sizeof(float));
+                DevEntry &yv = slot(pk + "/y", (size_t)N * D * sizeof(float));
+
+                // stage 1: up router -> mixed SwiGLU activation
+                gemm(1, 0, E, N, D, ip[1], D, ip[0], D, 0.f, up_logits.d, E);
+                check_launch(tape_launch_moa_logits_add(cfp(up_logits.d), cfp(ip[2]), nullptr,
+                                                        fp(up_logits.d), N, E, stream_),
+                             "tape_moa_logits_add");
+                check_launch(tape_launch_moa_router(cfp(up_logits.d), fp(sc_up.d),
+                                                    reinterpret_cast<int *>(fp(idx_up.d)),
+                                                    fp(a_up.d), fp(w_up.d), fp(wmat_up.d),
+                                                    fp(cnt_up.d), N, E, K, cf.eps, stream_),
+                             "tape_moa_router(up)");
+                zero_dev(h.d, (size_t)N * H);
+                for (int e = 0; e < E; ++e)
+                {
+                    gemm(1, 0, 2 * H, N, D, ip[(size_t)(5 + 2 * e)], D, ip[0], D, 0.f, gu.d, 2 * H);
+                    check_launch(tape_launch_moa_swiglu_acc(cfp(gu.d), cfp(wmat_up.d), E, e,
+                                                            fp(h.d), N, H, stream_),
+                                 "tape_moa_swiglu_acc");
+                }
+                // stage 2: down router (residual on up logits) -> delta
+                gemm(1, 0, E, N, H, ip[3], H, h.d, H, 0.f, dn_logits.d, E);
+                check_launch(tape_launch_moa_logits_add(cfp(dn_logits.d), cfp(ip[4]),
+                                                        cfp(up_logits.d), fp(dn_logits.d), N, E,
+                                                        stream_),
+                             "tape_moa_logits_add(res)");
+                check_launch(tape_launch_moa_router(cfp(dn_logits.d), fp(sc_dn.d),
+                                                    reinterpret_cast<int *>(fp(idx_dn.d)),
+                                                    fp(a_dn.d), fp(w_dn.d), fp(wmat_dn.d),
+                                                    fp(cnt_dn.d), N, E, K, cf.eps, stream_),
+                             "tape_moa_router(down)");
+                zero_dev(delta.d, (size_t)N * D);
+                for (int e = 0; e < E; ++e)
+                {
+                    gemm(1, 0, D, N, H, ip[(size_t)(6 + 2 * e)], H, h.d, H, 0.f, yv.d, D);
+                    check_launch(tape_launch_moa_accum_rowscale(cfp(yv.d), cfp(wmat_dn.d), E, e,
+                                                                fp(delta.d), N, D, stream_),
+                                 "tape_moa_accum_rowscale");
+                }
+                check_launch(tape_launch_moa_aux_fw(cfp(sc_up.d), cfp(sc_dn.d), cfp(cnt_up.d),
+                                                    cfp(cnt_dn.d), fp(aux_out.d), N, E, K, cf.coef,
+                                                    stream_),
+                             "tape_moa_aux_fw");
+                wrote(key(&tp, "t/", o.out_names[0]), false);
+                wrote(key(&tp, "t/", o.out_names[1]), false);
                 return;
             }
             tape_fail("CUDA backend: unsupported forward op '" + o.kind + "'");
@@ -1363,50 +1742,47 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
         inline void Backend::backward(TapeT &tp, op<float> &o, const BackwardConfig *bc)
         {
             std::lock_guard<std::mutex> lk(mu_);
-            drv_.CtxSetCurrent(ctx_);
             const bool bf16 = tp.bf16_autocast() && is_bf16_op(o);
 
-            if (o.kind == "silu")
+            if (op_kind_id(o) == (uint16_t)OK::silu)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
                 const size_t n = o.in[0]->size();
                 CUdeviceptr x = eff(tp, o, 0, bf16);
                 CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
                 CUdeviceptr dx = slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float)).d;
-                long long nn = (long long)n;
-                void *args[] = {&x, &g, &dx, &nn};
-                launch(fn_silu_bw_, (unsigned)((n + 255) / 256), 256, args);
+                check_launch(tape_launch_silu_bw(cfp(x), cfp(g), fp(dx), (long long)n, stream_),
+                             "tape_silu_bw");
                 wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
             }
-            if (o.kind == "add")
+            if (op_kind_id(o) == (uint16_t)OK::add)
             {
                 const size_t n = o.in[0]->size();
                 CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
                 CUdeviceptr da = 0, db = 0;
                 if (!o.gin.empty() && o.gin[0]) da = slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float)).d;
                 if (o.gin.size() > 1 && o.gin[1]) db = slot(key(&tp, "g/", o.in_names[1]), n * sizeof(float)).d;
-                long long nn = (long long)n;
-                void *args[] = {&g, &da, &db, &nn};
-                launch(fn_add_bw_, (unsigned)((n + 255) / 256), 256, args);
+                check_launch(tape_launch_add_bw(cfp(g), da ? fp(da) : nullptr,
+                                                db ? fp(db) : nullptr, (long long)n, stream_),
+                             "tape_add_bw");
                 if (da) wrote(key(&tp, "g/", o.in_names[0]), false);
                 if (db) wrote(key(&tp, "g/", o.in_names[1]), false);
                 return;
             }
-            if (o.kind == "gelu_tanh")
+            if (op_kind_id(o) == (uint16_t)OK::gelu_tanh)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
                 const size_t n = o.in[0]->size();
                 CUdeviceptr x = eff(tp, o, 0, bf16);
                 CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
                 CUdeviceptr dx = slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float)).d;
-                long long nn = (long long)n;
-                void *args[] = {&x, &g, &dx, &nn};
-                launch(fn_gelu_bw_, (unsigned)((n + 255) / 256), 256, args);
+                check_launch(tape_launch_gelu_bw(cfp(x), cfp(g), fp(dx), (long long)n, stream_),
+                             "tape_gelu_bw");
                 wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
             }
-            if (o.kind == "embedding")
+            if (op_kind_id(o) == (uint16_t)OK::embedding)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
                 const auto &ids = std::any_cast<const std::vector<int64_t> &>(o.cache);
@@ -1415,14 +1791,12 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
                 CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids);
                 CUdeviceptr dw = slot(key(&tp, "g/", o.in_names[0]), (size_t)o.in[0]->size() * sizeof(float)).d;
-                long long nn = n;
-                int D32 = D;
-                void *args[] = {&dy, &idp, &dw, &D32, &nn};
-                launch(fn_emb_bw_, (unsigned)((n * D + 255) / 256), 256, args);
+                check_launch(tape_launch_emb_bw(cfp(dy), i64p(idp), fp(dw), D, n, stream_),
+                             "tape_emb_bw");
                 wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
             }
-            if (o.kind == "gather")
+            if (op_kind_id(o) == (uint16_t)OK::gather)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
                 const auto &ids = std::any_cast<const std::vector<int64_t> &>(o.cache);
@@ -1431,14 +1805,12 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
                 CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids);
                 CUdeviceptr dx = slot(key(&tp, "g/", o.in_names[0]), (size_t)o.in[0]->size() * sizeof(float)).d;
-                long long nn = n;
-                int D32 = D;
-                void *args[] = {&dy, &idp, &dx, &D32, &nn};
-                launch(fn_gather_bw_, (unsigned)((n * D + 255) / 256), 256, args);
+                check_launch(tape_launch_gather_bw(cfp(dy), i64p(idp), fp(dx), D, n, stream_),
+                             "tape_gather_bw");
                 wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
             }
-            if (o.kind == "rmsnorm")
+            if (op_kind_id(o) == (uint16_t)OK::rmsnorm)
             {
                 auto cfg = std::any_cast<std::pair<float, bool>>(o.cache);
                 const int D = (int)o.in[0]->shape().back();
@@ -1452,15 +1824,16 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 CUdeviceptr dw = (o.gin.size() > 1 && o.gin[1])
                                      ? slot(key(&tp, "g/", o.in_names[1]), o.in[1]->size() * sizeof(float)).d
                                      : 0;
-                int D32 = D, one_plus = cfg.second ? 1 : 0;
-                float eps = cfg.first;
-                void *args[] = {&x, &w, &dy, &dx, &dw, &D32, &eps, &one_plus};
-                drv_.LaunchKernel(fn_rms_bw_, (unsigned)rows, 1, 1, 128, 1, 1, 0, stream_, args, nullptr);
+                int one_plus = cfg.second ? 1 : 0;
+                check_launch(tape_launch_rms_bw(cfp(x), cfp(w), cfp(dy), dx ? fp(dx) : nullptr,
+                                                dw ? fp(dw) : nullptr, D, cfg.first, one_plus,
+                                                (unsigned)rows, stream_),
+                             "tape_rms_bw");
                 if (dx) wrote(key(&tp, "g/", o.in_names[0]), false);
                 if (dw) wrote(key(&tp, "g/", o.in_names[1]), false);
                 return;
             }
-            if (o.kind == "bias_add")
+            if (op_kind_id(o) == (uint16_t)OK::bias_add)
             {
                 const size_t n = o.in[0]->size();
                 const size_t D = o.in[0]->shape().back();
@@ -1468,23 +1841,21 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 if (!o.gin.empty() && o.gin[0])
                 {
                     CUdeviceptr dx = slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float)).d;
-                    long long nn = (long long)n;
-                    void *args[] = {&dx, &g, &nn};
-                    launch(fn_add_, (unsigned)((n + 255) / 256), 256, args);
+                    check_launch(tape_launch_add_inplace(fp(dx), cfp(g), (long long)n, stream_),
+                                 "tape_add");
                     wrote(key(&tp, "g/", o.in_names[0]), false);
                 }
                 if (!o.gin.empty() && o.gin[1])
                 {
                     int M32 = (int)(n / D);
                     CUdeviceptr db = slot(key(&tp, "g/", o.in_names[1]), D * sizeof(float)).d;
-                    int D32 = (int)D;
-                    void *args[] = {&g, &db, &M32, &D32};
-                    launch(fn_bias_db_, (unsigned)((D + 255) / 256), 256, args);
+                    check_launch(tape_launch_bias_db(cfp(g), fp(db), M32, (int)D, stream_),
+                                 "tape_bias_db");
                     wrote(key(&tp, "g/", o.in_names[1]), false);
                 }
                 return;
             }
-            if (o.kind == "linear")
+            if (op_kind_id(o) == (uint16_t)OK::linear)
             {
                 const size_t M = o.in[0]->shape()[0], K = o.in[0]->shape()[1], N = o.in[1]->shape()[0];
                 CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
@@ -1505,14 +1876,13 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 if (o.in.size() > 2 && o.in[2] && !o.gin.empty() && o.gin.size() > 2 && o.gin[2])
                 {
                     CUdeviceptr db = slot(key(&tp, "g/", o.in_names[2]), N * sizeof(float)).d;
-                    int M32 = (int)M, D32 = (int)N;
-                    void *args[] = {&g, &db, &M32, &D32};
-                    launch(fn_bias_db_, (unsigned)((N + 255) / 256), 256, args);
+                    check_launch(tape_launch_bias_db(cfp(g), fp(db), (int)M, (int)N, stream_),
+                                 "tape_bias_db");
                     wrote(key(&tp, "g/", o.in_names[2]), false);
                 }
                 return;
             }
-            if (o.kind == "matmul")
+            if (op_kind_id(o) == (uint16_t)OK::matmul)
             {
                 const size_t M = o.in[0]->shape()[0], K = o.in[0]->shape()[1], N = o.in[1]->shape()[1];
                 CUdeviceptr a = eff(tp, o, 0, bf16), b = eff(tp, o, 1, bf16);
@@ -1531,7 +1901,7 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 }
                 return;
             }
-            if (o.kind == "ce_head")
+            if (op_kind_id(o) == (uint16_t)OK::ce_head)
             {
                 auto st = std::any_cast<std::shared_ptr<loss::ce_head_state<float>>>(o.cache);
                 const int N = (int)o.in[0]->shape()[0], D = (int)o.in[0]->shape()[1], V = (int)o.in[1]->shape()[0];
@@ -1542,11 +1912,9 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 CUdeviceptr w = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
                 CUdeviceptr gout = grad_ptr(tp, o.out_names[0]);
                 float scale = (bc ? bc->ce_scale : 1.f) / (float)N;
-                int N32 = N, V32 = V;
-                void *args[] = {&a.logits, &a.lse, &a.tgt, &gout, &a.work, &scale, &N32, &V32};
-                long long total = (long long)N * V;
-                drv_.LaunchKernel(fn_dlogits_, (unsigned)((total + 255) / 256), 1, 1, 256, 1, 1,
-                                  0, stream_, args, nullptr);
+                check_launch(tape_launch_dlogits(cfp(a.logits), cfp(a.lse), i64p(a.tgt), cfp(gout),
+                                                 fp(a.work), scale, N, V, stream_),
+                             "tape_dlogits");
                 if (!o.gin.empty() && o.gin[0])
                 {
                     CUdeviceptr dh = slot(key(&tp, "g/", o.in_names[0]), (size_t)N * D * sizeof(float)).d;
@@ -1561,6 +1929,495 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                 }
                 return;
             }
+            if (op_kind_id(o) == (uint16_t)OK::linear_ce)
+            {
+                // Replay the vocabulary tiles: P = softmax - onehot per tile,
+                // then fold it into dHidden / dWeight straight away.
+                auto st = std::any_cast<std::shared_ptr<loss::linear_ce_state<float>>>(o.cache);
+                const auto &hs = o.in[0]->shape();
+                const auto &ws = o.in[1]->shape();
+                const int N = (int)hs[0], D = (int)hs[1], V = (int)ws[0];
+                const int C = std::max(1, std::min(V, st->cfg.chunk));
+                const float scale = (bc ? bc->ce_scale : 1.f) / (float)N;
+                CUdeviceptr h = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr w = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                CUdeviceptr gout = grad_ptr(tp, o.out_names[0]);
+                const std::string ak = key(&tp, "lce/", o.name);
+                DevEntry &dtile = slot(ak + "/tile", (size_t)N * C * sizeof(float));
+                DevEntry &dlse = slot(ak + "/lse", (size_t)N * sizeof(float));
+                DevEntry &dtgt = slot(ak + "/tgt", (size_t)N * sizeof(int64_t));
+                const bool want_h = !o.gin.empty() && o.gin[0];
+                const bool want_w = !o.gin.empty() && o.gin[1];
+                CUdeviceptr dh = 0, dw = 0;
+                if (want_h) dh = slot(key(&tp, "g/", o.in_names[0]), (size_t)N * D * sizeof(float)).d;
+                if (want_w) dw = slot(key(&tp, "g/", o.in_names[1]), (size_t)V * D * sizeof(float)).d;
+                for (int v0 = 0; v0 < V; v0 += C)
+                {
+                    const int c = std::min(C, V - v0);
+                    gemm(1, 0, c, N, D, w + (size_t)v0 * D * sizeof(float), D, h, D, 0.f,
+                         dtile.d, c);
+                    check_launch(tape_launch_lce_prob(fp(dtile.d), cfp(dlse.d), i64p(dtgt.d),
+                                                      cfp(gout), c, v0, scale, (unsigned)N,
+                                                      stream_),
+                                 "tape_lce_prob");
+                    if (want_h)
+                        gemm(0, 0, D, N, c, w + (size_t)v0 * D * sizeof(float), D, dtile.d, c,
+                             1.f, dh, D);
+                    if (want_w)
+                        gemm(0, 1, D, c, N, h, D, dtile.d, c, 1.f,
+                             dw + (size_t)v0 * D * sizeof(float), D);
+                }
+                if (want_h) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (want_w) wrote(key(&tp, "g/", o.in_names[1]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::tanh || op_kind_id(o) == (uint16_t)OK::sigmoid)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const size_t n = o.in[0]->size();
+                CUdeviceptr yout = upload(key(&tp, "t/", o.out_names[0]), *o.out[0]);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float));
+                const bool is_tanh = op_kind_id(o) == (uint16_t)OK::tanh;
+                const int rc = is_tanh ? tape_launch_tanh_bw(cfp(yout), cfp(g), fp(dx.d),
+                                                             (long long)n, stream_)
+                                       : tape_launch_sigmoid_bw(cfp(yout), cfp(g), fp(dx.d),
+                                                                (long long)n, stream_);
+                check_launch(rc, is_tanh ? "tape_tanh_bw" : "tape_sigmoid_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::mul)
+            {
+                const size_t n = o.in[0]->size();
+                CUdeviceptr a = eff(tp, o, 0, bf16), b = eff(tp, o, 1, bf16);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr da = (!o.gin.empty() && o.gin[0])
+                                     ? slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float)).d
+                                     : 0;
+                CUdeviceptr db = (o.gin.size() > 1 && o.gin[1])
+                                     ? slot(key(&tp, "g/", o.in_names[1]), n * sizeof(float)).d
+                                     : 0;
+                check_launch(tape_launch_mul_bw(cfp(a), cfp(b), cfp(g), da ? fp(da) : nullptr,
+                                                db ? fp(db) : nullptr, (long long)n, stream_),
+                             "tape_mul_bw");
+                if (da) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (db) wrote(key(&tp, "g/", o.in_names[1]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::scale)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const size_t n = o.in[0]->size();
+                const float alpha = std::any_cast<float>(o.cache);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float));
+                check_launch(tape_launch_scale_bw(cfp(g), fp(dx.d), alpha, (long long)n, stream_),
+                             "tape_scale_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::swiglu)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const int H = std::any_cast<int>(o.cache);
+                const long long rows = (long long)o.in[0]->shape()[0];
+                CUdeviceptr gu = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dgu = slot(key(&tp, "g/", o.in_names[0]),
+                                     o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_swiglu_bw(cfp(gu), cfp(g), fp(dgu.d), H, rows, stream_),
+                             "tape_swiglu_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::softmax)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                CUdeviceptr yout = upload(key(&tp, "t/", o.out_names[0]), *o.out[0]);
+                CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                const auto &sh = o.out[0]->shape();
+                const int cols = (int)(sh.empty() ? 1 : sh.back());
+                long long rows = 1;
+                for (size_t i = 0; i + 1 < sh.size(); ++i) rows *= (long long)sh[i];
+                check_launch(tape_launch_softmax_bw(cfp(yout), cfp(dy), fp(dx.d), rows, cols,
+                                                    stream_),
+                             "tape_softmax_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::split_qkv)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const auto &xs = o.in[0]->shape();
+                const long long rows = (long long)xs[0];
+                const int D = (int)(xs[1] / 3);
+                CUdeviceptr gq = (o.gout.size() > 0 && o.gout[0]) ? grad_ptr(tp, o.out_names[0]) : 0;
+                CUdeviceptr gk = (o.gout.size() > 1 && o.gout[1]) ? grad_ptr(tp, o.out_names[1]) : 0;
+                CUdeviceptr gv = (o.gout.size() > 2 && o.gout[2]) ? grad_ptr(tp, o.out_names[2]) : 0;
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_split_qkv_bw(gq ? cfp(gq) : nullptr,
+                                                      gk ? cfp(gk) : nullptr,
+                                                      gv ? cfp(gv) : nullptr, fp(dx.d), rows, D,
+                                                      stream_),
+                             "tape_split_qkv_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::heads_split)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const auto cf = std::any_cast<attn::heads_cfg>(o.cache);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_heads_split_bw(cfp(g), fp(dx.d), cf.B, cf.L, cf.H, cf.D,
+                                                        stream_),
+                             "tape_heads_split_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::heads_merge)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const auto cf = std::any_cast<attn::heads_cfg>(o.cache);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_heads_merge_bw(cfp(g), fp(dx.d), cf.B, cf.L, cf.H, cf.D,
+                                                        stream_),
+                             "tape_heads_merge_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::unit_norm_heads)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const auto cf = std::any_cast<attn::unit_cfg>(o.cache);
+                const long long rows = (long long)(o.in[0]->size() / (size_t)cf.D);
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_unit_norm_bw(cfp(x), cfp(g), fp(dx.d), cf.D, rows, cf.eps,
+                                                      stream_),
+                             "tape_unit_norm_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::expand_heads)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const auto cf = std::any_cast<attn::heads_cfg>(o.cache);
+                const long long rows = (long long)o.in[0]->size();
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_expand_heads_bw(cfp(g), fp(dx.d), cf.H, rows, stream_),
+                             "tape_expand_heads_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::row_scale)
+            {
+                const int D = (int)o.in[0]->shape().back();
+                const long long rows = (long long)(o.in[0]->size() / (size_t)D);
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr g = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr dx = (!o.gin.empty() && o.gin[0])
+                                     ? slot(key(&tp, "g/", o.in_names[0]),
+                                            o.in[0]->size() * sizeof(float)).d
+                                     : 0;
+                CUdeviceptr dg = (o.gin.size() > 1 && o.gin[1])
+                                     ? slot(key(&tp, "g/", o.in_names[1]),
+                                            o.in[1]->size() * sizeof(float)).d
+                                     : 0;
+                check_launch(tape_launch_row_scale_bw(cfp(x), cfp(g), cfp(dy),
+                                                      dx ? fp(dx) : nullptr,
+                                                      dg ? fp(dg) : nullptr, rows, D, stream_),
+                             "tape_row_scale_bw");
+                if (dx) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (dg) wrote(key(&tp, "g/", o.in_names[1]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::scalar_scale)
+            {
+                const long long n = (long long)o.in[0]->size();
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr s = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr dx = (!o.gin.empty() && o.gin[0])
+                                     ? slot(key(&tp, "g/", o.in_names[0]),
+                                            (size_t)n * sizeof(float)).d
+                                     : 0;
+                CUdeviceptr ds = (o.gin.size() > 1 && o.gin[1])
+                                     ? slot(key(&tp, "g/", o.in_names[1]), sizeof(float)).d
+                                     : 0;
+                check_launch(tape_launch_scalar_scale_bw(cfp(x), cfp(s), cfp(dy),
+                                                         dx ? fp(dx) : nullptr,
+                                                         ds ? fp(ds) : nullptr, n, stream_),
+                             "tape_scalar_scale_bw");
+                if (dx) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (ds) wrote(key(&tp, "g/", o.in_names[1]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::take_col)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const auto &idx = std::any_cast<const std::vector<int64_t> &>(o.cache);
+                const long long rows = (long long)idx.size();
+                const int C = (int)o.in[0]->shape().back();
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), idx);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_take_col_bw(cfp(g), i64p(idp), fp(dx.d), rows, C, stream_),
+                             "tape_take_col_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::summary)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const auto cf = std::any_cast<rt::summary_cfg>(o.cache);
+                const int D = (int)o.in[0]->shape().back();
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_summary_bw(cfp(g), fp(dx.d), cf.B, cf.L, D,
+                                                    cf.mean ? 1 : 0, stream_),
+                             "tape_summary_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::router_balance)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const auto cf = std::any_cast<rt::router_balance_cfg>(o.cache);
+                const int B = (int)o.in[0]->shape()[0];
+                const int G = (int)cf.target.size();
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                const std::string ak = key(&tp, "rb/", o.name);
+                DevEntry &tg = slot(ak + "/target", (size_t)G * sizeof(float));
+                DevEntry &hw = slot(ak + "/hw", (size_t)G * sizeof(float));
+                CUdeviceptr gout = grad_ptr(tp, o.out_names[0]);
+                DevEntry &ds = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                const float aux_scale = bc ? bc->aux_scale : 1.f;
+                check_launch(tape_launch_router_balance_bw(cfp(x), cfp(tg.d), cfp(hw.d), cfp(gout),
+                                                           fp(ds.d), B, G, aux_scale, cf.scale,
+                                                           stream_),
+                             "tape_router_balance_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::scatter)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const auto cf = std::any_cast<emb::scatter_cfg>(o.cache);
+                const int D = (int)o.in[0]->shape().back();
+                const long long n = (long long)cf.idx.size();
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), cf.idx);
+                DevEntry &dd = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_scatter_bw(cfp(g), i64p(idp), fp(dd.d), n, D, stream_),
+                             "tape_scatter_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::fcda_erase)
+            {
+                const auto cf = std::any_cast<gd::fcda_erase_cfg>(o.cache);
+                CUdeviceptr bt = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr kp = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                CUdeviceptr ga = upload(key(&tp, "t/", o.in_names[2]), *o.in[2]);
+                CUdeviceptr sp = upload(key(&tp, "t/", o.in_names[3]), *o.in[3]);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr dbt = (!o.gin.empty() && o.gin[0])
+                                      ? slot(key(&tp, "g/", o.in_names[0]),
+                                             o.in[0]->size() * sizeof(float)).d
+                                      : 0;
+                CUdeviceptr dkp = (o.gin.size() > 1 && o.gin[1])
+                                      ? slot(key(&tp, "g/", o.in_names[1]),
+                                             o.in[1]->size() * sizeof(float)).d
+                                      : 0;
+                CUdeviceptr dga = (o.gin.size() > 2 && o.gin[2])
+                                      ? slot(key(&tp, "g/", o.in_names[2]),
+                                             o.in[2]->size() * sizeof(float)).d
+                                      : 0;
+                CUdeviceptr dsp = (o.gin.size() > 3 && o.gin[3])
+                                      ? slot(key(&tp, "g/", o.in_names[3]),
+                                             o.in[3]->size() * sizeof(float)).d
+                                      : 0;
+                check_launch(tape_launch_fcda_erase_bw(cfp(bt), cfp(kp), cfp(ga), cfp(sp), cfp(g),
+                                                       dbt ? fp(dbt) : nullptr,
+                                                       dkp ? fp(dkp) : nullptr,
+                                                       dga ? fp(dga) : nullptr,
+                                                       dsp ? fp(dsp) : nullptr, cf.R, cf.H,
+                                                       cf.Dk, cf.G, cf.eps, stream_),
+                             "tape_fcda_erase_bw");
+                if (dbt) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (dkp) wrote(key(&tp, "g/", o.in_names[1]), false);
+                if (dga) wrote(key(&tp, "g/", o.in_names[2]), false);
+                if (dsp) wrote(key(&tp, "g/", o.in_names[3]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::fcda)
+            {
+                auto st = std::any_cast<std::shared_ptr<gd::fcda_state<float>>>(o.cache);
+                const gd::fcda_cfg &cf = st->cfg;
+                const int R = cf.B * cf.H, L = cf.L, Dk = cf.Dk, Dv = cf.Dv, G = cf.G;
+                std::vector<CUdeviceptr> ip(8);
+                for (size_t i = 0; i < 8; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                CUdeviceptr dop = grad_ptr(tp, o.out_names[0]);
+                const std::string pk = key(&tp, "fc/", o.name);
+                DevEntry &states = slot(pk + "/states", (size_t)R * L * Dk * Dv * sizeof(float));
+                const size_t dd = (size_t)Dk * (size_t)Dv;
+                const bool bw_smem =
+                    (dd + (size_t)4 * Dk + (size_t)8 * Dv + 256) * sizeof(float) <= 44 * 1024;
+                CUdeviceptr adj_ptr = 0;
+                if (!bw_smem)
+                    adj_ptr = slot(pk + "/bwd_adj", (size_t)R * dd * sizeof(float)).d;
+                auto gslot = [&](size_t i) -> CUdeviceptr {
+                    if (i >= o.gin.size() || !o.gin[i]) return 0;
+                    return slot(key(&tp, "g/", o.in_names[i]),
+                                o.in[i]->size() * sizeof(float)).d;
+                };
+                CUdeviceptr dq = gslot(0), dk = gslot(1), dv = gslot(2), db = gslot(3);
+                CUdeviceptr dw = gslot(4), dal = gslot(5), ds = gslot(6), dga = gslot(7);
+                check_launch(tape_launch_fcda_bw(cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]),
+                                                 cfp(ip[4]), cfp(ip[5]), cfp(ip[6]), cfp(ip[7]),
+                                                 cfp(dop), cfp(states.d),
+                                                 dq ? fp(dq) : nullptr, dk ? fp(dk) : nullptr,
+                                                 dv ? fp(dv) : nullptr, db ? fp(db) : nullptr,
+                                                 dw ? fp(dw) : nullptr, dal ? fp(dal) : nullptr,
+                                                 ds ? fp(ds) : nullptr, dga ? fp(dga) : nullptr,
+                                                 adj_ptr ? fp(adj_ptr) : nullptr, R, L, Dk, Dv,
+                                                 G, stream_),
+                             "tape_fcda_bw");
+                if (dq) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (dk) wrote(key(&tp, "g/", o.in_names[1]), false);
+                if (dv) wrote(key(&tp, "g/", o.in_names[2]), false);
+                if (db) wrote(key(&tp, "g/", o.in_names[3]), false);
+                if (dw) wrote(key(&tp, "g/", o.in_names[4]), false);
+                if (dal) wrote(key(&tp, "g/", o.in_names[5]), false);
+                if (ds) wrote(key(&tp, "g/", o.in_names[6]), false);
+                if (dga) wrote(key(&tp, "g/", o.in_names[7]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::moa)
+            {
+                auto st = std::any_cast<std::shared_ptr<moa::moa_state<float>>>(o.cache);
+                const moa::moa_cfg &cf = st->cfg;
+                const int N = cf.N, D = cf.D, E = cf.E, K = cf.K, H = cf.H;
+                std::vector<CUdeviceptr> ip(o.in.size());
+                for (size_t i = 0; i < o.in.size(); ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                CUdeviceptr G = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr gaux = grad_ptr(tp, o.out_names[1]);
+                const std::string pk = key(&tp, "moa/", o.name);
+                DevEntry &sc_up = slot(pk + "/sc_up", (size_t)N * E * sizeof(float));
+                DevEntry &sc_dn = slot(pk + "/sc_dn", (size_t)N * E * sizeof(float));
+                DevEntry &idx_up = slot(pk + "/idx_up", (size_t)N * K * sizeof(int));
+                DevEntry &idx_dn = slot(pk + "/idx_dn", (size_t)N * K * sizeof(int));
+                DevEntry &a_up = slot(pk + "/a_up", (size_t)N * K * sizeof(float));
+                DevEntry &a_dn = slot(pk + "/a_dn", (size_t)N * K * sizeof(float));
+                DevEntry &wmat_up = slot(pk + "/wmat_up", (size_t)N * E * sizeof(float));
+                DevEntry &wmat_dn = slot(pk + "/wmat_dn", (size_t)N * E * sizeof(float));
+                DevEntry &cnt_up = slot(pk + "/cnt_up", (size_t)E * sizeof(float));
+                DevEntry &cnt_dn = slot(pk + "/cnt_dn", (size_t)E * sizeof(float));
+                DevEntry &h = slot(pk + "/h", (size_t)N * H * sizeof(float));
+                DevEntry &dh = slot(pk + "/bwd_dh", (size_t)N * H * sizeof(float));
+                DevEntry &yv = slot(pk + "/bwd_y", (size_t)N * D * sizeof(float));
+                DevEntry &gs = slot(pk + "/bwd_gs", (size_t)N * D * sizeof(float));
+                DevEntry &gu = slot(pk + "/bwd_gu", (size_t)N * 2 * H * sizeof(float));
+                DevEntry &dgu = slot(pk + "/bwd_dgu", (size_t)N * 2 * H * sizeof(float));
+                DevEntry &dl_up = slot(pk + "/bwd_dl_up", (size_t)N * E * sizeof(float));
+                DevEntry &dl_dn = slot(pk + "/bwd_dl_dn", (size_t)N * E * sizeof(float));
+                DevEntry &ds_up = slot(pk + "/bwd_ds_up", (size_t)N * E * sizeof(float));
+                DevEntry &ds_dn = slot(pk + "/bwd_ds_dn", (size_t)N * E * sizeof(float));
+                DevEntry &dwr_up = slot(pk + "/bwd_dwr_up", (size_t)N * E * sizeof(float));
+                DevEntry &dwr_dn = slot(pk + "/bwd_dwr_dn", (size_t)N * E * sizeof(float));
+
+                std::vector<CUdeviceptr> gp(o.in.size(), 0);
+                for (size_t i = 0; i < o.in.size(); ++i)
+                    if (i < o.gin.size() && o.gin[i])
+                        gp[i] = slot(key(&tp, "g/", o.in_names[i]),
+                                     o.in[i]->size() * sizeof(float)).d;
+
+                zero_dev(dh.d, (size_t)N * H);
+                zero_dev(dl_up.d, (size_t)N * E);
+                zero_dev(dl_dn.d, (size_t)N * E);
+                const float aux_scale = bc ? bc->aux_scale : 1.f;
+                check_launch(tape_launch_moa_aux_grad(cfp(gaux), cfp(cnt_up.d), cfp(cnt_dn.d),
+                                                      fp(ds_up.d), fp(ds_dn.d), N, E, K, cf.coef,
+                                                      aux_scale, stream_),
+                             "tape_moa_aux_grad");
+                // delta path: experts down projection
+                for (int e = 0; e < E; ++e)
+                {
+                    gemm(1, 0, D, N, H, ip[(size_t)(6 + 2 * e)], H, h.d, H, 0.f, yv.d, D);
+                    check_launch(tape_launch_moa_dot_rows(cfp(G), cfp(yv.d), fp(dwr_dn.d), E, e,
+                                                          N, D, stream_),
+                                 "tape_moa_dot_rows");
+                    check_launch(tape_launch_moa_gs(cfp(G), cfp(wmat_dn.d), E, e, fp(gs.d), N, D,
+                                                    stream_),
+                                 "tape_moa_gs");
+                    if (gp[(size_t)(6 + 2 * e)])
+                        gemm(0, 1, H, D, N, h.d, H, gs.d, D, 1.f, gp[(size_t)(6 + 2 * e)], H);
+                    gemm(0, 0, H, N, D, ip[(size_t)(6 + 2 * e)], H, gs.d, D, 1.f, dh.d, H);
+                }
+                check_launch(tape_launch_moa_topk_adj(fp(ds_dn.d), cfp(a_dn.d), cfp(dwr_dn.d),
+                                                      reinterpret_cast<const int *>(fp(idx_dn.d)),
+                                                      N, E, K, cf.eps, stream_),
+                             "tape_moa_topk_adj(down)");
+                check_launch(tape_launch_moa_softmax_bwd(cfp(sc_dn.d), cfp(ds_dn.d), fp(dl_dn.d),
+                                                         N, E, 1, stream_),
+                             "tape_moa_softmax_bwd(down)");
+                if (gp[3]) gemm(0, 1, H, E, N, h.d, H, dl_dn.d, E, 1.f, gp[3], H);
+                if (gp[4])
+                    check_launch(tape_launch_moa_bias_db(cfp(dl_dn.d), fp(gp[4]), N, E, stream_),
+                                 "tape_moa_bias_db");
+                gemm(0, 0, H, N, E, ip[3], H, dl_dn.d, E, 1.f, dh.d, H);
+                cudaMemcpyAsync(vp(dl_up.d), vp(dl_dn.d), (size_t)N * E * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream_);
+                // up experts + SwiGLU
+                for (int e = 0; e < E; ++e)
+                {
+                    gemm(1, 0, 2 * H, N, D, ip[(size_t)(5 + 2 * e)], D, ip[0], D, 0.f, gu.d,
+                         2 * H);
+                    check_launch(tape_launch_moa_swiglu_bw(cfp(gu.d), cfp(dh.d), cfp(wmat_up.d), E,
+                                                           e, fp(dgu.d), fp(dwr_up.d), N, H,
+                                                           stream_),
+                                 "tape_moa_swiglu_bw");
+                    if (gp[(size_t)(5 + 2 * e)])
+                        gemm(0, 1, D, 2 * H, N, ip[0], D, dgu.d, 2 * H, 1.f,
+                             gp[(size_t)(5 + 2 * e)], D);
+                    if (gp[0]) gemm(0, 0, D, N, 2 * H, ip[(size_t)(5 + 2 * e)], D, dgu.d, 2 * H,
+                                    1.f, gp[0], D);
+                }
+                check_launch(tape_launch_moa_topk_adj(fp(ds_up.d), cfp(a_up.d), cfp(dwr_up.d),
+                                                      reinterpret_cast<const int *>(fp(idx_up.d)),
+                                                      N, E, K, cf.eps, stream_),
+                             "tape_moa_topk_adj(up)");
+                check_launch(tape_launch_moa_softmax_bwd(cfp(sc_up.d), cfp(ds_up.d), fp(dl_up.d),
+                                                         N, E, 1, stream_),
+                             "tape_moa_softmax_bwd(up)");
+                if (gp[1]) gemm(0, 1, D, E, N, ip[0], D, dl_up.d, E, 1.f, gp[1], D);
+                if (gp[2])
+                    check_launch(tape_launch_moa_bias_db(cfp(dl_up.d), fp(gp[2]), N, E, stream_),
+                                 "tape_moa_bias_db");
+                if (gp[0]) gemm(0, 0, D, N, E, ip[1], D, dl_up.d, E, 1.f, gp[0], D);
+                for (size_t i = 0; i < gp.size(); ++i)
+                    if (gp[i]) wrote(key(&tp, "g/", o.in_names[i]), false);
+                return;
+            }
             tape_fail("CUDA backend: unsupported backward op '" + o.kind + "'");
         }
 
@@ -1571,18 +2428,17 @@ extern "C" __global__ void tape_adamw(float* w, const float* g, float* m, float*
                                    float bc1, float bc2, float gs)
         {
             std::lock_guard<std::mutex> lk(mu_);
-            drv_.CtxSetCurrent(ctx_);
             const size_t n = w.size();
             if (g.size() != n) return;
             CUdeviceptr dw = upload(key(&tp, "t/", pname), w);
             CUdeviceptr dg = upload(key(&tp, "g/", pname), g);
             DevEntry &em = slot(key(&tp, "m/", pname), n * sizeof(float));
             DevEntry &ev = slot(key(&tp, "v/", pname), n * sizeof(float));
-            if (!em.dev) { drv_.MemsetD32Async(em.d, 0, n, stream_); em.dev = true; }
-            if (!ev.dev) { drv_.MemsetD32Async(ev.d, 0, n, stream_); ev.dev = true; }
-            long long nn = (long long)n;
-            void *args[] = {&dw, &dg, &em.d, &ev.d, &nn, &lr, &b1, &b2, &eps, &wd, &bc1, &bc2, &gs};
-            launch(fn_adamw_, (unsigned)((n + 255) / 256), 256, args);
+            if (!em.dev) { zero_dev(em.d, n); em.dev = true; }
+            if (!ev.dev) { zero_dev(ev.d, n); ev.dev = true; }
+            check_launch(tape_launch_adamw(fp(dw), cfp(dg), fp(em.d), fp(ev.d), (long long)n,
+                                           lr, b1, b2, eps, wd, bc1, bc2, gs, stream_),
+                         "tape_adamw");
             DevEntry &ew = slot(key(&tp, "t/", pname), n * sizeof(float));
             ew.dev = true;
             ew.host = false;

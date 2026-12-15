@@ -37,6 +37,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -45,6 +47,17 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #include <random>
 #include <ranges>
 #include <sstream>
@@ -280,6 +293,9 @@ namespace Tape
         return std::forward<A>(a)(std::move(v));
     }
 
+    template <typename T, typename... Nodes>
+    class static_graph;
+
     // ======================================================================
     // Tape<T> — the engine over a compile-time compute dtype T.
     // ======================================================================
@@ -420,6 +436,471 @@ namespace Tape
         // ---------------- execution device --------------------------------
         Device device() const { return device_; }
         bool cuda_ready() const { return device_ == Device::CUDA && cuda_be::backend().ok(); }
+
+        // ---- device-coverage assertions --------------------------------
+        // Kinds the CUDA backend cannot run itself (would silently fall back
+        // to a host kernel and force a device->host round trip).  `allowed_cpu`
+        // lists operator kinds that are intentionally CPU-native (host-side
+        // routing, control flow, etc.).
+        std::vector<std::string> cuda_fallback_ops(
+            const std::vector<std::string> &allowed_cpu = {}) const
+        {
+            std::vector<std::string> bad;
+            if constexpr (!std::is_same_v<T, float>) return bad;
+            std::unordered_set<std::string> seen;
+            auto &b = cuda_be::backend();
+            for (auto &name : order)
+            {
+                auto it = ops.find(name);
+                if (it == ops.end()) continue;
+                const auto &o = it->second;
+                bool allowed = false;
+                for (auto &k : allowed_cpu)
+                    if (o.kind == k) { allowed = true; break; }
+                if (allowed) continue;
+                if (seen.count(o.kind)) continue;
+                if (!b.ok() || !b.supports(o))
+                {
+                    seen.insert(o.kind);
+                    bad.push_back(o.kind);
+                }
+            }
+            return bad;
+        }
+        bool cuda_covers_all_ops(const std::vector<std::string> &allowed_cpu = {}) const
+        {
+            if constexpr (!std::is_same_v<T, float>) return true;
+            if (device_ != Device::CUDA || !cuda_ready()) return false;
+            return cuda_fallback_ops(allowed_cpu).empty();
+        }
+        // Assert that the current graph runs entirely on the CUDA backend
+        // (minus explicitly CPU-native kinds).  Throws TapeError otherwise.
+        void assert_cuda_covers_all_ops(const std::vector<std::string> &allowed_cpu = {}) const
+        {
+            if constexpr (!std::is_same_v<T, float>) return;
+            if (device_ != Device::CUDA || !cuda_ready())
+                tape_fail("assert_cuda_covers_all_ops: Tape is not running on CUDA");
+            auto bad = cuda_fallback_ops(allowed_cpu);
+            if (!bad.empty())
+            {
+                std::string msg = "assert_cuda_covers_all_ops: " +
+                                  std::to_string(bad.size()) +
+                                  " operator kind(s) would fall back to CPU:";
+                for (auto &k : bad) msg += " " + k;
+                tape_fail(msg);
+            }
+        }
+
+        // ---- whole-graph memory budget --------------------------------
+        // Estimates host RAM and device VRAM required by this Tape (the graph
+        // is shared with every child Scope Tape) and compares it with the
+        // currently available memory so an oversized job fails before launch.
+        struct MemoryEstimate
+        {
+            size_t host_tensors = 0;      // host tensor storage
+            size_t host_grads = 0;        // host gradient buffers
+            size_t host_optimizer = 0;    // FP32 master + Adam m/v
+            size_t device_tensors = 0;    // device mirrors of activations/params
+            size_t device_grads = 0;      // device gradient mirrors
+            size_t device_optimizer = 0;  // device Adam m/v mirrors
+            size_t device_workspaces = 0; // op-internal slots (FCDA/MoA/CE/...)
+            size_t device_bf16 = 0;       // BF16 rounding caches
+            size_t gpu_free = 0, gpu_total = 0;
+            size_t host_available = 0, host_total_ram = 0;
+            size_t device_used_by_tape = 0;
+            size_t device_additional_needed = 0;
+            size_t host_additional_needed = 0;
+            bool fits = true;
+
+            size_t host_total() const
+            {
+                return host_tensors + host_grads + host_optimizer;
+            }
+            size_t device_total() const
+            {
+                return device_tensors + device_grads + device_optimizer +
+                       device_workspaces + device_bf16;
+            }
+            std::string report() const
+            {
+                auto mb = [](size_t b) {
+                    char t[32];
+                    std::snprintf(t, sizeof t, "%.1f MB", (double)b / 1048576.0);
+                    return std::string(t);
+                };
+                std::string o = "memory estimate:";
+                o += "\n  host total " + mb(host_total()) + " (tensors " +
+                     mb(host_tensors) + ", grads " + mb(host_grads) + ", optimizer " +
+                     mb(host_optimizer) + "), need " + mb(host_additional_needed) +
+                     " / available " + mb(host_available);
+                o += "\n  device total " + mb(device_total()) + " (tensors " +
+                     mb(device_tensors) + ", grads " + mb(device_grads) + ", opt " +
+                     mb(device_optimizer) + ", workspaces " + mb(device_workspaces) +
+                     ", bf16 " + mb(device_bf16) + "), tape holds " +
+                     mb(device_used_by_tape) + ", need " + mb(device_additional_needed) +
+                     " / free " + mb(gpu_free) + " of " + mb(gpu_total);
+                if (gpu_total)
+                    o += "\n  vram note: keep the compute graph inside dedicated GPU memory; "
+                         "WDDM spills into shared memory above ~85-90% and throttles throughput";
+                o += fits ? "\n  status: OK" : "\n  status: DOES NOT FIT";
+                return o;
+            }
+        };
+
+        static void query_host_memory(size_t &available, size_t &total)
+        {
+            available = 0;
+            total = 0;
+#ifdef _WIN32
+            MEMORYSTATUSEX st{};
+            st.dwLength = sizeof(st);
+            if (GlobalMemoryStatusEx(&st))
+            {
+                available = (size_t)st.ullAvailPhys;
+                total = (size_t)st.ullTotalPhys;
+            }
+#elif defined(__linux__)
+            long pages = sysconf(_SC_AVPHYS_PAGES);
+            long ppages = sysconf(_SC_PHYS_PAGES);
+            long psize = sysconf(_SC_PAGESIZE);
+            if (pages > 0 && psize > 0) available = (size_t)pages * (size_t)psize;
+            if (ppages > 0 && psize > 0) total = (size_t)ppages * (size_t)psize;
+#else
+            (void)available;
+            (void)total;
+#endif
+        }
+
+        // Global L2 norm of parameter gradients.  On CUDA this reduces on the
+        // device and only transfers one scalar back to the host.
+        double param_grad_norm(const std::vector<std::string> &names) const
+        {
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (device_ == Device::CUDA && cuda_ready())
+                    return std::sqrt(cuda_be::backend().grad_norm_sq(
+                        *const_cast<Tape *>(this), names));
+            }
+            double ss = 0.0;
+            for (auto &name : names)
+            {
+                auto it = grads.find(name);
+                if (it == grads.end() || !it->second.data) continue;
+                const auto &g = it->second;
+                const T *p = g.raw_data();
+                for (size_t i = 0; i < g.size(); ++i)
+                {
+                    const double v = (double)p[i];
+                    ss += v * v;
+                }
+            }
+            return std::sqrt(ss);
+        }
+
+        // Drop non-parameter activations/gradients and return their device
+        // slots to the reusable pool.  Used when switching train/eval topology
+        // so the old and new activation graphs never coexist in VRAM (which
+        // would nearly double the peak and spill into shared GPU memory).
+        void release_activations()
+        {
+            clear_ops(/*keep_activations=*/false);
+            for (auto it = grads.begin(); it != grads.end();)
+                it = is_param(it->first) ? std::next(it) : grads.erase(it);
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (device_ == Device::CUDA && cuda_ready())
+                {
+                    std::unordered_set<std::string> live(param_names_.begin(),
+                                                         param_names_.end());
+                    std::unordered_set<std::string> no_ops;
+                    cuda_be::backend().trim(*this, live, no_ops);
+                    cuda_be::backend().shrink_pool((size_t)256 * 1024 * 1024);
+                    last_trim_sig_.clear();
+                }
+            }
+        }
+
+        // Release host tensors, device slots, graph entries and stale
+        // intermediate gradients from earlier graph topologies so long runs
+        // stay bounded in memory.
+        void trim_device_cache()
+        {
+            // Skip the scan entirely when the graph topology is unchanged.
+            std::string tsig;
+            tsig.reserve(order.size() * 32 + 16);
+            sig_add_u64(tsig, (uint64_t)order.size());
+            for (auto &oname : order)
+            {
+                auto it = ops.find(oname);
+                if (it == ops.end()) continue;
+                sig_add_str(tsig, oname);
+                sig_add_str(tsig, it->second.kind);
+                for (auto &x : it->second.in_names) sig_add_str(tsig, x);
+                for (auto &x : it->second.out_names) sig_add_str(tsig, x);
+                for (auto *t : it->second.in)
+                    if (t) sig_add_u64(tsig, (uint64_t)t->size());
+                for (auto *t : it->second.out)
+                    if (t) sig_add_u64(tsig, (uint64_t)t->size());
+            }
+            if (tsig == last_trim_sig_) return;
+            last_trim_sig_ = std::move(tsig);
+            std::unordered_set<std::string> live;
+            live.reserve(order.size() * 4 + 16);
+            for (auto &pn : param_names_) live.insert(pn);
+            for (auto &oname : order)
+            {
+                auto it = ops.find(oname);
+                if (it == ops.end()) continue;
+                for (auto &n : it->second.in_names) live.insert(n);
+                for (auto &n : it->second.out_names) live.insert(n);
+            }
+            for (auto it = tensors.begin(); it != tensors.end();)
+                if (!is_param(it->first) && !live.count(it->first))
+                    it = tensors.erase(it);
+                else
+                    ++it;
+            for (auto it = grads.begin(); it != grads.end();)
+                if (!is_param(it->first) && !live.count(it->first))
+                    it = grads.erase(it);
+                else
+                    ++it;
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (device_ == Device::CUDA && cuda_ready())
+                {
+                    std::unordered_set<std::string> on(order.begin(), order.end());
+                    cuda_be::backend().trim(*this, live, on);
+                }
+            }
+        }
+
+        MemoryEstimate estimate_memory(bool include_grads = true,
+                                       bool include_optimizer = true,
+                                       bool include_bf16 = true) const
+        {
+            MemoryEstimate e;
+            const size_t elem = sizeof(T);
+            // Host / device tensor mirrors (the shared Graph covers all scopes).
+            for (auto &kv : tensors)
+            {
+                const size_t bytes = kv.second.size() * elem;
+                if (device_ != Device::CUDA || kv.second.data) e.host_tensors += bytes;
+                if (device_ == Device::CUDA) e.device_tensors += bytes;
+            }
+            // Every tensor name reachable from the op graph needs a gradient.
+            std::unordered_set<std::string> names;
+            names.reserve(tensors.size() * 2 + 8);
+            for (auto &kv : tensors) names.insert(kv.first);
+            for (auto &oname : order)
+            {
+                auto it = ops.find(oname);
+                if (it == ops.end()) continue;
+                for (auto &n : it->second.in_names) names.insert(n);
+                for (auto &n : it->second.out_names) names.insert(n);
+            }
+            for (auto &n : names)
+            {
+                auto tit = tensors.find(n);
+                if (tit == tensors.end()) continue;
+                auto git = grads.find(n);
+                if (git != grads.end())
+                {
+                    const size_t gb = git->second.size() * elem;
+                    if (device_ != Device::CUDA || git->second.data) e.host_grads += gb;
+                    if (device_ == Device::CUDA) e.device_grads += gb;
+                }
+                else if (include_grads)
+                {
+                    const size_t gb = tit->second.size() * elem;
+                    // On CUDA gradients live in device storage (host tiles are
+                    // metadata-only unless explicitly materialized).
+                    if (device_ != Device::CUDA) e.host_grads += gb;
+                    else e.device_grads += gb;
+                }
+            }
+            // Optimizer: FP32 master + two Adam moments on host, m/v on device.
+            if (include_optimizer)
+            {
+                size_t param_bytes = 0;
+                for (auto &n : param_names_)
+                {
+                    auto it = tensors.find(n);
+                    if (it != tensors.end()) param_bytes += it->second.size() * elem;
+                }
+                // FP32 masters share storage with the parameter tensors counted
+                // above; only host-side Adam moments add host bytes.  On CUDA
+                // m/v live in persistent device slots, so host optimizer is 0.
+                e.host_optimizer = (device_ == Device::CUDA) ? 0 : param_bytes * 2;
+                if (device_ == Device::CUDA) e.device_optimizer = param_bytes * 2;
+            }
+            if (include_bf16 && device_ == Device::CUDA && bf16_autocast())
+            {
+                // Versioned parameter rounding cache + per-tensor scratch.
+                for (auto &kv : tensors) e.device_bf16 += kv.second.size() * elem;
+            }
+            // Op-internal device workspaces (mirrors cuda.hpp slot layouts).
+            for (auto &oname : order)
+            {
+                auto it = ops.find(oname);
+                if (it == ops.end()) continue;
+                const auto &o = it->second;
+                auto in_size = [&](size_t i) -> size_t {
+                    return (i < o.in.size() && o.in[i]) ? o.in[i]->size() : 0;
+                };
+                if (o.kind == "linear_ce")
+                {
+                    if (auto sp = std::any_cast<std::shared_ptr<loss::linear_ce_state<float>>>(&o.cache))
+                    {
+                        const size_t N = (o.in.size() > 0 && o.in[0] && o.in[0]->shape().size() > 0)
+                                             ? o.in[0]->shape()[0] : 0;
+                        const size_t V = (o.in.size() > 1 && o.in[1] && o.in[1]->shape().size() > 0)
+                                             ? o.in[1]->shape()[0] : 0;
+                        const size_t C = std::min<size_t>(V ? V : 1, (size_t)(*sp)->cfg.chunk);
+                        e.device_workspaces += N * (4 * sizeof(float) * 4 + 8 + C * sizeof(float));
+                    }
+                }
+                else if (o.kind == "ce_head")
+                {
+                    const size_t N = (o.in.size() > 0 && o.in[0] && o.in[0]->shape().size() > 0)
+                                         ? o.in[0]->shape()[0] : 0;
+                    const size_t V = (o.in.size() > 1 && o.in[1] && o.in[1]->shape().size() > 0)
+                                         ? o.in[1]->shape()[0] : 0;
+                    e.device_workspaces += N * V * 2 * sizeof(float) + N * sizeof(float) * 2 +
+                                           N * sizeof(int64_t);
+                }
+                else if (o.kind == "fcda")
+                {
+                    if (auto sp = std::any_cast<std::shared_ptr<gd::fcda_state<float>>>(&o.cache))
+                    {
+                        const auto &cf = (*sp)->cfg;
+                        const size_t R = (size_t)cf.B * cf.H;
+                        const size_t dd = (size_t)cf.Dk * cf.Dv;
+                        e.device_workspaces += R * cf.L * dd * sizeof(float);
+                        const bool fw_smem =
+                            (dd + (size_t)4 * cf.Dk + (size_t)3 * cf.Dv) * sizeof(float) <= 44 * 1024;
+                        const bool bw_smem =
+                            (dd + (size_t)4 * cf.Dk + (size_t)8 * cf.Dv + 256) * sizeof(float) <= 44 * 1024;
+                        if (!fw_smem) e.device_workspaces += R * dd * sizeof(float);
+                        if (!bw_smem) e.device_workspaces += R * dd * sizeof(float);
+                    }
+                }
+                else if (o.kind == "moa")
+                {
+                    if (auto sp = std::any_cast<std::shared_ptr<moa::moa_state<float>>>(&o.cache))
+                    {
+                        const auto &cf = (*sp)->cfg;
+                        const size_t N = (size_t)cf.N, D = (size_t)cf.D, E = (size_t)cf.E,
+                                     K = (size_t)cf.K, H = (size_t)cf.H;
+                        size_t fl = 0;
+                        fl += N * E * 8;   // up/dn logits, scores, wmat_up/dn, dl/ds/dwr...
+                        fl += N * E * 16;  // remaining N*E buffers (dl_up/dn, ds_up/dn, dwr_up/dn, wmat)
+                        fl += N * K * 8;
+                        fl += E * 2;
+                        fl += N * H * 2 + N * 2 * H * 4 + N * D * 4;
+                        e.device_workspaces += fl * sizeof(float) + N * K * sizeof(int) * 2 +
+                                               E * sizeof(float) * 2;
+                    }
+                }
+                else if (o.kind == "router_balance")
+                {
+                    if (auto cf = std::any_cast<rt::router_balance_cfg>(&o.cache))
+                        e.device_workspaces += (size_t)cf->target.size() * 2 * sizeof(float);
+                }
+                else if (o.kind == "embedding" || o.kind == "gather" || o.kind == "take_col")
+                {
+                    if (auto ids = std::any_cast<std::vector<int64_t>>(&o.cache))
+                        e.device_workspaces += ids->size() * sizeof(int64_t);
+                }
+                else if (o.kind == "scatter")
+                {
+                    if (auto cf = std::any_cast<emb::scatter_cfg>(&o.cache))
+                        e.device_workspaces += cf->idx.size() * sizeof(int64_t);
+                }
+                (void)in_size;
+            }
+            // Available memory.
+            if (device_ == Device::CUDA)
+            {
+                auto &b = cuda_be::backend();
+                if (!b.memory_info(e.gpu_free, e.gpu_total))
+                {
+                    e.gpu_free = e.gpu_total = 0;
+                }
+                e.device_used_by_tape = b.device_bytes_of(this);
+            }
+            query_host_memory(e.host_available, e.host_total_ram);
+            e.device_additional_needed =
+                e.device_total() > e.device_used_by_tape
+                    ? e.device_total() - e.device_used_by_tape
+                    : 0;
+            // Tensor storage already exists; only grads/optimizer are future.
+            e.host_additional_needed = e.host_grads + e.host_optimizer;
+            e.fits = true;
+            if (device_ == Device::CUDA && e.gpu_total > 0 &&
+                e.device_additional_needed > e.gpu_free)
+                e.fits = false;
+            if (e.host_available > 0 && e.host_additional_needed > e.host_available)
+                e.fits = false;
+            return e;
+        }
+
+        // Assert the estimated graph + optimizer footprint fits in available
+        // memory (max_utilization leaves headroom, e.g. 0.9 = use <= 90%).
+        void warn_vram_pressure(const char *tag = nullptr) const
+        {
+            if constexpr (std::is_same_v<T, float>)
+                if (device_ == Device::CUDA && cuda_ready())
+                    cuda_be::backend().warn_vram_pressure(tag);
+        }
+
+        size_t shrink_cuda_pool(size_t keep_bytes = (size_t)256 * 1024 * 1024)
+        {
+            if constexpr (std::is_same_v<T, float>)
+                if (device_ == Device::CUDA && cuda_ready())
+                    return cuda_be::backend().shrink_pool(keep_bytes);
+            return 0;
+        }
+
+        MemoryEstimate assert_memory_fits(double max_utilization = 0.9,
+                                          bool include_grads = true,
+                                          bool include_optimizer = true,
+                                          bool include_bf16 = true) const
+        {
+            MemoryEstimate e = estimate_memory(include_grads, include_optimizer, include_bf16);
+            const double util = max_utilization <= 0.0 ? 1.0 : max_utilization;
+            bool ok = true;
+            if (device_ == Device::CUDA && e.gpu_total > 0 &&
+                (double)e.device_additional_needed >
+                    (double)e.gpu_free * util)
+                ok = false;
+            if (e.host_available > 0 &&
+                (double)e.host_additional_needed >
+                    (double)e.host_available * util)
+                ok = false;
+            if (device_ == Device::CUDA)
+            {
+                if constexpr (std::is_same_v<T, float>)
+                    cuda_be::backend().warn_vram_pressure(
+                        "memory check");
+                if (e.gpu_total > 0)
+                {
+                    const size_t peak = e.device_total() > e.device_used_by_tape
+                                            ? e.device_total()
+                                            : e.device_used_by_tape;
+                    if ((double)peak > (double)e.gpu_total * 0.85)
+                        std::fprintf(stderr,
+                                     "[Tape][VRAM WARNING] estimated compute-graph peak %.1f MB "
+                                     "is %.0f%% of dedicated GPU memory %.1f MB - it may spill "
+                                     "into shared GPU memory and lose throughput\n",
+                                     (double)peak / 1048576.0,
+                                     (double)peak * 100.0 / (double)e.gpu_total,
+                                     (double)e.gpu_total / 1048576.0);
+                }
+            }
+            e.fits = ok;
+            if (!ok) tape_fail("memory budget exceeded:\n" + e.report());
+            return e;
+        }
         void set_device(Device d)
         {
             if (d == Device::CUDA)
@@ -445,6 +926,11 @@ namespace Tape
                 if (device_ == Device::CUDA) return cuda_be::backend().peak_bytes();
             return 0;
         }
+        // Device-mirror keys are prefixed with the *Tape* address by the backend
+        // (`Backend::key(&tape, ...)`), so every host<->device bridge here must
+        // use `this` too.  Using the Graph pointer instead silently mismatches
+        // the key, `download()` finds nothing and every host read (losses,
+        // gradients, checkpoint weights) returns stale zeros.
         // Pull one tensor's device mirror back into the host table.
         void sync_tensor(std::string_view name)
         {
@@ -454,7 +940,7 @@ namespace Tape
                 auto it = tensors.find(std::string(name));
                 if (it != tensors.end())
                     cuda_be::backend().download(
-                        cuda_be::Backend::key(g_.get(), "t/", it->first), it->second);
+                        cuda_be::Backend::key(this, "t/", it->first), it->second);
             }
         }
 
@@ -587,6 +1073,7 @@ namespace Tape
                 op<T> dst;
                 dst.name = prefix.empty() ? oname : prefix + "/" + oname;
                 dst.kind = src.kind;
+                dst.kind_id = src.kind_id ? src.kind_id : op_kind_of(src.kind);
                 for (auto &n : src.in_names) dst.in_names.push_back(mapped(n));
                 for (auto &n : src.out_names) dst.out_names.push_back(mapped(n));
                 dst.fw = src.fw;
@@ -626,7 +1113,24 @@ namespace Tape
             ensure(name) = std::move(t);
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
-                    cuda_be::backend().invalidate(cuda_be::Backend::key(g_.get(), "t/", k));
+                    cuda_be::backend().invalidate(cuda_be::Backend::key(this, "t/", k));
+        }
+        // Update a host tensor in place (reusing its storage across steps)
+        // instead of replacing the Tensor object; invalidates the device mirror
+        // so the next CUDA use uploads the new values.
+        void assign_host(std::string_view name, const std::vector<size_t> &shape,
+                         const std::vector<float> &values)
+        {
+            tensor_t &t = ensure(name);
+            if (t.shape() != shape) t = tensor_t(shape);
+            T *p = t.raw_data();
+            const size_t n = t.size();
+            for (size_t i = 0; i < n && i < values.size(); ++i)
+                p[i] = from_num<T>(values[i]);
+            if constexpr (std::is_same_v<T, float>)
+                if (device_ == Device::CUDA)
+                    cuda_be::backend().invalidate(
+                        cuda_be::Backend::key(this, "t/", std::string(name)));
         }
         bool has(std::string_view name) const { return tensors.count(std::string(name)) != 0; }
 
@@ -657,6 +1161,40 @@ namespace Tape
             if (o.out_names.empty())
                 tape_fail("run: operator must have an output");
             std::string out = o.out_names.front();
+            if (forward_replay_)
+            {
+                if (forward_cursor_ < order.size())
+                {
+                    auto it = ops.find(order[forward_cursor_]);
+                    if (it != ops.end())
+                    {
+                        op<T> &cop = it->second;
+                        if (cop.name == o.name && cop.kind == o.kind &&
+                            cop.in_names == o.in_names && cop.out_names == o.out_names)
+                        {
+                            // Static forward plan hit: reuse the cached op node
+                            // (no map insertion / name re-registration), refresh
+                            // only per-step dynamic config/kernels and execute.
+                            if (!cop.kind_id) cop.kind_id = op_kind_of(cop.kind);
+                            cop.fw = std::move(o.fw);
+                            cop.bw = std::move(o.bw);
+                            cop.min_dtype = o.min_dtype;
+                            cop.compute_dtype = o.compute_dtype;
+                            cop.cache = std::move(o.cache);
+                            ++forward_cursor_;
+                            if (policy_ == Policy::Eager) execute_fw_op(cop);
+                            return Var<T>(this, &ensure(out), out);
+                        }
+                    }
+                    // Plan diverged (e.g. routing changed the op sequence):
+                    // drop the stale suffix and append freshly built ops.
+                    for (size_t k = forward_cursor_; k < order.size(); ++k)
+                        ops.erase(order[k]);
+                    order.resize(forward_cursor_);
+                }
+                forward_replay_ = false;
+            }
+            o.kind_id = op_kind_of(o.kind);
             add(std::move(o));
             if (policy_ == Policy::Eager)
                 run_op((int)order.size() - 1);
@@ -665,22 +1203,74 @@ namespace Tape
 
         void run_op(int i) { execute_fw(i); }
 
+        // Diagnostic: which operator kinds the CUDA backend cannot run itself
+        // (they fall back to the CPU and pay a device->host round trip each).
+        // Filled only when MM_OPSTATS is set; see print_cuda_op_stats().
+        struct CudaOpStats
+        {
+            std::map<std::string, size_t> device, host;
+            size_t host_bytes = 0;
+        };
+        static CudaOpStats &cuda_op_stats()
+        {
+            static CudaOpStats s;
+            return s;
+        }
+        static bool cuda_op_stats_on()
+        {
+            static const bool on = std::getenv("MM_OPSTATS") != nullptr;
+            return on;
+        }
+        static std::string cuda_op_stats_report()
+        {
+            auto &s = cuda_op_stats();
+            std::vector<std::pair<size_t, std::string>> rows;
+            size_t dev = 0, host = 0;
+            for (auto &kv : s.device) dev += kv.second;
+            for (auto &kv : s.host)
+            {
+                host += kv.second;
+                rows.emplace_back(kv.second, kv.first);
+            }
+            std::sort(rows.begin(), rows.end(), std::greater<>());
+            std::string o = "cuda ops   : " + std::to_string(dev) + " on device, " +
+                            std::to_string(host) + " on the CPU fallback (" +
+                            std::to_string((double)s.host_bytes / 1048576.0) +
+                            " MB pulled back)\n";
+            for (size_t i = 0; i < rows.size() && i < 20; ++i)
+                o += "  " + std::to_string(rows[i].first) + "  " + rows[i].second + "\n";
+            return o;
+        }
+
         // Run one operator's forward under the current precision policy:
         //   1. materialise bf16-rounded effective inputs (FP32 ops untouched);
         //   2. call the kernel;
         //   3. round bf16-compute outputs to bf16 values.
         void execute_fw(int i)
         {
-            auto &o = ops.at(order[(size_t)i]);
+            execute_fw_op(ops.at(order[(size_t)i]));
+        }
+
+        void execute_fw_op(op<T> &o)
+        {
             if constexpr (std::is_same_v<T, float>)
             {
                 if (cuda_ready() && cuda_be::backend().supports(o))
                 {
+                    if (cuda_op_stats_on()) cuda_op_stats().device[o.kind]++;
                     cuda_be::backend().forward(*this, o);
                     return;
                 }
                 if (cuda_ready())
+                {
+                    if (cuda_op_stats_on())
+                    {
+                        cuda_op_stats().host[o.kind]++;
+                        for (auto *p : o.in)
+                            if (p) cuda_op_stats().host_bytes += p->size() * sizeof(float);
+                    }
                     cuda_be::backend().materialize_inputs(*this, o);
+                }
             }
             if (policy_ == Policy::Hybrid && worker_flag())
             {
@@ -698,6 +1288,27 @@ namespace Tape
             }
         }
 
+        // Run one operator's backward step through the same dispatch used by
+        // the dynamic graph (CUDA backend if supported, otherwise CPU kernel
+        // with mirror materialisation).  Shared with static_graph so static and
+        // dynamic graphs have identical execution semantics.
+        void backward_one(op<T> &o, const BackwardConfig *bc)
+        {
+            if (!o.bw) return;
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (cuda_ready() && cuda_be::backend().supports(o))
+                {
+                    cuda_be::backend().backward(*this, o, bc);
+                    return;
+                }
+                if (cuda_ready()) cuda_be::backend().materialize_grads(*this, o);
+            }
+            auto ctx = o.make_ctx(bc);
+            o.bw(ctx);
+            mark_cpu_grads(o);
+        }
+
         // ---------------- operator table ----------------------------------
         void add(op<T> o)
         {
@@ -709,6 +1320,7 @@ namespace Tape
                 tape_fail("op '" + o.name + "': null forward kernel");
             if (ops.count(o.name))
                 tape_fail("duplicate op name: " + o.name);
+            if (!o.kind_id) o.kind_id = op_kind_of(o.kind);
             // Resolve zero-copy operand pointers (references into the store
             // stay valid across rehash because unordered_map is node-based).
             o.in.clear();
@@ -791,6 +1403,99 @@ namespace Tape
         {
             const int n = (int)order.size();
             if (n == 0) return;
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (device_ == Device::CUDA && cuda_ready() && policy_ == Policy::Eager &&
+                    cuda_all_ops_supported())
+                {
+                    auto &cb = cuda_be::backend();
+                    const bool use_graph = cb.graphs_enabled();
+                    std::string gsig;
+                    if (use_graph)
+                    {
+                        const auto bt0 = std::chrono::steady_clock::now();
+                        gsig = cuda_backward_signature();
+                        const auto bt1 = std::chrono::steady_clock::now();
+                        for (auto &name : order)
+                        {
+                            auto it = ops.find(name);
+                            if (it == ops.end()) continue;
+                            const std::string &k = it->second.kind;
+                            const uint16_t kid = op_kind_id(it->second);
+                            if (kid == (uint16_t)OK::embedding || kid == (uint16_t)OK::gather ||
+                                kid == (uint16_t)OK::take_col || kid == (uint16_t)OK::scatter ||
+                                kid == (uint16_t)OK::router_balance)
+                                cb.preupload_dynamic(*this, it->second);
+                        }
+                        const auto bt2 = std::chrono::steady_clock::now();
+                        if (cb.graph_can_replay(gsig))
+                        {
+                            // Fully static compiled path: no host graph/plan
+                            // preparation, just replay the pre-allocated graph.
+                            const auto bt3 = std::chrono::steady_clock::now();
+                            cb.graph_launch(gsig);
+                            const auto bt4 = std::chrono::steady_clock::now();
+                            static const bool bprof = std::getenv("MM_PROFILE_BWD") != nullptr;
+                            if (bprof)
+                                std::fprintf(stderr,
+                                             "[bwd] sig %.2f ms, preupload %.2f ms, launch %.2f ms\n",
+                                             std::chrono::duration<double>(bt1 - bt0).count() * 1e3,
+                                             std::chrono::duration<double>(bt2 - bt1).count() * 1e3,
+                                             std::chrono::duration<double>(bt4 - bt3).count() * 1e3);
+                            return;
+                        }
+                    }
+                    const bool capture = use_graph && cb.graph_was_seen(gsig);
+                    if (capture && cb.graph_begin_capture())
+                    {
+                        bool cap_ok = false;
+                        try
+                        {
+                            prepare_backward(seed, /*run_device_begin=*/true,
+                                             /*zero_host_grads=*/false);
+                            for (int i = n - 1; i >= 0; --i)
+                            {
+                                auto &o = ops.at(order[(size_t)i]);
+                                if (!o.bw) continue;
+                                cb.backward(*this, o, &bcfg_);
+                            }
+                            cap_ok = cb.graph_end_capture(gsig);
+                        }
+                        catch (...)
+                        {
+                            cb.graph_abort_capture();
+                            cap_ok = false;
+                        }
+                        if (cap_ok)
+                        {
+                            cb.graph_launch(gsig);
+                            return;
+                        }
+                        // Stream capture did not succeed (e.g. a new slot had to
+                        // be allocated mid-capture): replay the step eagerly.  A
+                        // second failure for the same topology disables capture.
+                        cb.graph_note_capture_error(gsig);
+                        prepare_backward(seed, true, false);
+                        for (int i = n - 1; i >= 0; --i)
+                        {
+                            auto &o = ops.at(order[(size_t)i]);
+                            if (!o.bw) continue;
+                            cb.backward(*this, o, &bcfg_);
+                        }
+                        return;
+                    }
+                    prepare_backward(seed, /*run_device_begin=*/true,
+                                     /*zero_host_grads=*/false);
+                    for (int i = n - 1; i >= 0; --i)
+                    {
+                        auto &o = ops.at(order[(size_t)i]);
+                        if (!o.bw) continue;
+                        cb.backward(*this, o, &bcfg_);
+                    }
+                    if (use_graph) cb.graph_mark_seen(gsig);
+                    return;
+                }
+            }
             prepare_backward(seed);
             if (policy_ == Policy::Eager)
             {
@@ -800,20 +1505,7 @@ namespace Tape
                 for (int i = n - 1; i >= 0; --i)
                 {
                     auto &o = ops.at(order[(size_t)i]);
-                    if (!o.bw) continue;
-                    if constexpr (std::is_same_v<T, float>)
-                    {
-                        if (cuda_ready() && cuda_be::backend().supports(o))
-                        {
-                            cuda_be::backend().backward(*this, o, &bcfg_);
-                            continue;
-                        }
-                        if (cuda_ready())
-                            cuda_be::backend().materialize_grads(*this, o);
-                    }
-                    auto ctx = o.make_ctx(&bcfg_);
-                    o.bw(ctx);
-                    mark_cpu_grads(o);
+                    backward_one(o, &bcfg_);
                 }
                 return;
             }
@@ -888,7 +1580,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
                     cuda_be::backend().download(
-                        cuda_be::Backend::key(g_.get(), "g/", std::string(name)), g);
+                        cuda_be::Backend::key(this, "g/", std::string(name)), g);
             return g;
         }
 
@@ -914,19 +1606,48 @@ namespace Tape
         // Drop the recorded graph but keep parameters and the reusable gradient
         // buffers. The name counter is reset so an identical rebuild produces
         // the same tensor names => the same gradient storage is reused.
-        void clear_ops()
+        void clear_ops(bool keep_activations = false)
         {
+            if (keep_activations && policy_ == Policy::Eager && device_ == Device::CUDA)
+            {
+                // Keep the previous op table as a static forward plan; run()
+                // replays matching ops in place and patches dynamic caches.
+                name_counter_ = 0;
+                forward_replay_ = true;
+                forward_cursor_ = 0;
+                return;
+            }
+            forward_replay_ = false;
+            forward_cursor_ = 0;
             ops.clear();
             order.clear();
             name_counter_ = 0;
-            // Drop activations/stale inputs; keep parameters.
-            for (auto it = tensors.begin(); it != tensors.end();)
-                it = is_param(it->first) ? std::next(it) : tensors.erase(it);
+            if (!keep_activations)
+            {
+                // Drop activations/stale inputs; keep parameters.
+                for (auto it = tensors.begin(); it != tensors.end();)
+                    it = is_param(it->first) ? std::next(it) : tensors.erase(it);
+            }
+        }
+        // Finish a forward build: drop any tail of the previous plan that the
+        // rebuilt graph no longer visited.
+        void finish_forward_plan()
+        {
+            if (!forward_replay_) return;
+            if (forward_cursor_ < order.size())
+            {
+                for (size_t k = forward_cursor_; k < order.size(); ++k)
+                    ops.erase(order[k]);
+                order.resize(forward_cursor_);
+            }
+            forward_replay_ = false;
         }
         // Drop everything, including tensors.
         void clear()
         {
             if (device_ == Device::CUDA) cleanup_cuda();
+            forward_replay_ = false;
+            forward_cursor_ = 0;
             ops.clear();
             order.clear();
             tensors.clear();
@@ -1008,6 +1729,28 @@ namespace Tape
             std::unordered_map<std::string, Param> &params() { return params_; }
 
             void zero_grad() { tape_.zero_grads(); }
+
+            // Pre-allocate persistent device storage for FP32 weights, their
+            // gradients and Adam moments once; every training step reuses these
+            // buffers instead of re-allocating/freeing device memory.
+            void reserve_cuda_memory()
+            {
+                if constexpr (std::is_same_v<T, float>)
+                {
+                    if (!tape_.cuda_ready()) return;
+                    auto &cb = cuda_be::backend();
+                    for (auto &[name, p] : params_)
+                    {
+                        const size_t n = p.master.size();
+                        if (!n) continue;
+                        const size_t bytes = n * sizeof(T);
+                        cb.upload_persistent(cuda_be::Backend::key(&tape_, "t/", name), p.master);
+                        cb.reserve_persistent(cuda_be::Backend::key(&tape_, "g/", name), bytes);
+                        cb.reserve_persistent(cuda_be::Backend::key(&tape_, "m/", name), bytes);
+                        cb.reserve_persistent(cuda_be::Backend::key(&tape_, "v/", name), bytes);
+                    }
+                }
+            }
 
             // ce/aux/accum scales are read by the loss operators at backward
             // time; accumulate keeps the running gradient sum.
@@ -1135,13 +1878,8 @@ namespace Tape
                             auto git = tape_.grads.find(name);
                             if (git == tape_.grads.end()) continue;
                             if (git->second.size() != p.master.size()) continue;
-                            if (p.m.size() == 0)
-                            {
-                                p.m = tensor_t(p.master.shape());
-                                p.v = tensor_t(p.master.shape());
-                                zero_(p.m);
-                                zero_(p.v);
-                            }
+                            // CUDA AdamW keeps moments in persistent device slots;
+                            // no host m/v tensors are allocated.
                             cb.adamw(tape_, name, p.master, git->second, p.m, p.v,
                                      lr, b1, b2, eps, wd, bc1, bc2, gscale);
                         }
@@ -1169,7 +1907,7 @@ namespace Tape
                     T *v = p.v.raw_data();
                     const T *gp = g.raw_data();
                     const size_t nn = g.size();
-#pragma omp parallel for simd if (omp_ok()) schedule(static)
+#pragma omp parallel for if (omp_ok()) schedule(static)
                     for (long long i = 0; i < (long long)nn; ++i)
                     {
                         const float gi = num(gp[i]) * gscale;
@@ -1210,29 +1948,118 @@ namespace Tape
         };
 
     private:
+        template <typename U, typename... Ns>
+        friend class static_graph;
         void init_threads() { set_cpu_threads(cpu_threads()); }
 
-        std::string prepare_backward(std::string_view seed)
+        bool cuda_all_ops_supported() const
+        {
+            if constexpr (!std::is_same_v<T, float>) return false;
+            auto &b = cuda_be::backend();
+            if (!b.ok()) return false;
+            for (auto &name : order)
+            {
+                auto it = ops.find(name);
+                if (it == ops.end()) continue;
+                if (!b.supports(it->second)) return false;
+            }
+            return true;
+        }
+
+        static void sig_add_bytes(std::string &sig, const void *p, size_t n)
+        {
+            sig.append(reinterpret_cast<const char *>(p), n);
+        }
+        static void sig_add_u64(std::string &sig, uint64_t v) { sig_add_bytes(sig, &v, sizeof v); }
+        static void sig_add_str(std::string &sig, const std::string &s)
+        {
+            sig_add_u64(sig, (uint64_t)s.size());
+            sig.append(s);
+        }
+
+        std::string cuda_backward_signature() const
+        {
+            // Compact binary signature (no std::to_string allocation storm).
+            std::string sig;
+            sig.reserve(order.size() * 96 + 64);
+            sig_add_u64(sig, (uint64_t)(uintptr_t)this);
+            for (auto &name : order)
+            {
+                auto it = ops.find(name);
+                if (it == ops.end()) continue;
+                const auto &o = it->second;
+                sig_add_str(sig, o.name);
+                sig_add_str(sig, o.kind);
+                for (auto &x : o.in_names) sig_add_str(sig, x);
+                for (auto &x : o.out_names) sig_add_str(sig, x);
+                for (auto *t : o.in)
+                    if (t)
+                    {
+                        sig_add_u64(sig, (uint64_t)t->size());
+                        const auto &sh = t->shape();
+                        sig_add_u64(sig, (uint64_t)sh.size());
+                        for (auto d : sh) sig_add_u64(sig, (uint64_t)d);
+                    }
+                for (auto *t : o.out)
+                    if (t)
+                    {
+                        sig_add_u64(sig, (uint64_t)t->size());
+                        const auto &sh = t->shape();
+                        sig_add_u64(sig, (uint64_t)sh.size());
+                        for (auto d : sh) sig_add_u64(sig, (uint64_t)d);
+                    }
+                const uint16_t okid = o.kind_id ? o.kind_id : op_kind_of(o.kind);
+                if (okid == (uint16_t)OK::embedding || okid == (uint16_t)OK::gather ||
+                    okid == (uint16_t)OK::take_col)
+                {
+                    if (auto *ids = std::any_cast<const std::vector<int64_t>>(&o.cache))
+                        sig_add_u64(sig, (uint64_t)ids->size());
+                }
+                else if (okid == (uint16_t)OK::scatter)
+                {
+                    if (auto *cf = std::any_cast<const emb::scatter_cfg>(&o.cache))
+                        sig_add_u64(sig, (uint64_t)cf->idx.size());
+                }
+                else if (okid == (uint16_t)OK::router_balance)
+                {
+                    if (auto *cf = std::any_cast<const rt::router_balance_cfg>(&o.cache))
+                        sig_add_u64(sig, (uint64_t)cf->target.size());
+                }
+            }
+            float f[3] = {bcfg_.ce_scale, bcfg_.aux_scale, bcfg_.accum_scale};
+            sig_add_bytes(sig, f, sizeof f);
+            uint8_t flags[2] = {(uint8_t)(bcfg_.accumulate ? 1 : 0),
+                                (uint8_t)(bf16_autocast() ? 1 : 0)};
+            sig_add_bytes(sig, flags, sizeof flags);
+            return sig;
+        }
+
+        std::string prepare_backward(std::string_view seed, bool run_device_begin = true,
+                                     bool zero_host_grads = true)
         {
             // Reuse gradient buffers across backward passes: same name/shape =>
             // same storage. Only shapes that changed are reallocated.
+            const bool meta_grads = !zero_host_grads && device_ == Device::CUDA;
             for (auto &name : order)
             {
                 auto &o = ops.at(name);
-                for (auto &s : o.in_names) make_grad(s);
-                for (auto &s : o.out_names) make_grad(s);
+                for (auto &s : o.in_names) make_grad(s, meta_grads);
+                for (auto &s : o.out_names) make_grad(s, meta_grads);
             }
             // Micro-batch accumulation keeps parameter gradients across backward
             // calls; every non-parameter (intermediate) buffer is still zeroed so
             // a replayed backward does not double-count upstream activations.
-            if (!bcfg_.accumulate)
+            if (zero_host_grads)
             {
-                for (auto &kv : grads) zero_(kv.second);
-            }
-            else
-            {
-                for (auto &kv : grads)
-                    if (!is_param(kv.first)) zero_(kv.second);
+                if (!bcfg_.accumulate)
+                {
+                    for (auto &kv : grads) zero_(kv.second);
+                }
+                else
+                {
+                    for (auto &kv : grads)
+                        if (!is_param(kv.first)) zero_(kv.second);
+                }
             }
             // Resolve gin/gout pointers (after any reallocation above).
             for (auto &name : order)
@@ -1248,15 +2075,18 @@ namespace Tape
             std::string seed_s = seed.empty() ? ops.at(order.back()).out_names.front() : std::string(seed);
             auto it = grads.find(seed_s);
             if (it == grads.end()) tape_fail("backward seed not found: " + seed_s);
-            const T s = from_num<T>(bcfg_.accum_scale);
-            std::fill(it->second.raw_data(), it->second.raw_data() + it->second.size(), s);
+            if (zero_host_grads)
+            {
+                const T s = from_num<T>(bcfg_.accum_scale);
+                std::fill(it->second.raw_data(), it->second.raw_data() + it->second.size(), s);
+            }
             if constexpr (std::is_same_v<T, float>)
-                if (device_ == Device::CUDA)
+                if (device_ == Device::CUDA && run_device_begin)
                     cuda_be::backend().begin_backward(*this, seed_s, bcfg_);
             return seed_s;
         }
 
-        tensor_t &make_grad(std::string_view name)
+        tensor_t &make_grad(std::string_view name, bool meta_only = false)
         {
             std::string key(name);
             auto tit = tensors.find(key);
@@ -1264,11 +2094,19 @@ namespace Tape
             auto git = grads.find(key);
             if (git != grads.end())
             {
-                if (git->second.shape() == tit->second.shape())
-                    return git->second;
-                git->second = tensor_t(tit->second.shape());
-                zero_(git->second);
+                if (git->second.shape() == tit->second.shape()) return git->second;
+                if (meta_only) git->second = tensor_t::meta(tit->second.shape());
+                else
+                {
+                    git->second = tensor_t(tit->second.shape());
+                    zero_(git->second);
+                }
                 return git->second;
+            }
+            if (meta_only)
+            {
+                tensor_t g = tensor_t::meta(tit->second.shape());
+                return grads.emplace(key, std::move(g)).first->second;
             }
             tensor_t g(tit->second.shape());
             zero_(g);
@@ -1337,7 +2175,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
                     for (auto &n : o.out_names)
-                        cuda_be::backend().invalidate(cuda_be::Backend::key(g_.get(), "t/", n));
+                        cuda_be::backend().invalidate(cuda_be::Backend::key(this, "t/", n));
         }
 
         // A CPU kernel accumulated into host gradients; the device mirror (if
@@ -1347,7 +2185,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
                     for (auto &n : o.in_names)
-                        cuda_be::backend().invalidate(cuda_be::Backend::key(g_.get(), "g/", n));
+                        cuda_be::backend().invalidate(cuda_be::Backend::key(this, "g/", n));
         }
 
         void maybe_download(const std::string &name, tensor_t &t)
@@ -1355,7 +2193,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
             {
                 if (device_ != Device::CUDA) return;
-                cuda_be::backend().download(cuda_be::Backend::key(g_.get(), "t/", name), t);
+                cuda_be::backend().download(cuda_be::Backend::key(this, "t/", name), t);
             }
         }
 
@@ -1392,6 +2230,9 @@ namespace Tape
 
         std::shared_ptr<Graph> g_;
         Policy policy_ = Policy::Eager;
+        bool forward_replay_ = false;
+        size_t forward_cursor_ = 0;
+        std::string last_trim_sig_;
     };
 
     // ======================================================================
@@ -1402,6 +2243,130 @@ namespace Tape
     //       node<"y",  tags::silu,   "h">>;
     //   net::forward(tape);   // unrolled; tag::fw<T> selected at compile time
     // ======================================================================
+    namespace static_detail
+    {
+        // Compile-time node configuration: attributes and extra outputs are
+        // carried as structural option types inside a configured tag, keeping
+        // the existing node<Name, Tag, inputs...> syntax intact.
+        template <cstr Key, auto Value>
+        struct attr
+        {
+            inline static constexpr auto key = Key.sv();
+            inline static constexpr auto value = Value;
+        };
+        template <cstr OutName>
+        struct extra_out
+        {
+            inline static constexpr auto name = OutName.sv();
+        };
+        template <typename Base, typename... Opts>
+        struct tag_cfg : Base
+        {
+            using base_tag = Base;
+            using options = std::tuple<Opts...>;
+        };
+        template <typename T>
+        struct is_tag_cfg : std::false_type
+        {
+        };
+        template <typename B, typename... O>
+        struct is_tag_cfg<tag_cfg<B, O...>> : std::true_type
+        {
+        };
+        template <typename Tag, bool = is_tag_cfg<Tag>::value>
+        struct tag_base
+        {
+            using type = Tag;
+        };
+        template <typename Tag>
+        struct tag_base<Tag, true>
+        {
+            using type = typename Tag::base_tag;
+        };
+        template <typename Tag>
+        using tag_base_t = typename tag_base<Tag>::type;
+
+        template <typename T>
+        struct is_extra_out : std::false_type
+        {
+        };
+        template <cstr N>
+        struct is_extra_out<extra_out<N>> : std::true_type
+        {
+            inline static constexpr std::string_view name = N.sv();
+        };
+        template <typename... O>
+        constexpr std::size_t extra_out_count(const std::tuple<O...> *) noexcept
+        {
+            return (std::size_t(0) + ... + (is_extra_out<O>::value ? std::size_t(1) : std::size_t(0)));
+        }
+        template <typename Opt>
+        constexpr std::string_view extra_name_of() noexcept
+        {
+            if constexpr (is_extra_out<Opt>::value)
+                return is_extra_out<Opt>::name;
+            else
+                return {};
+        }
+        template <typename... O>
+        constexpr auto extra_out_names(const std::tuple<O...> *) noexcept
+        {
+            constexpr std::size_t n = (std::size_t(0) + ... +
+                                       (is_extra_out<O>::value ? std::size_t(1) : std::size_t(0)));
+            std::array<std::string_view, n> a{};
+            std::size_t i = 0;
+            ((void)(is_extra_out<O>::value ? (a[i++] = extra_name_of<O>(), 0) : 0), ...);
+            return a;
+        }
+        template <typename Tag>
+        constexpr auto tag_extra_outputs() noexcept
+        {
+            if constexpr (is_tag_cfg<Tag>::value)
+                return extra_out_names((const typename Tag::options *)nullptr);
+            else
+                return std::array<std::string_view, 0>{};
+        }
+
+        template <cstr Key, typename Opt>
+        struct attr_match
+        {
+            static constexpr bool found = false;
+        };
+        template <cstr Key, cstr K, auto V>
+        struct attr_match<Key, attr<K, V>>
+        {
+            static constexpr bool found = (Key.sv() == K.sv());
+            static constexpr auto value = V;
+        };
+        template <cstr Key, typename Default, typename Opt>
+        constexpr Default attr_one_or(Default def) noexcept
+        {
+            using M = attr_match<Key, Opt>;
+            if constexpr (M::found)
+                return static_cast<Default>(M::value);
+            else
+                return def;
+        }
+        template <cstr Key, typename Default, typename... O>
+        constexpr Default attr_tuple_or(Default def, const std::tuple<O...> *) noexcept
+        {
+            Default r = def;
+            ((r = attr_one_or<Key, Default, O>(r)), ...);
+            return r;
+        }
+        template <cstr Key, typename Tag, typename Default>
+        constexpr Default tag_attr(Default def) noexcept
+        {
+            if constexpr (is_tag_cfg<Tag>::value)
+                return attr_tuple_or<Key>(def, (const typename Tag::options *)nullptr);
+            else
+                return def;
+        }
+    } // namespace static_detail
+    using static_detail::attr;
+    using static_detail::extra_out;
+    using static_detail::tag_cfg;
+
     template <cstr Name, typename Tag, cstr... Ins>
     struct node
     {
@@ -1409,6 +2374,20 @@ namespace Tape
         static constexpr std::size_t n_inputs = sizeof...(Ins);
         static constexpr std::array<std::string_view, sizeof...(Ins)> inputs{ Ins.sv()... };
         using tag = Tag;
+
+        // Multi-output support: the primary output is always Name; configured
+        // tags may append extra outputs via extra_out<"..."> options.
+        inline static constexpr auto extra_outputs =
+            static_detail::tag_extra_outputs<Tag>();
+        static constexpr std::size_t n_outputs = 1 + extra_outputs.size();
+        static constexpr auto make_outputs() noexcept
+        {
+            std::array<std::string_view, n_outputs> a{};
+            a[0] = Name.sv();
+            for (std::size_t i = 1; i < n_outputs; ++i) a[i] = extra_outputs[i - 1];
+            return a;
+        }
+        inline static constexpr auto outputs = make_outputs();
     };
 
     namespace tags
@@ -1539,6 +2518,66 @@ namespace Tape
             template <typename T> static void fw(ExecContext<T> &c) { rd::sum_all_fw<T>(c); }
             template <typename T> static void bw(ExecContext<T> &c) { rd::sum_all_bw<T>(c); }
         };
+        struct scale
+        {
+            static constexpr std::string_view name = "scale";
+            template <typename T> static void fw(ExecContext<T> &c) { ew::scale_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { ew::scale_bw<T>(c); }
+        };
+        struct swiglu
+        {
+            static constexpr std::string_view name = "swiglu";
+            template <typename T> static void fw(ExecContext<T> &c) { ew::swiglu_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { ew::swiglu_bw<T>(c); }
+        };
+        struct split_qkv
+        {
+            static constexpr std::string_view name = "split_qkv";
+            template <typename T> static void fw(ExecContext<T> &c) { rt::split3_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { rt::split3_bw<T>(c); }
+        };
+        struct row_scale
+        {
+            static constexpr std::string_view name = "row_scale";
+            template <typename T> static void fw(ExecContext<T> &c) { rt::row_scale_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { rt::row_scale_bw<T>(c); }
+        };
+        struct scalar_scale
+        {
+            static constexpr std::string_view name = "scalar_scale";
+            template <typename T> static void fw(ExecContext<T> &c) { rt::scalar_scale_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { rt::scalar_scale_bw<T>(c); }
+        };
+        struct heads_split
+        {
+            static constexpr std::string_view name = "heads_split";
+            template <typename T> static void fw(ExecContext<T> &c) { attn::heads_split_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { attn::heads_split_bw<T>(c); }
+        };
+        struct heads_merge
+        {
+            static constexpr std::string_view name = "heads_merge";
+            template <typename T> static void fw(ExecContext<T> &c) { attn::heads_merge_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { attn::heads_merge_bw<T>(c); }
+        };
+        struct unit_norm_heads
+        {
+            static constexpr std::string_view name = "unit_norm_heads";
+            template <typename T> static void fw(ExecContext<T> &c) { attn::unit_norm_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { attn::unit_norm_bw<T>(c); }
+        };
+        struct expand_heads
+        {
+            static constexpr std::string_view name = "expand_heads";
+            template <typename T> static void fw(ExecContext<T> &c) { attn::expand_heads_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { attn::expand_heads_bw<T>(c); }
+        };
+        struct summary
+        {
+            static constexpr std::string_view name = "summary";
+            template <typename T> static void fw(ExecContext<T> &c) { rt::summary_fw<T>(c); }
+            template <typename T> static void bw(ExecContext<T> &c) { rt::summary_bw<T>(c); }
+        };
     } // namespace tags
 
     template <typename T, typename... Nodes>
@@ -1554,100 +2593,218 @@ namespace Tape
                 v.push_back(Node::inputs[k]);
             return v;
         }
+        template <typename Node>
+        static consteval std::vector<std::string_view> collect_outs()
+        {
+            std::vector<std::string_view> v;
+            for (std::size_t k = 0; k < Node::n_outputs; ++k)
+                v.push_back(Node::outputs[k]);
+            return v;
+        }
 
         static consteval bool valid_order()
         {
-            std::array<std::string_view, sizeof...(Nodes)> names{Nodes::name.sv()...};
-            std::array<std::vector<std::string_view>, sizeof...(Nodes)> ins{collect_ins<Nodes>()...};
-            for (std::size_t i = 0; i < names.size(); ++i)
+            std::array<std::vector<std::string_view>, sizeof...(Nodes)> ins{
+                collect_ins<Nodes>()...};
+            std::array<std::vector<std::string_view>, sizeof...(Nodes)> outs{
+                collect_outs<Nodes>()...};
+            std::vector<std::string_view> seen;
+            for (std::size_t i = 0; i < sizeof...(Nodes); ++i)
+                for (auto o : outs[i])
+                {
+                    for (auto sv : seen)
+                        if (sv == o) return false; // duplicate producer
+                    seen.push_back(o);
+                }
+            for (std::size_t i = 0; i < sizeof...(Nodes); ++i)
                 for (auto in : ins[i])
-                    for (std::size_t j = 0; j < names.size(); ++j)
-                        if (names[j] == in && j > i)
-                            return false; // consumed before produced
-            for (std::size_t i = 0; i < names.size(); ++i)
-                for (std::size_t j = i + 1; j < names.size(); ++j)
-                    if (names[i] == names[j])
-                        return false; // duplicate producer
+                    for (std::size_t j = i + 1; j < sizeof...(Nodes); ++j)
+                        for (auto o : outs[j])
+                            if (o == in) return false; // consumed before produced
             return true;
         }
 
-        template <std::size_t I, std::size_t... K>
-        static void node_fw(Tape<T> &t, std::array<std::any, sizeof...(Nodes)> &caches,
-                            std::index_sequence<K...>)
+        template <typename Node>
+        std::shared_ptr<op<T>> make_static_op()
         {
-            using Node = std::tuple_element_t<I, std::tuple<Nodes...>>;
-            std::array<TensorN::Tensor<T> *, sizeof...(K)> in{&t.ensure(Node::inputs[K])...};
-            TensorN::Tensor<T> *out = &t.ensure(Node::name);
-            ExecContext<T> ctx{std::span<TensorN::Tensor<T> *>(in.data(), in.size()),
-                               std::span<TensorN::Tensor<T> *>(&out, 1),
-                               {},
-                               {},
-                               &caches[I]};
-            Node::tag::template fw<T>(ctx);
+            using Tag = typename Node::tag;
+            using Base = static_detail::tag_base_t<Tag>;
+            auto o = std::make_shared<op<T>>();
+            o->name = std::string(Node::name.sv()) + "/op";
+            o->kind = std::string(Base::name);
+            o->kind_id = op_kind_of(o->kind);
+            o->out_names.reserve(Node::n_outputs);
+            for (std::size_t k = 0; k < Node::n_outputs; ++k)
+                o->out_names.emplace_back(Node::outputs[k]);
+            o->in_names.reserve(Node::n_inputs);
+            for (std::size_t k = 0; k < Node::n_inputs; ++k)
+                o->in_names.emplace_back(Node::inputs[k]);
+            o->in.reserve(Node::n_inputs);
+            o->out.reserve(Node::n_outputs);
+            o->fw = &Tag::template fw<T>;
+            o->bw = &Tag::template bw<T>;
+            o->min_dtype = dtype_t::Float32;
+            o->compute_dtype = dtype_t::Float32;
+            if constexpr (std::is_same_v<Base, tags::rmsnorm>)
+                o->cache = std::pair<float, bool>{
+                    static_detail::tag_attr<"eps", Tag>(1e-6f),
+                    static_detail::tag_attr<"one_plus", Tag>(false)};
+            else if constexpr (std::is_same_v<Base, tags::layernorm>)
+                o->cache = static_detail::tag_attr<"eps", Tag>(1e-5f);
+            else if constexpr (std::is_same_v<Base, tags::softmax>)
+                o->cache = static_detail::tag_attr<"causal", Tag>(-1);
+            else if constexpr (std::is_same_v<Base, tags::scale>)
+                o->cache = static_detail::tag_attr<"alpha", Tag>(1.f);
+            else if constexpr (std::is_same_v<Base, tags::swiglu>)
+                o->cache = static_detail::tag_attr<"H", Tag>(0);
+            else if constexpr (std::is_same_v<Base, tags::expand_heads>)
+                o->cache = attn::heads_cfg{1, 1, static_detail::tag_attr<"H", Tag>(1), 1};
+            else if constexpr (std::is_same_v<Base, tags::heads_split> ||
+                               std::is_same_v<Base, tags::heads_merge>)
+                o->cache = attn::heads_cfg{static_detail::tag_attr<"B", Tag>(1),
+                                           static_detail::tag_attr<"L", Tag>(1),
+                                           static_detail::tag_attr<"H", Tag>(1),
+                                           static_detail::tag_attr<"D", Tag>(1)};
+            else if constexpr (std::is_same_v<Base, tags::unit_norm_heads>)
+                o->cache = attn::unit_cfg{static_detail::tag_attr<"H", Tag>(1),
+                                          static_detail::tag_attr<"D", Tag>(1),
+                                          static_detail::tag_attr<"eps", Tag>(1e-6f)};
+            else if constexpr (std::is_same_v<Base, tags::summary>)
+                o->cache = rt::summary_cfg{static_detail::tag_attr<"B", Tag>(1),
+                                           static_detail::tag_attr<"L", Tag>(1),
+                                           static_detail::tag_attr<"mean", Tag>(true)};
+            return o;
         }
 
-        template <std::size_t I = 0>
-        static void run_fw(Tape<T> &t, std::array<std::any, sizeof...(Nodes)> &caches)
+        template <std::size_t I>
+        void build_ops_rec()
         {
             if constexpr (I < sizeof...(Nodes))
             {
                 using Node = std::tuple_element_t<I, std::tuple<Nodes...>>;
-                node_fw<I>(t, caches, std::make_index_sequence<Node::n_inputs>{});
-                run_fw<I + 1>(t, caches);
+                ops_[I] = make_static_op<Node>();
+                build_ops_rec<I + 1>();
             }
         }
 
-        template <std::size_t I, std::size_t... K>
-        static void node_bw(Tape<T> &t, std::array<std::any, sizeof...(Nodes)> &caches,
-                            std::index_sequence<K...>)
+        template <std::size_t I>
+        void layout_fw(Tape<T> &t)
         {
             using Node = std::tuple_element_t<I, std::tuple<Nodes...>>;
-            std::array<TensorN::Tensor<T> *, sizeof...(K)> in{&t.tensor(Node::inputs[K])...};
-            std::array<TensorN::Tensor<T> *, sizeof...(K)> gin{&t.grad(Node::inputs[K])...};
-            TensorN::Tensor<T> *out = &t.tensor(Node::name);
-            TensorN::Tensor<T> *gout = &t.grad(Node::name);
-            ExecContext<T> ctx{std::span<TensorN::Tensor<T> *>(in.data(), in.size()),
-                               std::span<TensorN::Tensor<T> *>(&out, 1),
-                               std::span<TensorN::Tensor<T> *>(gin.data(), gin.size()),
-                               std::span<TensorN::Tensor<T> *>(&gout, 1),
-                               &caches[I]};
-            Node::tag::template bw<T>(ctx);
+            op<T> &o = *ops_[I];
+            o.in.clear();
+            o.out.clear();
+            for (std::size_t k = 0; k < Node::n_inputs; ++k)
+                o.in.push_back(&t.ensure(Node::inputs[k]));
+            for (std::size_t k = 0; k < Node::n_outputs; ++k)
+                o.out.push_back(&t.ensure(Node::outputs[k]));
+            o.in_eff.clear();
+            o.scratch_in.clear();
+            o.gin.clear();
+            o.gout.clear();
+        }
+
+        template <std::size_t I>
+        void layout_bw(Tape<T> &t)
+        {
+            using Node = std::tuple_element_t<I, std::tuple<Nodes...>>;
+            op<T> &o = *ops_[I];
+            layout_fw<I>(t);
+            o.gin.assign(o.in_names.size(), nullptr);
+            for (std::size_t k = 0; k < o.in_names.size(); ++k)
+            {
+                auto it = t.grads.find(o.in_names[k]);
+                if (it != t.grads.end()) o.gin[k] = &it->second;
+            }
+            o.gout.assign(o.out_names.size(), nullptr);
+            for (std::size_t k = 0; k < o.out_names.size(); ++k)
+            {
+                auto it = t.grads.find(o.out_names[k]);
+                if (it != t.grads.end()) o.gout[k] = &it->second;
+            }
+        }
+
+        template <std::size_t I = 0>
+        void run_fw_rec(Tape<T> &t)
+        {
+            if constexpr (I < sizeof...(Nodes))
+            {
+                layout_fw<I>(t);
+                t.execute_fw_op(*ops_[I]);
+                run_fw_rec<I + 1>(t);
+            }
         }
 
         template <int I>
-        static void run_bw(Tape<T> &t, std::array<std::any, sizeof...(Nodes)> &caches)
+        void run_bw_rec(Tape<T> &t, const BackwardConfig &bc)
         {
             if constexpr (I >= 0)
             {
-                using Node = std::tuple_element_t<(std::size_t)I, std::tuple<Nodes...>>;
-                node_bw<(std::size_t)I>(t, caches, std::make_index_sequence<Node::n_inputs>{});
-                run_bw<I - 1>(t, caches);
+                layout_bw<(std::size_t)I>(t);
+                t.backward_one(*ops_[(std::size_t)I], &bc);
+                run_bw_rec<I - 1>(t, bc);
             }
+        }
+
+        void prepare_ops()
+        {
+            if (ops_prepared_) return;
+            build_ops_rec<0>();
+            ops_prepared_ = true;
         }
 
     public:
         static_assert(valid_order(), "static_graph: an input is consumed before it is produced, "
                                      "or two nodes share a name");
 
-        std::array<std::any, sizeof...(Nodes)> caches;
+        std::array<std::shared_ptr<op<T>>, sizeof...(Nodes)> ops_{};
+        std::array<std::any, sizeof...(Nodes)> caches; // kept for source compatibility
+        bool ops_prepared_ = false;
 
-        void forward(Tape<T> &t) { run_fw(t, caches); }
+        void forward(Tape<T> &t)
+        {
+            prepare_ops();
+            run_fw_rec<0>(t);
+        }
 
         // Seeds the last node's output gradient with 1 and runs the reverse
-        // unrolled graph. Cached forward state (softmax P, permute strides, ...)
-        // is reused from the matching forward().
+        // unrolled graph through the same per-op dispatch and backend as the
+        // dynamic Tape graph.
         void backward(Tape<T> &t, std::string_view seed = {})
         {
-            for (auto &n : all_names())
-                t.grad(n) = TensorN::Tensor<T>(t.tensor(n).shape());
-
+            prepare_ops();
+            auto names = all_names();
+            std::sort(names.begin(), names.end());
+            names.erase(std::unique(names.begin(), names.end()), names.end());
             std::string s = seed.empty()
                                 ? std::string(std::tuple_element_t<sizeof...(Nodes) - 1,
-                                                std::tuple<Nodes...>>::name.sv())
+                                               std::tuple<Nodes...>>::outputs[0])
                                 : std::string(seed);
-            auto &g = t.grad(s);
+            BackwardConfig bc{};
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (t.cuda_ready())
+                {
+                    for (auto &n : names)
+                    {
+                        auto &ten = t.ensure(n);
+                        auto it = t.grads.find(n);
+                        if (it == t.grads.end())
+                            t.grads.emplace(n, TensorN::Tensor<T>::meta(ten.shape()));
+                        else if (it->second.shape() != ten.shape())
+                            it->second = TensorN::Tensor<T>::meta(ten.shape());
+                    }
+                    cuda_be::backend().begin_backward(t, s, bc);
+                    run_bw_rec<(int)sizeof...(Nodes) - 1>(t, bc);
+                    for (auto &n : names) cuda_be::backend().download_grad(t, n);
+                    return;
+                }
+            }
+            for (auto &n : names)
+                t.grads[n] = TensorN::Tensor<T>(t.ensure(n).shape());
+            auto &g = t.grads.at(s);
             std::fill(g.raw_data(), g.raw_data() + g.size(), T(1));
-            run_bw<(int)sizeof...(Nodes) - 1>(t, caches);
+            run_bw_rec<(int)sizeof...(Nodes) - 1>(t, bc);
         }
 
         static std::vector<std::string> all_names()
@@ -1661,8 +2818,10 @@ namespace Tape
         template <typename Node>
         static void add_node_names(std::vector<std::string> &v)
         {
-            v.emplace_back(Node::name.sv());
-            for (auto &s : Node::inputs) v.emplace_back(s);
+            for (std::size_t k = 0; k < Node::n_outputs; ++k)
+                v.emplace_back(Node::outputs[k]);
+            for (std::size_t k = 0; k < Node::n_inputs; ++k)
+                v.emplace_back(Node::inputs[k]);
         }
     };
 
@@ -2168,6 +3327,16 @@ namespace Tape
             return tp.run(make_ce_head<T>(loss + "/op", hidden.key(), W.key(), loss,
                                           std::move(targets), chunk));
         }
+        // Streaming (linear-memory) head: same loss as `ce_head` with
+        // O(N*D + V*D) state instead of O(N*V) logits.
+        template <typename T>
+        Var<T> linear_ce(Var<T> hidden, Var<T> W, std::vector<int64_t> targets, int chunk = 4096)
+        {
+            auto &tp = hidden.tape();
+            auto loss = tp.fresh_name("lce");
+            return tp.run(make_linear_ce<T>(loss + "/op", hidden.key(), W.key(), loss,
+                                            std::move(targets), chunk));
+        }
         template <typename T>
         Var<T> mse(Var<T> pred, Var<T> target)
         {
@@ -2538,6 +3707,30 @@ namespace Tape
                 return false;
             }
         }
+        inline void host_memory_info(size_t &available, size_t &total)
+        {
+            available = 0;
+            total = 0;
+#ifdef _WIN32
+            MEMORYSTATUSEX st{};
+            st.dwLength = sizeof(st);
+            if (GlobalMemoryStatusEx(&st))
+            {
+                available = (size_t)st.ullAvailPhys;
+                total = (size_t)st.ullTotalPhys;
+            }
+#elif defined(__linux__)
+            long pages = sysconf(_SC_AVPHYS_PAGES);
+            long ppages = sysconf(_SC_PHYS_PAGES);
+            long psize = sysconf(_SC_PAGESIZE);
+            if (pages > 0 && psize > 0) available = (size_t)pages * (size_t)psize;
+            if (ppages > 0 && psize > 0) total = (size_t)ppages * (size_t)psize;
+#else
+            (void)available;
+            (void)total;
+#endif
+        }
+
         inline std::string device_string(bool cuda)
         {
             if (cuda)
@@ -2933,6 +4126,13 @@ namespace Tape
                 L.targets = st->cfg.tgt;
                 L.has_targets = true;
             }
+            else if (L.type == "linear_ce")
+            {
+                auto st = std::any_cast<std::shared_ptr<loss::linear_ce_state<T>>>(o.cache);
+                L.attrs.emplace_back("chunk", std::to_string(st->cfg.chunk));
+                L.targets = st->cfg.tgt;
+                L.has_targets = true;
+            }
             else if (L.type == "rmsnorm")
             {
                 auto p = std::any_cast<std::pair<float, bool>>(o.cache);
@@ -3096,6 +4296,15 @@ namespace Tape
                                                       : L.targets;
                 return make_ce_head<T>(L.name, in[0], in[1], out, tgt,
                                        attr_i32(L, "chunk", 1024));
+            }
+            if (L.type == "linear_ce")
+            {
+                need(2);
+                const std::vector<int64_t> &tgt = (target_override && !target_override->empty())
+                                                      ? *target_override
+                                                      : L.targets;
+                return make_linear_ce<T>(L.name, in[0], in[1], out, tgt,
+                                         attr_i32(L, "chunk", 1024));
             }
             tape_fail("model::load: unsupported layer type '" + L.type + "' (" + L.name + ")");
         }

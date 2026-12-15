@@ -1,0 +1,635 @@
+// ============================================================================
+// ops/cuda_kernels.cu — compiled CUDA kernels + C launch shims for Tape.
+//
+// Built by nvcc at compile time (CUDA language in CMake) and linked directly
+// against CUDA::cudart / CUDA::cublas.  No runtime NVRTC compilation and no
+// LoadLibrary/dlopen of the CUDA runtime.
+// ============================================================================
+#include <cuda_runtime.h>
+#include "cuda_pdl.cuh"
+
+extern "C" { int tape_pdl_enabled = 1; }
+
+#define TAPE_BLOCKS(n) (unsigned)(((long long)(n) + 255) / 256)
+
+extern "C" __global__ void tape_fill(float *p, float v, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = v;
+    TAPE_PDL_TRIGGER();
+}
+
+// round-to-nearest-even, bit-identical to TensorN bfloat16
+extern "C" __global__ void tape_round_bf16(float *p, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        unsigned u = __float_as_uint(p[i]);
+        u += ((u >> 16) & 1u) + 0x7FFFu;
+        p[i] = __uint_as_float(u & 0xFFFF0000u);
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_round_copy(const float *x, float *y, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        unsigned u = __float_as_uint(x[i]);
+        u += ((u >> 16) & 1u) + 0x7FFFu;
+        y[i] = __uint_as_float(u & 0xFFFF0000u);
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_add(float *dst, const float *src, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_add_fw(const float *a, const float *b, float *y, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = a[i] + b[i];
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_add_bw(const float *g, float *da, float *db, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        if (da) da[i] += g[i];
+        if (db) db[i] += g[i];
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_gelu_fw(const float *x, float *y, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        float v = x[i];
+        float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+        y[i] = 0.5f * v * (1.f + tanhf(u));
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_gelu_bw(const float *x, const float *g, float *dx, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        float v = x[i];
+        float u = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+        float t = tanhf(u);
+        float du = 0.7978845608028654f * (1.f + 3.f * 0.044715f * v * v);
+        dx[i] += g[i] * (0.5f * (1.f + t) + 0.5f * v * (1.f - t * t) * du);
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_emb_fw(const float *w, const long long *ids, float *y, int D,
+                                       long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = n * D;
+    if (i < total)
+    {
+        long long r = i / D;
+        int c = (int)(i - r * D);
+        long long id = ids[r];
+        y[i] = id >= 0 ? w[id * D + c] : 0.f;
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_emb_bw(const float *dy, const long long *ids, float *dw, int D,
+                                       long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = n * D;
+    if (i < total)
+    {
+        long long r = i / D;
+        int c = (int)(i - r * D);
+        long long id = ids[r];
+        if (id >= 0) atomicAdd(dw + id * D + c, dy[i]);
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_gather_fw(const float *x, const long long *ids, float *y, int D,
+                                          long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = n * D;
+    if (i < total)
+    {
+        long long r = i / D;
+        int c = (int)(i - r * D);
+        y[i] = x[ids[r] * D + c];
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_gather_bw(const float *dy, const long long *ids, float *dx, int D,
+                                          long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = n * D;
+    if (i < total)
+    {
+        long long r = i / D;
+        int c = (int)(i - r * D);
+        atomicAdd(dx + ids[r] * D + c, dy[i]);
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+// one block per row; D is the feature dimension.
+extern "C" __global__ void tape_rms_fw(const float *x, const float *w, float *y, int D, float eps,
+                                       int one_plus)
+{
+    TAPE_PDL_SYNC();
+    __shared__ float red[128];
+    int r = blockIdx.x, d = threadIdx.x;
+    float s = 0.f;
+    for (int j = d; j < D; j += blockDim.x) s += x[(long long)r * D + j] * x[(long long)r * D + j];
+    red[d] = s;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1)
+    {
+        if (d < st) red[d] += red[d + st];
+        __syncthreads();
+    }
+    float rstd = rsqrtf(red[0] / (float)D + eps);
+    for (int j = d; j < D; j += blockDim.x)
+    {
+        float wi = w[j] + (one_plus ? 1.f : 0.f);
+        y[(long long)r * D + j] = x[(long long)r * D + j] * rstd * wi;
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_rms_bw(const float *x, const float *w, const float *dy, float *dx,
+                                       float *dw, int D, float eps, int one_plus)
+{
+    TAPE_PDL_SYNC();
+    __shared__ float red[128];
+    int r = blockIdx.x, d = threadIdx.x;
+    float s = 0.f;
+    for (int j = d; j < D; j += blockDim.x) s += x[(long long)r * D + j] * x[(long long)r * D + j];
+    red[d] = s;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1)
+    {
+        if (d < st) red[d] += red[d + st];
+        __syncthreads();
+    }
+    float rstd = rsqrtf(red[0] / (float)D + eps);
+    __syncthreads();
+    float dot = 0.f;
+    for (int j = d; j < D; j += blockDim.x)
+    {
+        float wi = w[j] + (one_plus ? 1.f : 0.f);
+        dot += dy[(long long)r * D + j] * wi * x[(long long)r * D + j];
+    }
+    red[d] = dot;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1)
+    {
+        if (d < st) red[d] += red[d + st];
+        __syncthreads();
+    }
+    dot = red[0];
+    float c2 = rstd * rstd * rstd / (float)D;
+    for (int j = d; j < D; j += blockDim.x)
+    {
+        float wi = w[j] + (one_plus ? 1.f : 0.f);
+        float xv = x[(long long)r * D + j];
+        float dv = dy[(long long)r * D + j];
+        if (dx) dx[(long long)r * D + j] += dv * rstd * wi - c2 * xv * dot;
+        if (dw) atomicAdd(dw + j, dv * xv * rstd);
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_silu_fw(const float *x, float *y, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = x[i] / (1.f + __expf(-x[i]));
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_silu_bw(const float *x, const float *g, float *dx, long long n)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        float s = 1.f / (1.f + __expf(-x[i]));
+        dx[i] += g[i] * s * (1.f + x[i] - x[i] * s);
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_bias_add(const float *x, const float *b, float *y, long long n,
+                                         int D)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = x[i] + b[(int)(i % D)];
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_bias_db(const float *g, float *db, int M, int D)
+{
+    TAPE_PDL_SYNC();
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < D)
+    {
+        float s = 0.f;
+        for (int m = 0; m < M; ++m) s += g[(long long)m * D + c];
+        db[c] += s;
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+// row-wise log-sum-exp + mean NLL; loss is atomically accumulated.
+extern "C" __global__ void tape_ce_rows(const float *logits, const long long *tgt, float *lse,
+                                        float *loss, int N, int V)
+{
+    TAPE_PDL_SYNC();
+    __shared__ float red[256];
+    int r = blockIdx.x;
+    const float *row = logits + (long long)r * V;
+    float mx = -1e38f;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) mx = fmaxf(mx, row[v]);
+    red[threadIdx.x] = mx;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + s]);
+        __syncthreads();
+    }
+    mx = red[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) sum += __expf(row[v] - mx);
+    red[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        float l = mx + __logf(red[0]);
+        lse[r] = l;
+        atomicAdd(loss, (l - row[tgt[r]]) / (float)N);
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_dlogits(const float *logits, const float *lse,
+                                        const long long *tgt, const float *gout, float *p,
+                                        float scale, int N, int V)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)N * V;
+    if (i < total)
+    {
+        int r = (int)(i / V);
+        int v = (int)(i - (long long)r * V);
+        float pv = __expf(logits[i] - lse[r]);
+        if (v == (int)tgt[r]) pv -= 1.f;
+        p[i] = pv * scale * gout[0];
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_adamw(float *w, const float *g, float *m, float *v, long long n,
+                                      float lr, float b1, float b2, float eps, float wd,
+                                      float bc1, float bc2, float gs)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+    {
+        float gi = g[i] * gs;
+        m[i] = b1 * m[i] + (1.f - b1) * gi;
+        v[i] = b2 * v[i] + (1.f - b2) * gi * gi;
+        float mh = m[i] / bc1;
+        float vh = v[i] / bc2;
+        w[i] -= lr * (mh / (sqrtf(vh) + eps) + wd * w[i]);
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+// ---- linear (streaming) cross-entropy -------------------------------------
+// One block per row: fold a vocabulary tile into the running (max, sumexp) and
+// remember the target logit when it lands in this tile.  Seeding max=0 / sum=0
+// is neutral, so no -inf has to be uploaded.
+extern "C" __global__ void tape_lce_reduce(const float *tile, const long long *tgt, float *mx,
+                                           float *sum, float *tl, int N, int C, int v0)
+{
+    TAPE_PDL_SYNC();
+    __shared__ float red[256];
+    const int r = blockIdx.x;
+    if (r >= N) return;
+    const float *row = tile + (long long)r * C;
+    float m = -1e38f;
+    for (int j = threadIdx.x; j < C; j += blockDim.x) m = fmaxf(m, row[j]);
+    red[threadIdx.x] = m;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + s]);
+        __syncthreads();
+    }
+    m = red[0];
+    __syncthreads();
+    float acc = 0.f;
+    for (int j = threadIdx.x; j < C; j += blockDim.x) acc += __expf(row[j] - m);
+    red[threadIdx.x] = acc;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+    {
+        const float pm = mx[r];
+        const float nm = fmaxf(pm, m);
+        sum[r] = sum[r] * __expf(pm - nm) + red[0] * __expf(m - nm);
+        mx[r] = nm;
+        const long long t = tgt[r];
+        if (t >= (long long)v0 && t < (long long)(v0 + C)) tl[r] = row[t - v0];
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+// tile -> P = (softmax - onehot) * scale * dL/dloss, in place
+extern "C" __global__ void tape_lce_prob(float *tile, const float *lse, const long long *tgt,
+                                         const float *gout, int C, int v0, float scale)
+{
+    TAPE_PDL_SYNC();
+    const int r = blockIdx.x;
+    const int j = blockIdx.y * blockDim.x + threadIdx.x;
+    if (j >= C) return;
+    const long long t = tgt[r];
+    float p = __expf(tile[(long long)r * C + j] - lse[r]);
+    if (t == (long long)(v0 + j)) p -= 1.f;
+    tile[(long long)r * C + j] = p * scale * gout[0];
+    TAPE_PDL_TRIGGER();
+}
+
+// loss = mean(lse - logit_tgt); also materialises lse for the backward.
+extern "C" __global__ void tape_lce_loss(const float *mx, const float *sum, const float *tl,
+                                         float *lse, float *loss, int N)
+{
+    TAPE_PDL_SYNC();
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= N) return;
+    const float l = mx[r] + __logf(sum[r]);
+    lse[r] = l;
+    atomicAdd(loss, (l - tl[r]) / (float)N);
+    TAPE_PDL_TRIGGER();
+}
+
+// ---------------------------------------------------------------------------
+// C launch shims
+// ---------------------------------------------------------------------------
+#define TAPE_LAUNCH_END() return (int)cudaGetLastError()
+
+extern "C" int tape_launch_fill(float *p, float v, long long n, cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_fill, TAPE_BLOCKS(n), 256, 0, s, p, v, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_round_bf16(float *p, long long n, cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_round_bf16, TAPE_BLOCKS(n), 256, 0, s, p, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_round_copy(const float *x, float *y, long long n, cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_round_copy, TAPE_BLOCKS(n), 256, 0, s, x, y, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_add_inplace(float *dst, const float *src, long long n, cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_add, TAPE_BLOCKS(n), 256, 0, s, dst, src, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_add_fw(const float *a, const float *b, float *y, long long n,
+                                  cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_add_fw, TAPE_BLOCKS(n), 256, 0, s, a, b, y, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_add_bw(const float *g, float *da, float *db, long long n,
+                                  cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_add_bw, TAPE_BLOCKS(n), 256, 0, s, g, da, db, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_silu_fw(const float *x, float *y, long long n, cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_silu_fw, TAPE_BLOCKS(n), 256, 0, s, x, y, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_silu_bw(const float *x, const float *g, float *dx, long long n,
+                                   cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_silu_bw, TAPE_BLOCKS(n), 256, 0, s, x, g, dx, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_gelu_fw(const float *x, float *y, long long n, cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_gelu_fw, TAPE_BLOCKS(n), 256, 0, s, x, y, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_gelu_bw(const float *x, const float *g, float *dx, long long n,
+                                   cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_gelu_bw, TAPE_BLOCKS(n), 256, 0, s, x, g, dx, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_emb_fw(const float *w, const long long *ids, float *y, int D,
+                                  long long n, cudaStream_t s)
+{
+    long long total = n * D;
+    if (total > 0) TAPE_PDL_LAUNCH(tape_emb_fw, TAPE_BLOCKS(total), 256, 0, s, w, ids, y, D, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_emb_bw(const float *dy, const long long *ids, float *dw, int D,
+                                  long long n, cudaStream_t s)
+{
+    long long total = n * D;
+    if (total > 0) TAPE_PDL_LAUNCH(tape_emb_bw, TAPE_BLOCKS(total), 256, 0, s, dy, ids, dw, D, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_gather_fw(const float *x, const long long *ids, float *y, int D,
+                                     long long n, cudaStream_t s)
+{
+    long long total = n * D;
+    if (total > 0) TAPE_PDL_LAUNCH(tape_gather_fw, TAPE_BLOCKS(total), 256, 0, s, x, ids, y, D, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_gather_bw(const float *dy, const long long *ids, float *dx, int D,
+                                     long long n, cudaStream_t s)
+{
+    long long total = n * D;
+    if (total > 0) TAPE_PDL_LAUNCH(tape_gather_bw, TAPE_BLOCKS(total), 256, 0, s, dy, ids, dx, D, n);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_rms_fw(const float *x, const float *w, float *y, int D, float eps,
+                                  int one_plus, unsigned rows, cudaStream_t s)
+{
+    if (rows > 0) TAPE_PDL_LAUNCH(tape_rms_fw, rows, 128, 0, s, x, w, y, D, eps, one_plus);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_rms_bw(const float *x, const float *w, const float *dy, float *dx,
+                                  float *dw, int D, float eps, int one_plus, unsigned rows,
+                                  cudaStream_t s)
+{
+    if (rows > 0) TAPE_PDL_LAUNCH(tape_rms_bw, rows, 128, 0, s, x, w, dy, dx, dw, D, eps, one_plus);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_bias_add(const float *x, const float *b, float *y, long long n, int D,
+                                    cudaStream_t s)
+{
+    if (n > 0) TAPE_PDL_LAUNCH(tape_bias_add, TAPE_BLOCKS(n), 256, 0, s, x, b, y, n, D);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_bias_db(const float *g, float *db, int M, int D, cudaStream_t s)
+{
+    if (D > 0) TAPE_PDL_LAUNCH(tape_bias_db, TAPE_BLOCKS(D), 256, 0, s, g, db, M, D);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_ce_rows(const float *logits, const long long *tgt, float *lse,
+                                   float *loss, int N, int V, cudaStream_t s)
+{
+    if (N > 0) TAPE_PDL_LAUNCH(tape_ce_rows, (unsigned)N, 256, 0, s, logits, tgt, lse, loss, N, V);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_dlogits(const float *logits, const float *lse, const long long *tgt,
+                                   const float *gout, float *p, float scale, int N, int V,
+                                   cudaStream_t s)
+{
+    long long total = (long long)N * V;
+    if (total > 0)
+        TAPE_PDL_LAUNCH(tape_dlogits, TAPE_BLOCKS(total), 256, 0, s, logits, lse, tgt, gout, p, scale, N, V);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_adamw(float *w, const float *g, float *m, float *v, long long n,
+                                 float lr, float b1, float b2, float eps, float wd, float bc1,
+                                 float bc2, float gs, cudaStream_t s)
+{
+    if (n > 0)
+        TAPE_PDL_LAUNCH(tape_adamw, TAPE_BLOCKS(n), 256, 0, s, w, g, m, v, n, lr, b1, b2, eps, wd, bc1, bc2, gs);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_lce_reduce(const float *tile, const long long *tgt, float *mx,
+                                      float *sum, float *tl, int N, int C, int v0,
+                                      cudaStream_t s)
+{
+    if (N > 0) TAPE_PDL_LAUNCH(tape_lce_reduce, (unsigned)N, 256, 0, s, tile, tgt, mx, sum, tl, N, C, v0);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_lce_prob(float *tile, const float *lse, const long long *tgt,
+                                    const float *gout, int C, int v0, float scale, unsigned N,
+                                    cudaStream_t s)
+{
+    if (N > 0 && C > 0)
+        TAPE_PDL_LAUNCH(tape_lce_prob, dim3(N, (unsigned)((C + 255) / 256)), 256, 0, s, tile, lse, tgt, gout, C,
+                                                                          v0, scale);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_lce_loss(const float *mx, const float *sum, const float *tl,
+                                    float *lse, float *loss, int N, cudaStream_t s)
+{
+    if (N > 0)
+        TAPE_PDL_LAUNCH(tape_lce_loss, (unsigned)((N + 255) / 256), 256, 0, s, mx, sum, tl, lse, loss, N);
+    TAPE_LAUNCH_END();
+}
+
+// ---------------------------------------------------------------------------
+// Device-side sum of squares (global gradient L2 norm without D2H copies).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void tape_sum_sq_k(const float *x, long long n, double *out)
+{
+    __shared__ double red[256];
+    double acc = 0.0;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long long)gridDim.x * blockDim.x)
+    {
+        const double v = (double)x[i];
+        acc += v * v;
+    }
+    red[threadIdx.x] = acc;
+    __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1)
+    {
+        if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) atomicAdd(out, red[0]);
+}
+extern "C" int tape_launch_sum_sq(const float *x, long long n, double *out, cudaStream_t s)
+{
+    if (n > 0)
+    {
+        unsigned blocks = (unsigned)((n + 255) / 256);
+        if (blocks > 1024) blocks = 1024;
+        tape_sum_sq_k<<<blocks, 256, 0, s>>>(x, n, out);
+    }
+    return (int)cudaGetLastError();
+}

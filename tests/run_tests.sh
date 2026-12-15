@@ -56,14 +56,14 @@ echo "  CXX=$CXX"
 echo "  flags=$FLAGS $EXTRA_FLAGS"
 if (( ${#LIBS[@]} )); then echo "  libs=${LIBS[*]}"; else echo "  libs=none"; fi
 
-for t in test test2 test3 test4 test5 test6 test7 test8 test9 model_package utilities cuda_parity; do
+for t in test test2 test3 test4 test5 test6 test7 test8 test9 model_package utilities cuda_parity linear_ce; do
     build "$t"
 done
 
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 cd "$ROOT"
 fail=0
-for t in test test2 test3 test4 test5 test6 test7 test8 test9 model_package utilities; do
+for t in test test2 test3 test4 test5 test6 test7 test8 test9 model_package utilities linear_ce; do
     echo
     echo "== $t =="
     if ! "$OUT/$t.exe"; then

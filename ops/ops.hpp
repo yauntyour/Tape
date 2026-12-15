@@ -142,6 +142,50 @@ namespace Tape
     template <typename T>
     class Tape;
 
+
+    // Semantic operator kinds generated from one X-macro table: the enum,
+    // string -> id resolver, id -> name and dispatch validators stay in sync
+    // without reflection (MSVC 19.52 has no P2996 <meta> yet).
+#define TAPE_OP_KIND_LIST(X)     X(add) X(bias_add) X(ce_head) X(embedding) X(expand_heads) X(fcda) X(fcda_erase)     X(gather) X(gelu_tanh) X(heads_merge) X(heads_split) X(linear) X(linear_ce)     X(matmul) X(moa) X(mul) X(rmsnorm) X(router_balance) X(row_scale) X(scalar_scale)     X(scale) X(scatter) X(sigmoid) X(silu) X(softmax) X(split_qkv) X(summary)     X(swiglu) X(take_col) X(tanh) X(unit_norm_heads)
+
+    enum class OK : uint16_t
+    {
+        Unknown = 0,
+#define TAPE_OP_ENUM_ITEM(n) n,
+        TAPE_OP_KIND_LIST(TAPE_OP_ENUM_ITEM)
+#undef TAPE_OP_ENUM_ITEM
+    };
+
+    inline constexpr size_t kOpKindCount = 0
+#define TAPE_OP_COUNT_ITEM(n) + 1
+    TAPE_OP_KIND_LIST(TAPE_OP_COUNT_ITEM)
+#undef TAPE_OP_COUNT_ITEM
+        ;
+
+    struct OpKindEntry
+    {
+        std::string_view name;
+        uint16_t id;
+    };
+    inline constexpr OpKindEntry kOpKindTable[] = {
+#define TAPE_OP_TABLE_ITEM(n) {std::string_view(#n), (uint16_t)OK::n},
+        TAPE_OP_KIND_LIST(TAPE_OP_TABLE_ITEM)
+#undef TAPE_OP_TABLE_ITEM
+    };
+
+    inline uint16_t op_kind_of(std::string_view k) noexcept
+    {
+        for (const auto &e : kOpKindTable)
+            if (e.name == k) return e.id;
+        return (uint16_t)OK::Unknown;
+    }
+    inline const char *op_kind_name(uint16_t id) noexcept
+    {
+        for (const auto &e : kOpKindTable)
+            if (e.id == id) return e.name.data();
+        return "";
+    }
+
     // ------------------------------------------------------------------
     // The operator descriptor.
     // ------------------------------------------------------------------
@@ -152,6 +196,7 @@ namespace Tape
 
         std::string name;                       // unique within a Tape
         std::string kind;                       // semantic tag ("linear", "silu", ...)
+        mutable uint16_t kind_id = 0;           // cached enum resolved from kind
         std::vector<std::string> in_names;      // symbolic operands
         std::vector<std::string> out_names;
 
@@ -189,6 +234,13 @@ namespace Tape
     // ------------------------------------------------------------------
     // Factory helpers.
     // ------------------------------------------------------------------
+    template <typename T>
+    inline uint16_t op_kind_id(const op<T> &o) noexcept
+    {
+        if (!o.kind_id) o.kind_id = op_kind_of(o.kind);
+        return o.kind_id;
+    }
+
     template <typename T>
     op<T> make_op(std::string name,
                   std::vector<std::string> ins,

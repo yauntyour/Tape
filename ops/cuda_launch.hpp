@@ -1,0 +1,67 @@
+#ifndef __TAPE_OPS_CUDA_LAUNCH_H__
+#define __TAPE_OPS_CUDA_LAUNCH_H__
+// ============================================================================
+// ops/cuda_launch.hpp — C entry points implemented in cuda_kernels.cu.
+//
+// The kernels are compiled by nvcc at build time and statically linked against
+// the CUDA runtime (no NVRTC, no runtime LoadLibrary/dlopen).  Every launcher
+// returns a cudaError_t cast to int (0 = success) so the host backend can turn
+// a failed launch into a loud Tape error.
+// ============================================================================
+#include <cuda_runtime.h>
+
+extern "C"
+{
+    int tape_launch_fill(float *p, float v, long long n, cudaStream_t s);
+    int tape_launch_round_bf16(float *p, long long n, cudaStream_t s);
+    int tape_launch_round_copy(const float *x, float *y, long long n, cudaStream_t s);
+
+    int tape_launch_add_inplace(float *dst, const float *src, long long n, cudaStream_t s);
+    int tape_launch_add_fw(const float *a, const float *b, float *y, long long n, cudaStream_t s);
+    int tape_launch_add_bw(const float *g, float *da, float *db, long long n, cudaStream_t s);
+
+    int tape_launch_silu_fw(const float *x, float *y, long long n, cudaStream_t s);
+    int tape_launch_silu_bw(const float *x, const float *g, float *dx, long long n, cudaStream_t s);
+    int tape_launch_gelu_fw(const float *x, float *y, long long n, cudaStream_t s);
+    int tape_launch_gelu_bw(const float *x, const float *g, float *dx, long long n, cudaStream_t s);
+
+    int tape_launch_emb_fw(const float *w, const long long *ids, float *y, int D, long long n,
+                           cudaStream_t s);
+    int tape_launch_emb_bw(const float *dy, const long long *ids, float *dw, int D, long long n,
+                           cudaStream_t s);
+    int tape_launch_gather_fw(const float *x, const long long *ids, float *y, int D, long long n,
+                              cudaStream_t s);
+    int tape_launch_gather_bw(const float *dy, const long long *ids, float *dx, int D, long long n,
+                              cudaStream_t s);
+
+    int tape_launch_rms_fw(const float *x, const float *w, float *y, int D, float eps, int one_plus,
+                           unsigned rows, cudaStream_t s);
+    int tape_launch_rms_bw(const float *x, const float *w, const float *dy, float *dx, float *dw,
+                           int D, float eps, int one_plus, unsigned rows, cudaStream_t s);
+
+    int tape_launch_bias_add(const float *x, const float *b, float *y, long long n, int D,
+                             cudaStream_t s);
+    int tape_launch_bias_db(const float *g, float *db, int M, int D, cudaStream_t s);
+
+    int tape_launch_ce_rows(const float *logits, const long long *tgt, float *lse, float *loss,
+                            int N, int V, cudaStream_t s);
+    int tape_launch_dlogits(const float *logits, const float *lse, const long long *tgt,
+                            const float *gout, float *p, float scale, int N, int V,
+                            cudaStream_t s);
+
+    int tape_launch_sum_sq(const float *x, long long n, double *out, cudaStream_t s);
+
+    int tape_launch_adamw(float *w, const float *g, float *m, float *v, long long n, float lr,
+                          float b1, float b2, float eps, float wd, float bc1, float bc2,
+                          float gs, cudaStream_t s);
+
+    int tape_launch_lce_reduce(const float *tile, const long long *tgt, float *mx, float *sum,
+                               float *tl, int N, int C, int v0, cudaStream_t s);
+    int tape_launch_lce_prob(float *tile, const float *lse, const long long *tgt,
+                             const float *gout, int C, int v0, float scale, unsigned N,
+                             cudaStream_t s);
+    int tape_launch_lce_loss(const float *mx, const float *sum, const float *tl, float *lse,
+                             float *loss, int N, cudaStream_t s);
+}
+
+#endif // __TAPE_OPS_CUDA_LAUNCH_H__

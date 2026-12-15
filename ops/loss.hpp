@@ -276,14 +276,18 @@ namespace Tape
                     {
                         const T *wr = w + (v0 + j) * D;
                         float acc = 0.f;
+#if !defined(_MSC_VER)
 #pragma omp simd reduction(+ : acc)
+#endif
                         for (size_t d = 0; d < D; ++d) acc += num(hr[d]) * num(wr[d]);
                         tr[j] = acc;
                         if (acc > rmax) rmax = acc;
                     }
                     const float nm = std::max(mx[(size_t)r], rmax);
                     float s = sum[(size_t)r] * std::exp(mx[(size_t)r] - nm);
+#if !defined(_MSC_VER)
 #pragma omp simd reduction(+ : s)
+#endif
                     for (size_t j = 0; j < vs; ++j) s += std::exp(tr[j] - nm);
                     mx[(size_t)r] = nm;
                     sum[(size_t)r] = s;
@@ -365,7 +369,9 @@ namespace Tape
                     {
                         const T *wr = w + (v0 + j) * D;
                         float acc = 0.f;
+#if !defined(_MSC_VER)
 #pragma omp simd reduction(+ : acc)
+#endif
                         for (size_t d = 0; d < D; ++d) acc += num(hr[d]) * num(wr[d]);
                         tr[j] = acc;
                     }
@@ -391,7 +397,9 @@ namespace Tape
                             const float pv = pr[j];
                             if (pv == 0.f) continue;
                             const T *wr = w + (v0 + j) * D;
+#if !defined(_MSC_VER)
 #pragma omp simd
+#endif
                             for (size_t d = 0; d < D; ++d)
                                 dhr[d] = from_num<T>(num(dhr[d]) + pv * num(wr[d]));
                         }
@@ -410,7 +418,9 @@ namespace Tape
                             const float pv = p[r * chunk + (size_t)j];
                             if (pv == 0.f) continue;
                             const T *hr = h + r * D;
+#if !defined(_MSC_VER)
 #pragma omp simd
+#endif
                             for (size_t d = 0; d < D; ++d)
                                 dwr[d] = from_num<T>(num(dwr[d]) + pv * num(hr[d]));
                         }
@@ -418,7 +428,311 @@ namespace Tape
                 }
             }
         }
+        // ---------------- linear (streaming) cross-entropy head -------------
+        // Same loss as `ce_head`, but the logits matrix is never materialised:
+        // the forward walks vocabulary tiles and keeps only the running
+        // (max, sumexp) and the target logit per row; the backward replays the
+        // tiles, turns each into P = softmax - onehot and folds it straight into
+        // dHidden / dWeight.  Memory is O(N*D + V*D + N*chunk) instead of
+        // O(N*V) — the difference between fitting a 64k/128k vocabulary and
+        // not.  Arithmetic is the same softmax-CE, so values match `ce_head`.
+        struct linear_ce_cfg
+        {
+            std::vector<int64_t> tgt;
+            int chunk = 4096;
+        };
+        template <typename T>
+        struct linear_ce_state
+        {
+            linear_ce_cfg cfg;
+            std::vector<float> lse, mx, sum, tl; // N each
+            std::vector<float> tile;             // N x chunk
+        };
+
+        template <typename T>
+        void linear_ce_fw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<linear_ce_state<T>>>(*c.cache);
+            auto &hid = *c.in[0];
+            auto &W = *c.in[1];
+            if (hid.shape().size() != 2 || W.shape().size() != 2 ||
+                hid.shape()[1] != W.shape()[1])
+                tape_fail("linear_ce: expected hidden[N,D] and W[V,D]");
+            const size_t N = hid.shape()[0], D = hid.shape()[1], V = W.shape()[0];
+            auto &L = *c.out[0];
+            L = TensorN::Tensor<T>({1});
+            if (st->cfg.tgt.size() != N)
+                tape_fail("linear_ce: target count mismatch");
+            const T *h = hid.raw_data();
+            const T *w = W.raw_data();
+            const size_t chunk = (size_t)std::max(1, std::min((int)V, st->cfg.chunk));
+
+            // 0 is a neutral seed for the online update: sum stays 0 until the
+            // first tile lands (no -inf/-inf in the exponent).
+            st->mx.assign(N, 0.f);
+            st->sum.assign(N, 0.f);
+            st->tl.assign(N, 0.f);
+            st->tile.assign(N * chunk, 0.f);
+            bool blas = false;
+#if TAPE_HAS_OPENBLAS
+            if constexpr (std::is_same_v<T, float>) blas = omp_ok();
+#endif
+
+            // logits tile [N, vs] = h * W[v0:v0+vs]^T, leading dim `chunk`
+            auto tile_product = [&](size_t v0, size_t vs) {
+                float *tr = st->tile.data();
+                if constexpr (std::is_same_v<T, float>)
+                {
+#if TAPE_HAS_OPENBLAS
+                    if (blas)
+                    {
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)N, (int)vs,
+                                    (int)D, 1.f, h, (int)D, w + v0 * D, (int)D, 0.f, tr,
+                                    (int)chunk);
+                        return;
+                    }
+#endif
+                }
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                for (long long r = 0; r < (long long)N; ++r)
+                {
+                    const T *hr = h + (size_t)r * D;
+                    float *row = tr + (size_t)r * chunk;
+                    for (size_t j = 0; j < vs; ++j)
+                    {
+                        const T *wr = w + (v0 + j) * D;
+                        float acc = 0.f;
+#if !defined(_MSC_VER)
+#pragma omp simd reduction(+ : acc)
+#endif
+                        for (size_t d = 0; d < D; ++d) acc += num(hr[d]) * num(wr[d]);
+                        row[j] = acc;
+                    }
+                }
+            };
+
+            for (size_t v0 = 0; v0 < V; v0 += chunk)
+            {
+                const size_t vs = std::min(chunk, V - v0);
+                tile_product(v0, vs);
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                for (long long r = 0; r < (long long)N; ++r)
+                {
+                    const float *row = st->tile.data() + (size_t)r * chunk;
+                    float rmax = -1e38f;
+                    for (size_t j = 0; j < vs; ++j) rmax = std::max(rmax, row[j]);
+                    const float nm = std::max(st->mx[(size_t)r], rmax);
+                    float s = st->sum[(size_t)r] * std::exp(st->mx[(size_t)r] - nm);
+                    for (size_t j = 0; j < vs; ++j) s += std::exp(row[j] - nm);
+                    st->mx[(size_t)r] = nm;
+                    st->sum[(size_t)r] = s;
+                    const int64_t t = st->cfg.tgt[(size_t)r];
+                    if (t >= (int64_t)v0 && t < (int64_t)(v0 + vs))
+                        st->tl[(size_t)r] = row[(size_t)(t - (int64_t)v0)];
+                }
+            }
+            st->lse.assign(N, 0.f);
+            double total = 0.0;
+            for (size_t r = 0; r < N; ++r)
+            {
+                st->lse[r] = st->mx[r] + std::log(st->sum[r]);
+                total += (double)st->lse[r] - (double)st->tl[r];
+            }
+            L[0] = from_num<T>((float)(total / (double)N));
+        }
+
+        template <typename T>
+        void linear_ce_bw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<linear_ce_state<T>>>(*c.cache);
+            auto &hid = *c.in[0];
+            auto &W = *c.in[1];
+            if (hid.shape().size() != 2 || W.shape().size() != 2 ||
+                hid.shape()[1] != W.shape()[1])
+                tape_fail("linear_ce: expected hidden[N,D] and W[V,D]");
+            const size_t N = hid.shape()[0], D = hid.shape()[1], V = W.shape()[0];
+            const float scale = num(c.gout[0]->raw_data()[0]) *
+                                (c.bcfg ? c.bcfg->ce_scale : 1.f) / (float)N;
+            T *dH = (c.gin.size() > 0 && c.gin[0]) ? c.gin[0]->raw_data() : nullptr;
+            T *dW = (c.gin.size() > 1 && c.gin[1]) ? c.gin[1]->raw_data() : nullptr;
+            const T *h = hid.raw_data();
+            const T *w = W.raw_data();
+            const size_t chunk = (size_t)std::max(1, std::min((int)V, st->cfg.chunk));
+            if (st->lse.size() != N)
+                tape_fail("linear_ce: backward without a forward pass");
+            st->tile.assign(N * chunk, 0.f);
+            bool blas = false;
+#if TAPE_HAS_OPENBLAS
+            if constexpr (std::is_same_v<T, float>) blas = omp_ok();
+#endif
+
+            for (size_t v0 = 0; v0 < V; v0 += chunk)
+            {
+                const size_t vs = std::min(chunk, V - v0);
+                float *p = st->tile.data();
+                if constexpr (std::is_same_v<T, float>)
+                {
+#if TAPE_HAS_OPENBLAS
+                    if (blas)
+                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)N, (int)vs,
+                                    (int)D, 1.f, h, (int)D, w + v0 * D, (int)D, 0.f, p,
+                                    (int)chunk);
+#endif
+                }
+                if (!blas)
+                {
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                    for (long long r = 0; r < (long long)N; ++r)
+                    {
+                        const T *hr = h + (size_t)r * D;
+                        float *row = p + (size_t)r * chunk;
+                        for (size_t j = 0; j < vs; ++j)
+                        {
+                            const T *wr = w + (v0 + j) * D;
+                            float acc = 0.f;
+#if !defined(_MSC_VER)
+#pragma omp simd reduction(+ : acc)
+#endif
+                            for (size_t d = 0; d < D; ++d) acc += num(hr[d]) * num(wr[d]);
+                            row[j] = acc;
+                        }
+                    }
+                }
+                // tile -> P = (softmax - onehot) * scale
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                for (long long r = 0; r < (long long)N; ++r)
+                {
+                    float *row = p + (size_t)r * chunk;
+                    const float lse = st->lse[(size_t)r];
+                    const int64_t t = st->cfg.tgt[(size_t)r];
+                    for (size_t j = 0; j < vs; ++j)
+                    {
+                        float pv = std::exp(row[j] - lse);
+                        if (t == (int64_t)(v0 + j)) pv -= 1.f;
+                        row[j] = pv * scale;
+                    }
+                }
+                if (dH)
+                {
+                    if constexpr (std::is_same_v<T, float>)
+                    {
+#if TAPE_HAS_OPENBLAS
+                        if (blas)
+                            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)N,
+                                        (int)D, (int)vs, 1.f, p, (int)chunk, w + v0 * D,
+                                        (int)D, 1.f, (float *)dH, (int)D);
+                        else
+#endif
+                        {
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                            for (long long r = 0; r < (long long)N; ++r)
+                            {
+                                T *dhr = dH + (size_t)r * D;
+                                const float *row = p + (size_t)r * chunk;
+                                for (size_t j = 0; j < vs; ++j)
+                                {
+                                    const float pv = row[j];
+                                    if (pv == 0.f) continue;
+                                    const T *wr = w + (v0 + j) * D;
+#if !defined(_MSC_VER)
+#pragma omp simd
+#endif
+                                    for (size_t d = 0; d < D; ++d)
+                                        dhr[d] = from_num<T>(num(dhr[d]) + pv * num(wr[d]));
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                        for (long long r = 0; r < (long long)N; ++r)
+                        {
+                            T *dhr = dH + (size_t)r * D;
+                            const float *row = p + (size_t)r * chunk;
+                            for (size_t j = 0; j < vs; ++j)
+                            {
+                                const float pv = row[j];
+                                if (pv == 0.f) continue;
+                                const T *wr = w + (v0 + j) * D;
+#if !defined(_MSC_VER)
+#pragma omp simd
+#endif
+                                for (size_t d = 0; d < D; ++d)
+                                    dhr[d] = from_num<T>(num(dhr[d]) + pv * num(wr[d]));
+                            }
+                        }
+                    }
+                }
+                if (dW)
+                {
+                    // Each vocabulary row owns a disjoint dW slice: parallel
+                    // over the row, accumulate the batch in the inner loop.
+                    if constexpr (std::is_same_v<T, float>)
+                    {
+#if TAPE_HAS_OPENBLAS
+                        if (blas)
+                            cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, (int)vs, (int)D,
+                                        (int)N, 1.f, p, (int)chunk, h, (int)D, 1.f,
+                                        (float *)dW + v0 * D, (int)D);
+                        else
+#endif
+                        {
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                            for (long long j = 0; j < (long long)vs; ++j)
+                            {
+                                T *dwr = dW + (v0 + (size_t)j) * D;
+                                for (size_t r = 0; r < N; ++r)
+                                {
+                                    const float pv = p[r * chunk + (size_t)j];
+                                    if (pv == 0.f) continue;
+                                    const T *hr = h + r * D;
+#if !defined(_MSC_VER)
+#pragma omp simd
+#endif
+                                    for (size_t d = 0; d < D; ++d)
+                                        dwr[d] = from_num<T>(num(dwr[d]) + pv * num(hr[d]));
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                        for (long long j = 0; j < (long long)vs; ++j)
+                        {
+                            T *dwr = dW + (v0 + (size_t)j) * D;
+                            for (size_t r = 0; r < N; ++r)
+                            {
+                                const float pv = p[r * chunk + (size_t)j];
+                                if (pv == 0.f) continue;
+                                const T *hr = h + r * D;
+#if !defined(_MSC_VER)
+#pragma omp simd
+#endif
+                                for (size_t d = 0; d < D; ++d)
+                                    dwr[d] = from_num<T>(num(dwr[d]) + pv * num(hr[d]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } // namespace loss
+
+    template <typename T>
+    op<T> make_linear_ce(std::string n, std::string hidden, std::string w, std::string lossy,
+                         std::vector<int64_t> targets, int chunk = 4096)
+    {
+        auto st = std::make_shared<loss::linear_ce_state<T>>();
+        st->cfg.tgt = std::move(targets);
+        st->cfg.chunk = chunk;
+        auto o = make_op<T>(std::move(n), {std::move(hidden), std::move(w)}, {std::move(lossy)},
+                            &loss::linear_ce_fw<T>, &loss::linear_ce_bw<T>, dtype_t::Float32);
+        o.kind = "linear_ce";
+        o.cache = std::move(st);
+        return o;
+    }
 
     template <typename T>
     op<T> make_cross_entropy(std::string n, std::string logits, std::string lossy,

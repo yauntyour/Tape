@@ -70,7 +70,9 @@ namespace Tape
                         {
                             const float *wj = w + (size_t)(n0 + j) * K;
                             float acc = b ? b[n0 + j] : 0.f;
+#if !defined(_MSC_VER)
 #pragma omp simd reduction(+ : acc)
+#endif
                             for (size_t k = 0; k < K; ++k) acc += xm[k] * wj[k];
                             y[m * N + (size_t)(n0 + j)] = acc;
                         }
@@ -92,7 +94,9 @@ namespace Tape
                         {
                             const float gv = g[(size_t)m * N + n];
                             const float *wr = w + n * K + (size_t)kb;
+#if !defined(_MSC_VER)
 #pragma omp simd
+#endif
                             for (size_t k = 0; k < kk; ++k) acc[k] += gv * wr[k];
                         }
                         float *d = dx + (size_t)m * K + (size_t)kb;
@@ -111,7 +115,9 @@ namespace Tape
                     {
                         const float gv = g[m * N + (size_t)n];
                         const float *xm = x + m * K;
+#if !defined(_MSC_VER)
 #pragma omp simd
+#endif
                         for (size_t k = 0; k < K; ++k) dwr[k] += gv * xm[k];
                     }
                 }
@@ -140,7 +146,9 @@ namespace Tape
                     {
                         const float av = a[(size_t)m * K + k];
                         const float *br = b + k * N;
+#if !defined(_MSC_VER)
 #pragma omp simd
+#endif
                         for (size_t j = 0; j < N; ++j) yr[j] += av * br[j];
                     }
                 }
@@ -156,7 +164,9 @@ namespace Tape
                         const float *gr = g + (size_t)m * N;
                         const float *br = b + k * N;
                         float acc = 0.f;
+#if !defined(_MSC_VER)
 #pragma omp simd reduction(+ : acc)
+#endif
                         for (size_t n = 0; n < N; ++n) acc += gr[n] * br[n];
                         da[(size_t)m * K + k] += acc;
                     }
@@ -173,7 +183,9 @@ namespace Tape
                     {
                         const float av = a[(size_t)m * K + (size_t)k];
                         const float *gr = g + m * N;
+#if !defined(_MSC_VER)
 #pragma omp simd
+#endif
                         for (size_t n = 0; n < N; ++n) dr[n] += av * gr[n];
                     }
                 }
