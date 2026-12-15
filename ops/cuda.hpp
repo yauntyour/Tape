@@ -36,6 +36,7 @@
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 
 #include "cuda_launch.hpp"
 #include "cuda_ops_launch.hpp"
@@ -72,12 +73,50 @@ namespace Tape
         {
             return reinterpret_cast<const char *>(p);
         }
+        inline const int *i32v(CUdeviceptr p) noexcept
+        {
+            return reinterpret_cast<const int *>(p);
+        }
+
+        // Group MoA token selections by expert on the host.  The router
+        // already emitted idx[N*K] (expert per top-k slot) and w[N*K]
+        // (renormalised weights); packing them into expert-major order lets
+        // the sparse path run only the active expert GEMMs.
+        inline void build_moa_groups(const std::vector<int> &idx,
+                                     const std::vector<float> &w, int N, int E, int K,
+                                     std::vector<int> &off, std::vector<int> &rows,
+                                     std::vector<float> &wts)
+        {
+            off.assign((size_t)E + 1, 0);
+            const int nk = N * K;
+            for (int i = 0; i < nk; ++i) off[(size_t)idx[(size_t)i] + 1]++;
+            for (int e = 0; e < E; ++e) off[(size_t)e + 1] += off[(size_t)e];
+            rows.resize((size_t)nk);
+            wts.resize((size_t)nk);
+            std::vector<int> cur = off;
+            for (int n = 0; n < N; ++n)
+                for (int k = 0; k < K; ++k)
+                {
+                    const size_t i = (size_t)n * K + k;
+                    const int e = idx[i];
+                    const int pos = cur[(size_t)e]++;
+                    rows[(size_t)pos] = n;
+                    wts[(size_t)pos] = w[i];
+                }
+        }
 
         // ------------------------------------------------------------------
         // Backend
         // ------------------------------------------------------------------
         class Backend
         {
+            struct LtEntry
+            {
+                cublasLtMatmulDesc_t desc = nullptr;
+                cublasLtMatrixLayout_t A = nullptr, B = nullptr, C = nullptr;
+                cublasLtMatmulAlgo_t algo{};
+                bool ok = false;
+            };
             struct AuxI64
             {
                 CUdeviceptr d = 0;
@@ -134,6 +173,25 @@ namespace Tape
                 if (bs != CUBLAS_STATUS_SUCCESS) return fail("cublasCreate failed");
                 bs = cublasSetStream(blas_handle_, stream_);
                 if (bs != CUBLAS_STATUS_SUCCESS) return fail("cublasSetStream failed");
+                if (cublasLtCreate(&lt_handle_) != CUBLAS_STATUS_SUCCESS)
+                {
+                    lt_handle_ = nullptr;
+                }
+                else
+                {
+                    lt_ws_bytes_ = (size_t)16 << 20;
+                    if (cudaMalloc(&lt_ws_, lt_ws_bytes_) != cudaSuccess)
+                    {
+                        lt_ws_ = nullptr;
+                        lt_ws_bytes_ = 0;
+                    }
+                    if (cublasLtMatmulPreferenceCreate(&lt_pref_) != CUBLAS_STATUS_SUCCESS)
+                        lt_pref_ = nullptr;
+                    else if (lt_ws_bytes_)
+                        cublasLtMatmulPreferenceSetAttribute(
+                            lt_pref_, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                            &lt_ws_bytes_, sizeof(lt_ws_bytes_));
+                }
                 if (const char *g = std::getenv("TAPE_CUDA_GRAPH"))
                     graph_enabled_ = !(g[0] == '0' || g[0] == 'n' || g[0] == 'N');
                 else
@@ -844,11 +902,79 @@ namespace Tape
             }
 
             // ---- launches -------------------------------------------------
+            // GEMMs go through cuBLASLt with a cached descriptor/algo per
+            // shape and a persistent workspace: the legacy cublasSgemm entry
+            // point costs ~150 us of host overhead per call on this driver,
+            // which dominated the whole engine for small/medium matrices.
             void gemm(int ta, int tb, int m, int n, int k,
                       CUdeviceptr A, int lda, CUdeviceptr B, int ldb,
                       float beta, CUdeviceptr C, int ldc)
             {
                 const float alpha = 1.f;
+                if (lt_handle_ && lt_pref_ && m > 0 && n > 0 && k > 0)
+                {
+                    uint64_t key = 1469598103934665603ull;
+                    auto mix = [&](uint64_t x) {
+                        key ^= x + 0x9e3779b97f4a7c15ull + (key << 6) + (key >> 2);
+                    };
+                    mix((uint64_t)(ta ? 1 : 0));
+                    mix((uint64_t)(tb ? 1 : 0));
+                    mix((uint64_t)m); mix((uint64_t)n); mix((uint64_t)k);
+                    mix((uint64_t)lda); mix((uint64_t)ldb); mix((uint64_t)ldc);
+                    mix((uint64_t)(tf32_ ? 1 : 0));
+                    auto it = lt_cache_.find(key);
+                    if (it == lt_cache_.end())
+                    {
+                        LtEntry e;
+                        const cublasComputeType_t ct =
+                            tf32_ ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+                        cublasOperation_t oa = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
+                        cublasOperation_t ob = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+                        const int ar = (ta ? k : m), ac = (ta ? m : k);
+                        const int br = (tb ? n : k), bc = (tb ? k : n);
+                        bool ok = cublasLtMatmulDescCreate(&e.desc, ct, CUDA_R_32F) ==
+                                  CUBLAS_STATUS_SUCCESS;
+                        if (ok)
+                            ok = cublasLtMatmulDescSetAttribute(
+                                     e.desc, CUBLASLT_MATMUL_DESC_TRANSA, &oa, sizeof(oa)) ==
+                                 CUBLAS_STATUS_SUCCESS;
+                        if (ok)
+                            ok = cublasLtMatmulDescSetAttribute(
+                                     e.desc, CUBLASLT_MATMUL_DESC_TRANSB, &ob, sizeof(ob)) ==
+                                 CUBLAS_STATUS_SUCCESS;
+                        if (ok)
+                            ok = cublasLtMatrixLayoutCreate(&e.A, CUDA_R_32F, ar, ac, lda) ==
+                                 CUBLAS_STATUS_SUCCESS;
+                        if (ok)
+                            ok = cublasLtMatrixLayoutCreate(&e.B, CUDA_R_32F, br, bc, ldb) ==
+                                 CUBLAS_STATUS_SUCCESS;
+                        if (ok)
+                            ok = cublasLtMatrixLayoutCreate(&e.C, CUDA_R_32F, m, n, ldc) ==
+                                 CUBLAS_STATUS_SUCCESS;
+                        if (ok)
+                        {
+                            cublasLtMatmulHeuristicResult_t hres{};
+                            int found = 0;
+                            if (cublasLtMatmulAlgoGetHeuristic(
+                                    lt_handle_, e.desc, e.A, e.B, e.C, e.C, lt_pref_, 1, &hres,
+                                    &found) == CUBLAS_STATUS_SUCCESS &&
+                                found > 0)
+                            {
+                                e.algo = hres.algo;
+                                e.ok = true;
+                            }
+                        }
+                        it = lt_cache_.emplace(key, e).first;
+                    }
+                    if (it->second.ok)
+                    {
+                        cublasStatus_t st = cublasLtMatmul(
+                            lt_handle_, it->second.desc, &alpha, cfp(A), it->second.A, cfp(B),
+                            it->second.B, &beta, fp(C), it->second.C, fp(C), it->second.C,
+                            &it->second.algo, lt_ws_, lt_ws_bytes_, stream_);
+                        if (st == CUBLAS_STATUS_SUCCESS) return;
+                    }
+                }
                 cublasStatus_t st;
                 if (tf32_)
                 {
@@ -1038,6 +1164,11 @@ namespace Tape
                        tensor_f &w, tensor_f &g, tensor_f &m, tensor_f &v,
                        float lr, float b1, float b2, float eps, float wd,
                        float bc1, float bc2, float gs);
+            template <typename TapeT>
+            void muon(TapeT &tp, const std::string &pname,
+                      tensor_f &w, tensor_f &g, tensor_f &mom,
+                      int rows, int cols, float lr, float wd, float momentum,
+                      int nesterov, int ns_steps, float lr_scale);
 
         private:
             struct FreeBlock
@@ -1140,6 +1271,11 @@ namespace Tape
             int major_ = 0, minor_ = 0;
             cudaStream_t stream_ = nullptr;
             cublasHandle_t blas_handle_ = nullptr;
+            cublasLtHandle_t lt_handle_ = nullptr;
+            cublasLtMatmulPreference_t lt_pref_ = nullptr;
+            void *lt_ws_ = nullptr;
+            size_t lt_ws_bytes_ = 0;
+            std::unordered_map<uint64_t, LtEntry> lt_cache_;
             std::unordered_map<std::string, DevEntry> devs_;
             std::unordered_map<std::string, AuxI64> idxs_;
             std::unordered_map<std::string, uint64_t> wver_;
@@ -1183,6 +1319,7 @@ namespace Tape
             std::lock_guard<std::mutex> lk(mu_);
             const bool bf16 = tp.bf16_autocast() && is_bf16_op(o);
             const std::string &okey = o.out_names[0];
+
 
             if (op_kind_id(o) == (uint16_t)OK::silu)
             {
@@ -1660,6 +1797,10 @@ namespace Tape
             }
             if (op_kind_id(o) == (uint16_t)OK::moa)
             {
+                // Sparse active-expert path needs host-side grouping and
+                // dynamic per-expert GEMM shapes, so disable CUDA graph
+                // capture/replay for this op.
+                graph_enabled_ = false;
                 auto st = std::any_cast<std::shared_ptr<moa::moa_state<float>>>(o.cache);
                 const moa::moa_cfg &cf = st->cfg;
                 const int N = cf.N, D = cf.D, E = cf.E, K = cf.K, H = cf.H;
@@ -1672,25 +1813,42 @@ namespace Tape
                                        (size_t)N * D * sizeof(float));
                 DevEntry &aux_out = slot(key(&tp, "t/", o.out_names[1]), sizeof(float));
                 const std::string pk = key(&tp, "moa/", o.name);
-                DevEntry &up_logits = slot(pk + "/up_logits", (size_t)N * E * sizeof(float));
-                DevEntry &dn_logits = slot(pk + "/dn_logits", (size_t)N * E * sizeof(float));
+                // Per-layer slots that must survive until backward: routing
+                // metadata, counts, softmax scores and the mixed up activation.
                 DevEntry &sc_up = slot(pk + "/sc_up", (size_t)N * E * sizeof(float));
                 DevEntry &sc_dn = slot(pk + "/sc_dn", (size_t)N * E * sizeof(float));
                 DevEntry &idx_up = slot(pk + "/idx_up", (size_t)N * K * sizeof(int));
                 DevEntry &idx_dn = slot(pk + "/idx_dn", (size_t)N * K * sizeof(int));
                 DevEntry &a_up = slot(pk + "/a_up", (size_t)N * K * sizeof(float));
                 DevEntry &a_dn = slot(pk + "/a_dn", (size_t)N * K * sizeof(float));
-                DevEntry &w_up = slot(pk + "/w_up", (size_t)N * K * sizeof(float));
-                DevEntry &w_dn = slot(pk + "/w_dn", (size_t)N * K * sizeof(float));
-                DevEntry &wmat_up = slot(pk + "/wmat_up", (size_t)N * E * sizeof(float));
-                DevEntry &wmat_dn = slot(pk + "/wmat_dn", (size_t)N * E * sizeof(float));
                 DevEntry &cnt_up = slot(pk + "/cnt_up", (size_t)E * sizeof(float));
                 DevEntry &cnt_dn = slot(pk + "/cnt_dn", (size_t)E * sizeof(float));
                 DevEntry &h = slot(pk + "/h", (size_t)N * H * sizeof(float));
-                DevEntry &gu = slot(pk + "/gu", (size_t)N * 2 * H * sizeof(float));
-                DevEntry &yv = slot(pk + "/y", (size_t)N * D * sizeof(float));
+                // Shared scratch reused across MoA ops (all ops run
+                // sequentially on the stream): cuts ~0.8 GB of per-layer slots.
+                const auto sk = [&](const char *nm) {
+                    return key(&tp, "moa_scratch/", nm);
+                };
+                DevEntry &up_logits = slot(sk("up_logits"), (size_t)N * E * sizeof(float));
+                DevEntry &dn_logits = slot(sk("dn_logits"), (size_t)N * E * sizeof(float));
+                DevEntry &w_up = slot(sk("w_up"), (size_t)N * K * sizeof(float));
+                DevEntry &w_dn = slot(sk("w_dn"), (size_t)N * K * sizeof(float));
+                DevEntry &wmat_up = slot(sk("wmat_up"), (size_t)N * E * sizeof(float));
+                DevEntry &wmat_dn = slot(sk("wmat_dn"), (size_t)N * E * sizeof(float));
+                DevEntry &gu = slot(sk("fwd_gu"), (size_t)N * 2 * H * sizeof(float));
+                DevEntry &yv = slot(sk("fwd_y"), (size_t)N * D * sizeof(float));
+                DevEntry &rows_up = slot(sk("up_rows"), (size_t)N * K * sizeof(int));
+                DevEntry &wts_up = slot(sk("up_wts"), (size_t)N * K * sizeof(float));
+                DevEntry &rows_dn = slot(sk("dn_rows"), (size_t)N * K * sizeof(int));
+                DevEntry &wts_dn = slot(sk("dn_wts"), (size_t)N * K * sizeof(float));
+                DevEntry &gather =
+                    slot(sk("fwd_gather"),
+                         (size_t)N * (size_t)std::max(H, D) * sizeof(float));
 
-                // stage 1: up router -> mixed SwiGLU activation
+                std::vector<int> h_idx((size_t)N * K);
+                std::vector<float> h_w((size_t)N * K);
+                // stage 1: up router -> mixed SwiGLU activation (only the K
+                // selected experts per token are computed)
                 gemm(1, 0, E, N, D, ip[1], D, ip[0], D, 0.f, up_logits.d, E);
                 check_launch(tape_launch_moa_logits_add(cfp(up_logits.d), cfp(ip[2]), nullptr,
                                                         fp(up_logits.d), N, E, stream_),
@@ -1700,14 +1858,44 @@ namespace Tape
                                                     fp(a_up.d), fp(w_up.d), fp(wmat_up.d),
                                                     fp(cnt_up.d), N, E, K, cf.eps, stream_),
                              "tape_moa_router(up)");
+                cudaMemcpyAsync(h_idx.data(), vp(idx_up.d), (size_t)N * K * sizeof(int),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaMemcpyAsync(h_w.data(), vp(w_up.d), (size_t)N * K * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                build_moa_groups(h_idx, h_w, N, E, K, st->up_off, st->up_rows, st->up_wts);
+                if (N * K > 0)
+                {
+                    cudaMemcpyAsync(vp(rows_up.d), st->up_rows.data(),
+                                    (size_t)N * K * sizeof(int), cudaMemcpyHostToDevice,
+                                    stream_);
+                    cudaMemcpyAsync(vp(wts_up.d), st->up_wts.data(),
+                                    (size_t)N * K * sizeof(float), cudaMemcpyHostToDevice,
+                                    stream_);
+                }
+                rows_up.dev = true;
+                rows_up.host = false;
+                wts_up.dev = true;
+                wts_up.host = false;
                 zero_dev(h.d, (size_t)N * H);
                 for (int e = 0; e < E; ++e)
                 {
-                    gemm(1, 0, 2 * H, N, D, ip[(size_t)(5 + 2 * e)], D, ip[0], D, 0.f, gu.d, 2 * H);
-                    check_launch(tape_launch_moa_swiglu_acc(cfp(gu.d), cfp(wmat_up.d), E, e,
-                                                            fp(h.d), N, H, stream_),
-                                 "tape_moa_swiglu_acc");
+                    const int off = st->up_off[(size_t)e];
+                    const int M = st->up_off[(size_t)e + 1] - off;
+                    if (M <= 0) continue;
+                    const CUdeviceptr d_rows = rows_up.d + (size_t)off * sizeof(int);
+                    const CUdeviceptr d_wts = wts_up.d + (size_t)off * sizeof(float);
+                    check_launch(tape_launch_moa_gather_rows(cfp(ip[0]), i32v(d_rows), fp(gather.d),
+                                                             M, D, stream_),
+                                 "tape_moa_gather_rows(up)");
+                    gemm(1, 0, 2 * H, M, D, ip[(size_t)(5 + 2 * e)], D, gather.d, D, 0.f, gu.d,
+                         2 * H);
+                    check_launch(tape_launch_moa_sparse_swiglu_acc(cfp(gu.d), i32v(d_rows),
+                                                                   cfp(d_wts), fp(h.d), M, H,
+                                                                   stream_),
+                                 "tape_moa_sparse_swiglu_acc");
                 }
+
                 // stage 2: down router (residual on up logits) -> delta
                 gemm(1, 0, E, N, H, ip[3], H, h.d, H, 0.f, dn_logits.d, E);
                 check_launch(tape_launch_moa_logits_add(cfp(dn_logits.d), cfp(ip[4]),
@@ -1719,13 +1907,40 @@ namespace Tape
                                                     fp(a_dn.d), fp(w_dn.d), fp(wmat_dn.d),
                                                     fp(cnt_dn.d), N, E, K, cf.eps, stream_),
                              "tape_moa_router(down)");
+                cudaMemcpyAsync(h_idx.data(), vp(idx_dn.d), (size_t)N * K * sizeof(int),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaMemcpyAsync(h_w.data(), vp(w_dn.d), (size_t)N * K * sizeof(float),
+                                cudaMemcpyDeviceToHost, stream_);
+                cudaStreamSynchronize(stream_);
+                build_moa_groups(h_idx, h_w, N, E, K, st->dn_off, st->dn_rows, st->dn_wts);
+                if (N * K > 0)
+                {
+                    cudaMemcpyAsync(vp(rows_dn.d), st->dn_rows.data(),
+                                    (size_t)N * K * sizeof(int), cudaMemcpyHostToDevice,
+                                    stream_);
+                    cudaMemcpyAsync(vp(wts_dn.d), st->dn_wts.data(),
+                                    (size_t)N * K * sizeof(float), cudaMemcpyHostToDevice,
+                                    stream_);
+                }
+                rows_dn.dev = true;
+                rows_dn.host = false;
+                wts_dn.dev = true;
+                wts_dn.host = false;
                 zero_dev(delta.d, (size_t)N * D);
                 for (int e = 0; e < E; ++e)
                 {
-                    gemm(1, 0, D, N, H, ip[(size_t)(6 + 2 * e)], H, h.d, H, 0.f, yv.d, D);
-                    check_launch(tape_launch_moa_accum_rowscale(cfp(yv.d), cfp(wmat_dn.d), E, e,
-                                                                fp(delta.d), N, D, stream_),
-                                 "tape_moa_accum_rowscale");
+                    const int off = st->dn_off[(size_t)e];
+                    const int M = st->dn_off[(size_t)e + 1] - off;
+                    if (M <= 0) continue;
+                    const CUdeviceptr d_rows = rows_dn.d + (size_t)off * sizeof(int);
+                    const CUdeviceptr d_wts = wts_dn.d + (size_t)off * sizeof(float);
+                    check_launch(tape_launch_moa_gather_rows(cfp(h.d), i32v(d_rows), fp(gather.d),
+                                                             M, H, stream_),
+                                 "tape_moa_gather_rows(down)");
+                    gemm(1, 0, D, M, H, ip[(size_t)(6 + 2 * e)], H, gather.d, H, 0.f, yv.d, D);
+                    check_launch(tape_launch_moa_sparse_acc(cfp(yv.d), i32v(d_rows), cfp(d_wts),
+                                                            fp(delta.d), M, D, stream_),
+                                 "tape_moa_sparse_acc");
                 }
                 check_launch(tape_launch_moa_aux_fw(cfp(sc_up.d), cfp(sc_dn.d), cfp(cnt_up.d),
                                                     cfp(cnt_dn.d), fp(aux_out.d), N, E, K, cf.coef,
@@ -2328,22 +2543,57 @@ namespace Tape
                 DevEntry &idx_dn = slot(pk + "/idx_dn", (size_t)N * K * sizeof(int));
                 DevEntry &a_up = slot(pk + "/a_up", (size_t)N * K * sizeof(float));
                 DevEntry &a_dn = slot(pk + "/a_dn", (size_t)N * K * sizeof(float));
-                DevEntry &wmat_up = slot(pk + "/wmat_up", (size_t)N * E * sizeof(float));
-                DevEntry &wmat_dn = slot(pk + "/wmat_dn", (size_t)N * E * sizeof(float));
                 DevEntry &cnt_up = slot(pk + "/cnt_up", (size_t)E * sizeof(float));
                 DevEntry &cnt_dn = slot(pk + "/cnt_dn", (size_t)E * sizeof(float));
                 DevEntry &h = slot(pk + "/h", (size_t)N * H * sizeof(float));
-                DevEntry &dh = slot(pk + "/bwd_dh", (size_t)N * H * sizeof(float));
-                DevEntry &yv = slot(pk + "/bwd_y", (size_t)N * D * sizeof(float));
-                DevEntry &gs = slot(pk + "/bwd_gs", (size_t)N * D * sizeof(float));
-                DevEntry &gu = slot(pk + "/bwd_gu", (size_t)N * 2 * H * sizeof(float));
-                DevEntry &dgu = slot(pk + "/bwd_dgu", (size_t)N * 2 * H * sizeof(float));
-                DevEntry &dl_up = slot(pk + "/bwd_dl_up", (size_t)N * E * sizeof(float));
-                DevEntry &dl_dn = slot(pk + "/bwd_dl_dn", (size_t)N * E * sizeof(float));
-                DevEntry &ds_up = slot(pk + "/bwd_ds_up", (size_t)N * E * sizeof(float));
-                DevEntry &ds_dn = slot(pk + "/bwd_ds_dn", (size_t)N * E * sizeof(float));
-                DevEntry &dwr_up = slot(pk + "/bwd_dwr_up", (size_t)N * E * sizeof(float));
-                DevEntry &dwr_dn = slot(pk + "/bwd_dwr_dn", (size_t)N * E * sizeof(float));
+                const auto sk = [&](const char *nm) {
+                    return key(&tp, "moa_scratch/", nm);
+                };
+                DevEntry &rows_up = slot(sk("up_rows"), (size_t)N * K * sizeof(int));
+                DevEntry &wts_up = slot(sk("up_wts"), (size_t)N * K * sizeof(float));
+                DevEntry &rows_dn = slot(sk("dn_rows"), (size_t)N * K * sizeof(int));
+                DevEntry &wts_dn = slot(sk("dn_wts"), (size_t)N * K * sizeof(float));
+                DevEntry &dh = slot(sk("bwd_dh"), (size_t)N * H * sizeof(float));
+                DevEntry &gs = slot(sk("bwd_gs"), (size_t)N * D * sizeof(float));
+                DevEntry &gu = slot(sk("bwd_gu"), (size_t)N * 2 * H * sizeof(float));
+                DevEntry &dgu = slot(sk("bwd_dgu"), (size_t)N * 2 * H * sizeof(float));
+                DevEntry &dl_up = slot(sk("bwd_dl_up"), (size_t)N * E * sizeof(float));
+                DevEntry &dl_dn = slot(sk("bwd_dl_dn"), (size_t)N * E * sizeof(float));
+                DevEntry &ds_up = slot(sk("bwd_ds_up"), (size_t)N * E * sizeof(float));
+                DevEntry &ds_dn = slot(sk("bwd_ds_dn"), (size_t)N * E * sizeof(float));
+                DevEntry &dwr_up = slot(sk("bwd_dwr_up"), (size_t)N * E * sizeof(float));
+                DevEntry &dwr_dn = slot(sk("bwd_dwr_dn"), (size_t)N * E * sizeof(float));
+                DevEntry &gather = slot(sk("bwd_gather"),
+                                        (size_t)N * (size_t)std::max(H, D) * sizeof(float));
+                DevEntry &dhg = slot(sk("bwd_dhg"), (size_t)N * H * sizeof(float));
+                DevEntry &dxg = slot(sk("bwd_dxg"), (size_t)N * D * sizeof(float));
+
+                if (!st->up_rows.empty())
+                {
+                    cudaMemcpyAsync(vp(rows_up.d), st->up_rows.data(),
+                                    st->up_rows.size() * sizeof(int), cudaMemcpyHostToDevice,
+                                    stream_);
+                    cudaMemcpyAsync(vp(wts_up.d), st->up_wts.data(),
+                                    st->up_wts.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                    stream_);
+                }
+                if (!st->dn_rows.empty())
+                {
+                    cudaMemcpyAsync(vp(rows_dn.d), st->dn_rows.data(),
+                                    st->dn_rows.size() * sizeof(int), cudaMemcpyHostToDevice,
+                                    stream_);
+                    cudaMemcpyAsync(vp(wts_dn.d), st->dn_wts.data(),
+                                    st->dn_wts.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                    stream_);
+                }
+                rows_up.dev = true;
+                rows_up.host = false;
+                wts_up.dev = true;
+                wts_up.host = false;
+                rows_dn.dev = true;
+                rows_dn.host = false;
+                wts_dn.dev = true;
+                wts_dn.host = false;
 
                 std::vector<CUdeviceptr> gp(o.in.size(), 0);
                 for (size_t i = 0; i < o.in.size(); ++i)
@@ -2354,24 +2604,37 @@ namespace Tape
                 zero_dev(dh.d, (size_t)N * H);
                 zero_dev(dl_up.d, (size_t)N * E);
                 zero_dev(dl_dn.d, (size_t)N * E);
+                zero_dev(dwr_up.d, (size_t)N * E);
+                zero_dev(dwr_dn.d, (size_t)N * E);
                 const float aux_scale = bc ? bc->aux_scale : 1.f;
                 check_launch(tape_launch_moa_aux_grad(cfp(gaux), cfp(cnt_up.d), cfp(cnt_dn.d),
                                                       fp(ds_up.d), fp(ds_dn.d), N, E, K, cf.coef,
                                                       aux_scale, stream_),
                              "tape_moa_aux_grad");
-                // delta path: experts down projection
+
+                // delta path: sparse down experts (selected tokens only)
                 for (int e = 0; e < E; ++e)
                 {
-                    gemm(1, 0, D, N, H, ip[(size_t)(6 + 2 * e)], H, h.d, H, 0.f, yv.d, D);
-                    check_launch(tape_launch_moa_dot_rows(cfp(G), cfp(yv.d), fp(dwr_dn.d), E, e,
-                                                          N, D, stream_),
-                                 "tape_moa_dot_rows");
-                    check_launch(tape_launch_moa_gs(cfp(G), cfp(wmat_dn.d), E, e, fp(gs.d), N, D,
-                                                    stream_),
-                                 "tape_moa_gs");
+                    const int off = st->dn_off[(size_t)e];
+                    const int M = st->dn_off[(size_t)e + 1] - off;
+                    if (M <= 0) continue;
+                    const CUdeviceptr d_rows = rows_dn.d + (size_t)off * sizeof(int);
+                    const CUdeviceptr d_wts = wts_dn.d + (size_t)off * sizeof(float);
+                    check_launch(tape_launch_moa_gather_rows(cfp(h.d), i32v(d_rows), fp(gather.d),
+                                                             M, H, stream_),
+                                 "tape_moa_gather_rows(down-bwd)");
+                    check_launch(tape_launch_moa_gather_rows_scale(cfp(G), i32v(d_rows),
+                                                                    cfp(d_wts), fp(gs.d), M, D,
+                                                                    stream_),
+                                 "tape_moa_gather_rows_scale");
                     if (gp[(size_t)(6 + 2 * e)])
-                        gemm(0, 1, H, D, N, h.d, H, gs.d, D, 1.f, gp[(size_t)(6 + 2 * e)], H);
-                    gemm(0, 0, H, N, D, ip[(size_t)(6 + 2 * e)], H, gs.d, D, 1.f, dh.d, H);
+                        gemm(0, 1, H, D, M, gather.d, H, gs.d, D, 1.f,
+                             gp[(size_t)(6 + 2 * e)], H);
+                    gemm(0, 0, H, M, D, ip[(size_t)(6 + 2 * e)], H, gs.d, D, 0.f, dhg.d, H);
+                    check_launch(tape_launch_moa_scatter_add_dot(
+                                     cfp(dhg.d), i32v(d_rows), cfp(gather.d), cfp(d_wts),
+                                     fp(dh.d), fp(dwr_dn.d), E, e, M, H, stream_),
+                                 "tape_moa_scatter_add_dot");
                 }
                 check_launch(tape_launch_moa_topk_adj(fp(ds_dn.d), cfp(a_dn.d), cfp(dwr_dn.d),
                                                       reinterpret_cast<const int *>(fp(idx_dn.d)),
@@ -2387,20 +2650,35 @@ namespace Tape
                 gemm(0, 0, H, N, E, ip[3], H, dl_dn.d, E, 1.f, dh.d, H);
                 cudaMemcpyAsync(vp(dl_up.d), vp(dl_dn.d), (size_t)N * E * sizeof(float),
                                 cudaMemcpyDeviceToDevice, stream_);
-                // up experts + SwiGLU
+
+                // up experts + SwiGLU (selected tokens only)
                 for (int e = 0; e < E; ++e)
                 {
-                    gemm(1, 0, 2 * H, N, D, ip[(size_t)(5 + 2 * e)], D, ip[0], D, 0.f, gu.d,
+                    const int off = st->up_off[(size_t)e];
+                    const int M = st->up_off[(size_t)e + 1] - off;
+                    if (M <= 0) continue;
+                    const CUdeviceptr d_rows = rows_up.d + (size_t)off * sizeof(int);
+                    const CUdeviceptr d_wts = wts_up.d + (size_t)off * sizeof(float);
+                    check_launch(tape_launch_moa_gather_rows(cfp(ip[0]), i32v(d_rows),
+                                                             fp(gather.d), M, D, stream_),
+                                 "tape_moa_gather_rows(up-bwd)");
+                    gemm(1, 0, 2 * H, M, D, ip[(size_t)(5 + 2 * e)], D, gather.d, D, 0.f, gu.d,
                          2 * H);
-                    check_launch(tape_launch_moa_swiglu_bw(cfp(gu.d), cfp(dh.d), cfp(wmat_up.d), E,
-                                                           e, fp(dgu.d), fp(dwr_up.d), N, H,
-                                                           stream_),
-                                 "tape_moa_swiglu_bw");
+                    check_launch(tape_launch_moa_sparse_swiglu_bw(
+                                     cfp(gu.d), cfp(dh.d), i32v(d_rows), cfp(d_wts), fp(dgu.d),
+                                     fp(dwr_up.d), E, e, M, H, stream_),
+                                 "tape_moa_sparse_swiglu_bw");
                     if (gp[(size_t)(5 + 2 * e)])
-                        gemm(0, 1, D, 2 * H, N, ip[0], D, dgu.d, 2 * H, 1.f,
+                        gemm(0, 1, D, 2 * H, M, gather.d, D, dgu.d, 2 * H, 1.f,
                              gp[(size_t)(5 + 2 * e)], D);
-                    if (gp[0]) gemm(0, 0, D, N, 2 * H, ip[(size_t)(5 + 2 * e)], D, dgu.d, 2 * H,
-                                    1.f, gp[0], D);
+                    if (gp[0])
+                    {
+                        gemm(0, 0, D, M, 2 * H, ip[(size_t)(5 + 2 * e)], D, dgu.d, 2 * H, 0.f,
+                             dxg.d, D);
+                        check_launch(tape_launch_moa_scatter_add(cfp(dxg.d), i32v(d_rows),
+                                                                 fp(gp[0]), M, D, stream_),
+                                     "tape_moa_scatter_add(dx)");
+                    }
                 }
                 check_launch(tape_launch_moa_topk_adj(fp(ds_up.d), cfp(a_up.d), cfp(dwr_up.d),
                                                       reinterpret_cast<const int *>(fp(idx_up.d)),
@@ -2444,6 +2722,91 @@ namespace Tape
             ew.host = false;
             em.host = false;
             ev.host = false;
+            wver_.erase(key(&tp, "w/", pname));
+        }
+
+        template <typename TapeT>
+        inline void Backend::muon(TapeT &tp, const std::string &pname,
+                                  tensor_f &w, tensor_f &g, tensor_f &mom,
+                                  int rows, int cols, float lr, float wd, float momentum,
+                                  int nesterov, int ns_steps, float lr_scale)
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!ok_) return;
+            const size_t n = (size_t)rows * (size_t)cols;
+            if (!n || w.size() != n || g.size() != n) return;
+            CUdeviceptr dw = upload(key(&tp, "t/", pname), w);
+            CUdeviceptr dg = upload(key(&tp, "g/", pname), g);
+            DevEntry &em = slot(key(&tp, "m/", pname), n * sizeof(float), true);
+            if (!em.dev)
+            {
+                zero_dev(em.d, n);
+                em.dev = true;
+            }
+            CUdeviceptr dm = em.d;
+            check_launch(tape_launch_muon_buf(fp(dm), cfp(dg), (long long)n, momentum, stream_),
+                         "tape_muon_buf");
+
+            const bool tr = rows > cols;
+            const int M = tr ? cols : rows;
+            const int N = tr ? rows : cols;
+            const size_t mn = (size_t)M * (size_t)N;
+            const size_t mm = (size_t)M * (size_t)M;
+            const size_t xb = mn * sizeof(float), ab = mm * sizeof(float);
+            CUdeviceptr dX = alloc_raw(xb), dY = alloc_raw(xb);
+            CUdeviceptr dA = alloc_raw(ab), dB = alloc_raw(ab);
+            CUdeviceptr dSS = alloc_raw(sizeof(double));
+
+            check_launch(tape_launch_muon_nesterov(cfp(dm), cfp(dg), fp(dX), rows, cols,
+                                                   tr ? 1 : 0, momentum, nesterov ? 1 : 0,
+                                                   stream_),
+                         "tape_muon_nesterov");
+            cudaMemsetAsync(vp(dSS), 0, sizeof(double), stream_);
+            check_launch(tape_launch_sum_sq(cfp(dX), (long long)mn,
+                                            reinterpret_cast<double *>(vp(dSS)), stream_),
+                         "tape_sum_sq");
+            double ss = 0.0;
+            cudaMemcpyAsync(&ss, vp(dSS), sizeof(double), cudaMemcpyDeviceToHost, stream_);
+            cudaStreamSynchronize(stream_);
+            const float inv = 1.f / (std::sqrt((float)ss) + 1e-7f);
+            check_launch(tape_launch_muon_scale(fp(dX), (long long)mn, inv, stream_),
+                         "tape_muon_scale");
+
+            const float na = 3.4445f, nb = -4.7750f, nc = 2.0315f;
+            for (int it = 0; it < ns_steps; ++it)
+            {
+                // A = X @ X^T (row-major M x M, symmetric)
+                gemm(1, 0, M, M, N, dX, N, dX, N, 0.f, dA, M);
+                // B = A @ A
+                gemm(0, 0, M, M, M, dA, M, dA, M, 0.f, dB, M);
+                check_launch(tape_launch_muon_bcomb(fp(dB), cfp(dA), (long long)mm, nb, nc,
+                                                    stream_),
+                             "tape_muon_bcomb");
+                // Y = B @ X
+                gemm(0, 0, N, M, M, dX, N, dB, M, 0.f, dY, N);
+                check_launch(tape_launch_muon_axpby(fp(dX), cfp(dY), (long long)mn, na, stream_),
+                             "tape_muon_axpby");
+            }
+
+            const float decay = 1.f - lr * wd;
+            const float adj_lr = lr * lr_scale * std::sqrt((float)std::max(rows, cols));
+            check_launch(tape_launch_muon_apply(fp(dw), cfp(dX), rows, cols, tr ? 1 : 0,
+                                                decay, adj_lr, stream_),
+                         "tape_muon_apply");
+
+            free_raw(dX, xb);
+            free_raw(dY, xb);
+            free_raw(dA, ab);
+            free_raw(dB, ab);
+            free_raw(dSS, sizeof(double));
+
+            DevEntry &ew = slot(key(&tp, "t/", pname), n * sizeof(float), true);
+            ew.dev = true;
+            ew.host = false;
+            ew.rounded = false;
+            em.dev = true;
+            em.host = false;
+            em.rounded = false;
             wver_.erase(key(&tp, "w/", pname));
         }
 

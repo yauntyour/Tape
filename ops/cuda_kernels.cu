@@ -348,6 +348,89 @@ extern "C" __global__ void tape_adamw(float *w, const float *g, float *m, float 
     TAPE_PDL_TRIGGER();
 }
 
+// ---- Muon (momentum + Newton-Schulz orthogonalization) -------------------
+extern "C" __global__ void tape_muon_buf(float *buf, const float *g, long long n, float mu)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) buf[i] = mu * buf[i] + g[i];
+    TAPE_PDL_TRIGGER();
+}
+
+// Nesterov momentum into the work matrix X (row-major [M,N]).  When the
+// original matrix is transposed (rows > cols) the value is stored transposed
+// so that the Newton-Schulz iterations operate on the smaller square edge.
+extern "C" __global__ void tape_muon_nesterov(const float *buf, const float *g, float *X,
+                                              long long R, long long C, int transposed,
+                                              float mu, int nesterov)
+{
+    TAPE_PDL_SYNC();
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n = R * C;
+    if (idx < n)
+    {
+        float v = nesterov ? (g[idx] + mu * buf[idx]) : buf[idx];
+        long long pos = idx;
+        if (transposed)
+        {
+            long long r = idx / C;
+            long long c = idx - r * C;
+            pos = c * R + r;
+        }
+        X[pos] = v;
+    }
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_muon_scale(float *x, long long n, float s)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= s;
+    TAPE_PDL_TRIGGER();
+}
+
+// B = b*A + c*B  (B initially holds A@A in the NS step).
+extern "C" __global__ void tape_muon_bcomb(float *B, const float *A, long long n, float b,
+                                           float c)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) B[i] = b * A[i] + c * B[i];
+    TAPE_PDL_TRIGGER();
+}
+
+// X = a*X + Y
+extern "C" __global__ void tape_muon_axpby(float *X, const float *Y, long long n, float a)
+{
+    TAPE_PDL_SYNC();
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) X[i] = a * X[i] + Y[i];
+    TAPE_PDL_TRIGGER();
+}
+
+// w = w*(decay) - lr_adj * U, where U is stored in the (possibly transposed)
+// work matrix X.
+extern "C" __global__ void tape_muon_apply(float *w, const float *X, long long R, long long C,
+                                           int transposed, float decay, float lr_adj)
+{
+    TAPE_PDL_SYNC();
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long n = R * C;
+    if (idx < n)
+    {
+        long long pos = idx;
+        if (transposed)
+        {
+            long long r = idx / C;
+            long long c = idx - r * C;
+            pos = c * R + r;
+        }
+        w[idx] = w[idx] * decay - lr_adj * X[pos];
+    }
+    TAPE_PDL_TRIGGER();
+}
+
 // ---- linear (streaming) cross-entropy -------------------------------------
 // One block per row: fold a vocabulary tile into the running (max, sumexp) and
 // remember the target logit when it lands in this tile.  Seeding max=0 / sum=0
@@ -572,6 +655,58 @@ extern "C" int tape_launch_adamw(float *w, const float *g, float *m, float *v, l
 {
     if (n > 0)
         TAPE_PDL_LAUNCH(tape_adamw, TAPE_BLOCKS(n), 256, 0, s, w, g, m, v, n, lr, b1, b2, eps, wd, bc1, bc2, gs);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_muon_buf(float *buf, const float *g, long long n, float mu,
+                                    cudaStream_t s)
+{
+    if (n > 0)
+        TAPE_PDL_LAUNCH(tape_muon_buf, TAPE_BLOCKS(n), 256, 0, s, buf, g, n, mu);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_muon_nesterov(const float *buf, const float *g, float *X,
+                                         long long R, long long C, int transposed, float mu,
+                                         int nesterov, cudaStream_t s)
+{
+    long long n = R * C;
+    if (n > 0)
+        TAPE_PDL_LAUNCH(tape_muon_nesterov, TAPE_BLOCKS(n), 256, 0, s, buf, g, X, R, C,
+                        transposed, mu, nesterov);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_muon_scale(float *x, long long n, float s, cudaStream_t st)
+{
+    if (n > 0)
+        TAPE_PDL_LAUNCH(tape_muon_scale, TAPE_BLOCKS(n), 256, 0, st, x, n, s);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_muon_bcomb(float *B, const float *A, long long n, float b, float c,
+                                      cudaStream_t s)
+{
+    if (n > 0)
+        TAPE_PDL_LAUNCH(tape_muon_bcomb, TAPE_BLOCKS(n), 256, 0, s, B, A, n, b, c);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_muon_axpby(float *X, const float *Y, long long n, float a,
+                                      cudaStream_t s)
+{
+    if (n > 0)
+        TAPE_PDL_LAUNCH(tape_muon_axpby, TAPE_BLOCKS(n), 256, 0, s, X, Y, n, a);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_muon_apply(float *w, const float *X, long long R, long long C,
+                                      int transposed, float decay, float lr_adj, cudaStream_t s)
+{
+    long long n = R * C;
+    if (n > 0)
+        TAPE_PDL_LAUNCH(tape_muon_apply, TAPE_BLOCKS(n), 256, 0, s, w, X, R, C, transposed,
+                        decay, lr_adj);
     TAPE_LAUNCH_END();
 }
 

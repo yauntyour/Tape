@@ -54,6 +54,10 @@ namespace Tape
             std::vector<float> up_scores, down_scores; // [N*E]
             std::vector<int32_t> up_cnt, down_cnt;  // [E] assignment counts
             tensor_t<T> h;                          // [N, H] mixed up-activation
+            // Sparse CUDA execution metadata (host side, built after the
+            // routers run): token groups per expert for up/down stages.
+            std::vector<int> up_off, up_rows, dn_off, dn_rows;
+            std::vector<float> up_wts, dn_wts;
         };
 
         // Stable descending top-k (ties -> lower expert id first).

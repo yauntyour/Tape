@@ -55,6 +55,17 @@ extern "C"
                           float b1, float b2, float eps, float wd, float bc1, float bc2,
                           float gs, cudaStream_t s);
 
+    int tape_launch_muon_buf(float *buf, const float *g, long long n, float mu, cudaStream_t s);
+    int tape_launch_muon_nesterov(const float *buf, const float *g, float *X, long long R,
+                                  long long C, int transposed, float mu, int nesterov,
+                                  cudaStream_t s);
+    int tape_launch_muon_scale(float *x, long long n, float s, cudaStream_t st);
+    int tape_launch_muon_bcomb(float *B, const float *A, long long n, float b, float c,
+                               cudaStream_t s);
+    int tape_launch_muon_axpby(float *X, const float *Y, long long n, float a, cudaStream_t s);
+    int tape_launch_muon_apply(float *w, const float *X, long long R, long long C,
+                               int transposed, float decay, float lr_adj, cudaStream_t s);
+
     int tape_launch_lce_reduce(const float *tile, const long long *tgt, float *mx, float *sum,
                                float *tl, int N, int C, int v0, cudaStream_t s);
     int tape_launch_lce_prob(float *tile, const float *lse, const long long *tgt,

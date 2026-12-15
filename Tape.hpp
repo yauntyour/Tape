@@ -1744,10 +1744,12 @@ namespace Tape
                         const size_t n = p.master.size();
                         if (!n) continue;
                         const size_t bytes = n * sizeof(T);
+                        const bool muon_param = uses_muon(name, p.master.shape());
                         cb.upload_persistent(cuda_be::Backend::key(&tape_, "t/", name), p.master);
                         cb.reserve_persistent(cuda_be::Backend::key(&tape_, "g/", name), bytes);
                         cb.reserve_persistent(cuda_be::Backend::key(&tape_, "m/", name), bytes);
-                        cb.reserve_persistent(cuda_be::Backend::key(&tape_, "v/", name), bytes);
+                        if (!muon_param)
+                            cb.reserve_persistent(cuda_be::Backend::key(&tape_, "v/", name), bytes);
                     }
                 }
             }
@@ -1807,6 +1809,8 @@ namespace Tape
                         it->second(*this, lr);
                     else if (algo == "adamw")
                         step_adamw(lr);
+                    else if (algo == "muon")
+                        step_muon(lr);
                     else if (algo == "sgd")
                         step_sgd(lr);
                     else
@@ -1817,6 +1821,24 @@ namespace Tape
             }
 
             uint64_t steps() const { return t_; }
+            void set_steps(uint64_t s) { t_ = s; }
+
+            // Muon applies to matrix-shaped parameters (>=2D by default; the
+            // optional "hidden" scope mirrors Moonlight's exclusion of
+            // embedding/lm_head, "all" also folds 1D vectors into 1xN matrices).
+            bool uses_muon(const std::string &name, const std::vector<size_t> &shape) const
+            {
+                if (get<std::string>("algo", std::string("adamw")) != "muon") return false;
+                const std::string scope = get<std::string>("muon_scope", std::string("all2d"));
+                if (scope == "all") return !shape.empty();
+                if (scope == "hidden")
+                {
+                    if (shape.size() < 2) return false;
+                    if (name == "embedding.weight" || name == "lm_head.weight") return false;
+                    return true;
+                }
+                return shape.size() >= 2;
+            }
 
             size_t num_params() const
             {
@@ -1920,6 +1942,205 @@ namespace Tape
                     }
                 }
             }
+            // Muon: MomentUm Orthogonalized by Newton-Schulz (Moonlight/Kimi
+            // toy_train.py).  Matrix parameters use Nesterov momentum followed
+            // by a quintic Newton-Schulz iteration; the update has unit spectral
+            // norm and is scaled by `lr * lr_scale * sqrt(max(rows, cols))` so
+            // the per-element RMS matches across shapes.  Non-matrix parameters
+            // (and embedding/lm_head when muon_scope="hidden") use AdamW.
+            void step_muon(float lr)
+            {
+                const float b1 = get<float>("beta1", 0.9f);
+                const float b2 = get<float>("beta2", 0.999f);
+                const float eps = get<float>("eps", 1e-8f);
+                const float wd = get<float>("wd", 0.f);
+                const float momentum = get<float>("momentum", 0.95f);
+                const bool nesterov = get<bool>("nesterov", true);
+                const int ns_steps = std::max(1, get<int>("ns_steps", 5));
+                const float lr_scale = get<float>("lr_scale", 0.2f);
+                float gscale = 1.f;
+                if (get<float>("clip", 0.f) > 0.f)
+                {
+                    if constexpr (std::is_same_v<T, float>)
+                    {
+                        if (tape_.cuda_ready())
+                            for (auto &[name, p] : params_)
+                                if (p.trainable) cuda_be::backend().download_grad(tape_, name);
+                    }
+                    gscale = clip_scale();
+                }
+                const float bc1 = 1.f - std::pow(b1, (float)(t_ + 1));
+                const float bc2 = 1.f - std::pow(b2, (float)(t_ + 1));
+
+                auto dims_of = [](const Param &p, int &rows, int &cols) {
+                    const auto &sh = p.master.shape();
+                    const size_t numel = p.master.size();
+                    if (sh.empty() || numel == 0) return false;
+                    rows = (int)sh[0];
+                    if (rows <= 0) return false;
+                    cols = (int)(numel / (size_t)rows);
+                    return cols > 0;
+                };
+
+                if constexpr (std::is_same_v<T, float>)
+                {
+                    if (tape_.cuda_ready())
+                    {
+                        auto &cb = cuda_be::backend();
+                        for (auto &[name, p] : params_)
+                        {
+                            if (!p.trainable) continue;
+                            auto git = tape_.grads.find(name);
+                            if (git == tape_.grads.end()) continue;
+                            if (git->second.size() != p.master.size()) continue;
+                            int rows = 0, cols = 0;
+                            if (uses_muon(name, p.master.shape()) && dims_of(p, rows, cols))
+                                cb.muon(tape_, name, p.master, git->second, p.m, rows, cols,
+                                        lr, wd, momentum, nesterov ? 1 : 0, ns_steps, lr_scale);
+                            else
+                                cb.adamw(tape_, name, p.master, git->second, p.m, p.v,
+                                         lr, b1, b2, eps, wd, bc1, bc2, gscale);
+                        }
+                        return;
+                    }
+                }
+
+                for (auto &[name, p] : params_)
+                {
+                    if (!p.trainable) continue;
+                    auto git = tape_.grads.find(name);
+                    if (git == tape_.grads.end()) continue;
+                    tensor_t &g = git->second;
+                    if (g.size() != p.master.size()) continue;
+                    int rows = 0, cols = 0;
+                    const bool muon_param = uses_muon(name, p.master.shape()) &&
+                                            dims_of(p, rows, cols);
+                    if (!muon_param)
+                    {
+                        if (p.m.size() == 0)
+                        {
+                            p.m = tensor_t(p.master.shape());
+                            p.v = tensor_t(p.master.shape());
+                            zero_(p.m);
+                            zero_(p.v);
+                        }
+                        T *w = p.master.raw_data();
+                        T *m = p.m.raw_data();
+                        T *v = p.v.raw_data();
+                        const T *gp = g.raw_data();
+                        const size_t nn = g.size();
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                        for (long long i = 0; i < (long long)nn; ++i)
+                        {
+                            const float gi = num(gp[i]) * gscale;
+                            m[i] = from_num<T>(b1 * num(m[i]) + (1.f - b1) * gi);
+                            v[i] = from_num<T>(b2 * num(v[i]) + (1.f - b2) * gi * gi);
+                            const float mh = num(m[i]) / bc1;
+                            const float vh = num(v[i]) / bc2;
+                            w[i] = from_num<T>(num(w[i]) -
+                                               lr * (mh / (sqrtf(vh) + eps) + wd * num(w[i])));
+                        }
+                        continue;
+                    }
+
+                    // ---- CPU Muon update ----
+                    const size_t nn = g.size();
+                    if (p.m.size() != nn)
+                    {
+                        p.m = tensor_t(p.master.shape());
+                        zero_(p.m);
+                    }
+                    float *w = p.master.raw_data();
+                    float *buf = p.m.raw_data();
+                    const float *gp = g.raw_data();
+                    const long long R = rows, C = cols;
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                    for (long long i = 0; i < (long long)nn; ++i)
+                        buf[i] = momentum * buf[i] + gp[i];
+
+                    const bool tr = rows > cols;
+                    const int M = tr ? cols : rows;
+                    const int N = tr ? rows : cols;
+                    const size_t mn = (size_t)M * (size_t)N;
+                    const size_t mm = (size_t)M * (size_t)M;
+                    std::vector<float> X(mn), Y(mn), A(mm), B(mm);
+                    for (long long i = 0; i < (long long)nn; ++i)
+                    {
+                        const float u = nesterov ? gp[i] + momentum * buf[i] : buf[i];
+                        long long pos = i;
+                        if (tr)
+                        {
+                            const long long r = i / C, c = i - r * C;
+                            pos = c * R + r;
+                        }
+                        X[(size_t)pos] = u;
+                    }
+                    double ss = 0.0;
+                    for (size_t i = 0; i < mn; ++i) ss += (double)X[i] * (double)X[i];
+                    const float inv = 1.f / (std::sqrt((float)ss) + 1e-7f);
+                    for (size_t i = 0; i < mn; ++i) X[i] *= inv;
+
+                    const float na = 3.4445f, nb = -4.7750f, nc = 2.0315f;
+                    for (int it = 0; it < ns_steps; ++it)
+                    {
+                        // A = X @ X^T  [M, M]
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                        for (int i = 0; i < M; ++i)
+                        {
+                            const float *xi = X.data() + (size_t)i * N;
+                            for (int j = 0; j < M; ++j)
+                            {
+                                const float *xj = X.data() + (size_t)j * N;
+                                double s = 0.0;
+                                for (int t = 0; t < N; ++t) s += (double)xi[t] * xj[t];
+                                A[(size_t)i * M + j] = (float)s;
+                            }
+                        }
+                        // B = A @ A  [M, M]
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                        for (int i = 0; i < M; ++i)
+                        {
+                            const float *ai = A.data() + (size_t)i * M;
+                            for (int j = 0; j < M; ++j)
+                            {
+                                double s = 0.0;
+                                for (int t = 0; t < M; ++t)
+                                    s += (double)ai[t] * A[(size_t)t * M + j];
+                                B[(size_t)i * M + j] =
+                                    nb * A[(size_t)i * M + j] + nc * (float)s;
+                            }
+                        }
+                        // Y = B @ X  [M, N]
+#pragma omp parallel for if (omp_ok()) schedule(static)
+                        for (int i = 0; i < M; ++i)
+                        {
+                            const float *bi = B.data() + (size_t)i * M;
+                            for (int j = 0; j < N; ++j)
+                            {
+                                double s = 0.0;
+                                for (int t = 0; t < M; ++t)
+                                    s += (double)bi[t] * X[(size_t)t * N + j];
+                                Y[(size_t)i * N + j] = (float)s;
+                            }
+                        }
+                        for (size_t i = 0; i < mn; ++i) X[i] = na * X[i] + Y[i];
+                    }
+                    const float decay = 1.f - lr * wd;
+                    const float adj_lr =
+                        lr * lr_scale * std::sqrt((float)std::max(rows, cols));
+                    for (long long i = 0; i < (long long)nn; ++i)
+                    {
+                        long long pos = i;
+                        if (tr)
+                        {
+                            const long long r = i / C, c = i - r * C;
+                            pos = c * R + r;
+                        }
+                        w[i] = w[i] * decay - adj_lr * X[(size_t)pos];
+                    }
+                }
+            }
+
             void step_sgd(float lr)
             {
                 const float gscale = clip_scale();
