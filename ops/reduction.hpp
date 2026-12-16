@@ -13,7 +13,7 @@ namespace Tape
         {
             auto &x = *c.in[0];
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>({1});
+            out_like(y, {1});
             const T *p = x.raw_data();
             double acc = 0.0;
             for (size_t i = 0; i < x.size(); ++i) acc += num(p[i]);
@@ -41,7 +41,7 @@ namespace Tape
             std::vector<size_t> osh;
             for (size_t i = 0; i < sh.size(); ++i) if ((int)i != axis) osh.push_back(sh[i]);
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(osh);
+            out_like(y, osh);
             const T *p = x.raw_data();
             T *o = y.raw_data();
             for (size_t a = 0; a < outer; ++a)
@@ -83,7 +83,7 @@ namespace Tape
             auto sh = x.shape();
             const size_t B = sh[0], C = sh[1];
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>({C});
+            out_like(y, {C});
             const T *p = x.raw_data();
             T *o = y.raw_data();
             for (size_t j = 0; j < C; ++j)
@@ -113,7 +113,7 @@ namespace Tape
             auto sh = x.shape();
             const size_t B = sh[0], L = sh[1], D = sh[2];
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>({B, D});
+            out_like(y, {B, D});
             const T *p = x.raw_data();
             T *o = y.raw_data();
             for (size_t b = 0; b < B; ++b)
@@ -150,7 +150,7 @@ namespace Tape
             std::vector<size_t> osh;
             for (size_t i = 0; i + 1 < sh.size(); ++i) osh.push_back(sh[i]);
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(osh);
+            out_like(y, osh);
             const T *p = x.raw_data();
             T *o = y.raw_data();
             for (size_t r = 0; r < rows; ++r)

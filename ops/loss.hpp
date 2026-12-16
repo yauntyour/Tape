@@ -22,17 +22,37 @@ namespace Tape
 {
     namespace loss
     {
+        // ---- target range validation --------------------------------------
+        // A target id indexes the vocabulary axis of the logits, so a value
+        // outside [0,V) is an out-of-bounds read.  The kernels below validate
+        // inside the per-row loop that already reads the target, so a caller
+        // does not have to pre-scan its target buffer: the check is one compare
+        // per row and the message is only built on the failure path.  Where
+        // that loop is an OpenMP parallel region the flag is reduced and the
+        // throw happens after the region (an exception must not leave a worker
+        // thread).
+        inline bool bad_target(int64_t t, size_t V) { return t < 0 || (size_t)t >= V; }
+        inline void fail_target(const char *op, int64_t t, size_t V)
+        {
+            tape_fail(std::string(op) + ": target id " + std::to_string(t) + " outside [0," +
+                      std::to_string(V) + ")");
+        }
+        inline void fail_bad_target(const char *op, const std::vector<int64_t> &tgt, size_t V)
+        {
+            for (int64_t t : tgt)
+                if (bad_target(t, V)) fail_target(op, t, V);
+        }
         template <typename T>
         void ce_fw(ExecContext<T> &c)
         {
             auto &logits = *c.in[0];
-            auto tgt = std::any_cast<std::vector<int64_t>>(*c.cache);
+            const auto &tgt = std::any_cast<const std::vector<int64_t> &>(*c.cache);
             const size_t N = logits.shape()[0], V = logits.shape()[1];
             if (tgt.size() != N) tape_fail("cross_entropy: target count mismatch");
             auto &L = *c.out[0];
             auto &d = *c.out[1];
-            L = TensorN::Tensor<T>({1});
-            d = TensorN::Tensor<T>({N, V});
+            out_like(L, {1});
+            out_like(d, {N, V});
             const T *p = logits.raw_data();
             T *dp = d.raw_data();
             float total = 0.f;
@@ -44,7 +64,8 @@ namespace Tape
                 float sum = 0.f;
                 for (size_t i = 0; i < V; ++i) sum += std::exp(num(row[i]) - mx);
                 float lse = mx + std::log(sum);
-                int64_t t = tgt[r];
+                const int64_t t = tgt[r];
+                if (bad_target(t, V)) fail_target("cross_entropy", t, V);
                 total += lse - num(row[t]);
                 float inv = 1.f / (float)sum;
                 for (size_t i = 0; i < V; ++i)
@@ -79,7 +100,7 @@ namespace Tape
             auto &p = *c.in[0];
             auto &t = *c.in[1];
             auto &L = *c.out[0];
-            L = TensorN::Tensor<T>({1});
+            out_like(L, {1});
             const T *pp = p.raw_data();
             const T *pt = t.raw_data();
             const size_t n = p.size();
@@ -122,7 +143,7 @@ namespace Tape
             auto &lv = *c.in[1];
             float beta = std::any_cast<float>(*c.cache);
             auto &L = *c.out[0];
-            L = TensorN::Tensor<T>({1});
+            out_like(L, {1});
             const T *pm = mu.raw_data();
             const T *pl = lv.raw_data();
             double acc = 0.0;
@@ -165,10 +186,10 @@ namespace Tape
         void balance_fw(ExecContext<T> &c)
         {
             auto &s = *c.in[0];
-            auto cfg = std::any_cast<balance_cfg>(*c.cache);
+            const auto &cfg = std::any_cast<const balance_cfg &>(*c.cache);
             const size_t N = s.shape()[0], G = s.shape()[1];
             auto &L = *c.out[0];
-            L = TensorN::Tensor<T>({1});
+            out_like(L, {1});
             const T *p = s.raw_data();
             double acc = 0.0;
             for (size_t g = 0; g < G; ++g)
@@ -183,7 +204,7 @@ namespace Tape
         void balance_bw(ExecContext<T> &c)
         {
             if (c.gin.empty() || !c.gin[0]) return;
-            auto cfg = std::any_cast<balance_cfg>(*c.cache);
+            const auto &cfg = std::any_cast<const balance_cfg &>(*c.cache);
             float g = num(c.gout[0]->raw_data()[0]) * (c.bcfg ? c.bcfg->aux_scale : 1.f);
             auto &s = *c.in[0];
             const size_t N = s.shape()[0], G = s.shape()[1];
@@ -209,6 +230,12 @@ namespace Tape
             std::vector<float> lse;
             // Materialised logits for the BLAS path (V*N <= 8M entries).
             std::vector<float> logits, work;
+            // Streaming path scratch (per-row running max/sumexp, target logit
+            // and the N x chunk tile) -- kept here so a forward never allocates.
+            std::vector<float> mx, sum, tl, tile, p;
+            // Keep this state across graph rebuilds: only the targets/chunk are
+            // per-step (the vector copy reuses its capacity), the buffers stay.
+            void adopt(const ce_head_state &fresh) { cfg = fresh.cfg; }
         };
 
         template <typename T>
@@ -222,7 +249,7 @@ namespace Tape
                 tape_fail("ce_head: expected hidden[N,D] and W[V,D]");
             const size_t N = hid.shape()[0], D = hid.shape()[1], V = W.shape()[0];
             auto &L = *c.out[0];
-            L = TensorN::Tensor<T>({1});
+            out_like(L, {1});
             if (st->cfg.tgt.size() != N)
                 tape_fail("ce_head: target count mismatch");
             const T *h = hid.raw_data();
@@ -241,8 +268,9 @@ namespace Tape
                                 0.f, st->logits.data(), (int)V);
                     st->lse.resize(N);
                     double total = 0.0;
+                    int bad_tgt = 0;
                     const float *lg = st->logits.data();
-#pragma omp parallel for if (omp_ok()) schedule(static) reduction(+ : total)
+#pragma omp parallel for if (omp_ok()) schedule(static) reduction(+ : total) reduction(| : bad_tgt)
                     for (long long r = 0; r < (long long)N; ++r)
                     {
                         const float *row = lg + (size_t)r * V;
@@ -252,8 +280,15 @@ namespace Tape
                         for (size_t v = 0; v < V; ++v) s += std::exp(row[v] - mx);
                         const float lse = mx + std::log(s);
                         st->lse[(size_t)r] = lse;
-                        total += (double)lse - (double)row[st->cfg.tgt[(size_t)r]];
+                        const int64_t t = st->cfg.tgt[(size_t)r];
+                        if (bad_target(t, V))
+                        {
+                            bad_tgt = 1;
+                            continue; // don't index row[t] before the report
+                        }
+                        total += (double)lse - (double)row[(size_t)t];
                     }
+                    if (bad_tgt) fail_bad_target("ce_head", st->cfg.tgt, V);
                     L[0] = from_num<T>((float)(total / (double)N));
                     return;
                 }
@@ -261,12 +296,19 @@ namespace Tape
             }
 
             const size_t chunk = (size_t)std::max(1, std::min((int)V, st->cfg.chunk));
-            std::vector<float> mx(N, -1e38f), sum(N, 0.f), tl(N, 0.f);
-            std::vector<float> tile(N * chunk);
+            // Streaming scratch lives in the op state: N*chunk floats per call
+            // (64 MB at chunk=4096) must not be re-allocated every forward.
+            std::vector<float> &mx = st->mx, &sum = st->sum, &tl = st->tl;
+            mx.assign(N, -1e38f);
+            sum.assign(N, 0.f);
+            tl.assign(N, 0.f);
+            if (st->tile.size() < N * chunk) st->tile.resize(N * chunk);
+            std::vector<float> &tile = st->tile;
             for (size_t v0 = 0; v0 < V; v0 += chunk)
             {
                 const size_t vs = std::min(chunk, V - v0);
-#pragma omp parallel for if (omp_ok()) schedule(static)
+                int bad_tgt = 0;
+#pragma omp parallel for if (omp_ok()) schedule(static) reduction(| : bad_tgt)
                 for (long long r = 0; r < (long long)N; ++r)
                 {
                     const T *hr = h + (size_t)r * D;
@@ -292,9 +334,11 @@ namespace Tape
                     mx[(size_t)r] = nm;
                     sum[(size_t)r] = s;
                     const int64_t t = st->cfg.tgt[(size_t)r];
+                    if (v0 == 0 && bad_target(t, V)) bad_tgt = 1;
                     if (t >= (int64_t)v0 && t < (int64_t)(v0 + vs))
                         tl[(size_t)r] = tr[(size_t)(t - (int64_t)v0)];
                 }
+                if (bad_tgt) fail_bad_target("ce_head", st->cfg.tgt, V);
             }
             double total = 0.0;
             st->lse.resize(N);
@@ -356,7 +400,9 @@ namespace Tape
             }
 
             const size_t chunk = (size_t)std::max(1, std::min((int)V, st->cfg.chunk));
-            std::vector<float> tile(N * chunk), p(N * chunk);
+            if (st->tile.size() < N * chunk) st->tile.resize(N * chunk);
+            if (st->p.size() < N * chunk) st->p.resize(N * chunk);
+            std::vector<float> &tile = st->tile, &p = st->p;
             for (size_t v0 = 0; v0 < V; v0 += chunk)
             {
                 const size_t vs = std::min(chunk, V - v0);
@@ -447,6 +493,7 @@ namespace Tape
             linear_ce_cfg cfg;
             std::vector<float> lse, mx, sum, tl; // N each
             std::vector<float> tile;             // N x chunk
+            void adopt(const linear_ce_state &fresh) { cfg = fresh.cfg; }
         };
 
         template <typename T>
@@ -460,7 +507,7 @@ namespace Tape
                 tape_fail("linear_ce: expected hidden[N,D] and W[V,D]");
             const size_t N = hid.shape()[0], D = hid.shape()[1], V = W.shape()[0];
             auto &L = *c.out[0];
-            L = TensorN::Tensor<T>({1});
+            out_like(L, {1});
             if (st->cfg.tgt.size() != N)
                 tape_fail("linear_ce: target count mismatch");
             const T *h = hid.raw_data();
@@ -515,7 +562,8 @@ namespace Tape
             {
                 const size_t vs = std::min(chunk, V - v0);
                 tile_product(v0, vs);
-#pragma omp parallel for if (omp_ok()) schedule(static)
+                int bad_tgt = 0;
+#pragma omp parallel for if (omp_ok()) schedule(static) reduction(| : bad_tgt)
                 for (long long r = 0; r < (long long)N; ++r)
                 {
                     const float *row = st->tile.data() + (size_t)r * chunk;
@@ -527,9 +575,11 @@ namespace Tape
                     st->mx[(size_t)r] = nm;
                     st->sum[(size_t)r] = s;
                     const int64_t t = st->cfg.tgt[(size_t)r];
+                    if (v0 == 0 && bad_target(t, V)) bad_tgt = 1;
                     if (t >= (int64_t)v0 && t < (int64_t)(v0 + vs))
                         st->tl[(size_t)r] = row[(size_t)(t - (int64_t)v0)];
                 }
+                if (bad_tgt) fail_bad_target("linear_ce", st->cfg.tgt, V);
             }
             st->lse.assign(N, 0.f);
             double total = 0.0;
@@ -731,6 +781,7 @@ namespace Tape
                             &loss::linear_ce_fw<T>, &loss::linear_ce_bw<T>, dtype_t::Float32);
         o.kind = "linear_ce";
         o.cache = std::move(st);
+        o.adopt = &adopt_ptr_state<loss::linear_ce_state<T>>;
         return o;
     }
 
@@ -755,6 +806,7 @@ namespace Tape
                             &loss::ce_head_fw<T>, &loss::ce_head_bw<T>, dtype_t::Float32);
         o.kind = "ce_head";
         o.cache = std::move(st);
+        o.adopt = &adopt_ptr_state<loss::ce_head_state<T>>;
         return o;
     }
     template <typename T>

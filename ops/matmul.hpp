@@ -273,7 +273,7 @@ namespace Tape
             if (sa.size() != 2 || sb.size() != 2 || sa[1] != sb[0])
                 tape_fail("matmul: expected [M,K]x[K,N]");
             const size_t M = sa[0], K = sa[1], N = sb[1];
-            C = TensorN::Tensor<T>({M, N});
+            out_like(C, {M, N});
             const T *a = A.raw_data();
             const T *b = B.raw_data();
             T *out = C.raw_data();
@@ -380,7 +380,7 @@ namespace Tape
             if (has_bias && c.in[2]->size() != N)
                 tape_fail("linear: bias size must equal N");
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>({M, N});
+            out_like(y, {M, N});
             const T *px = x.raw_data();
             const T *pw = w.raw_data();
             const T *pb = has_bias ? c.in[2]->raw_data() : nullptr;
@@ -505,7 +505,7 @@ namespace Tape
             auto sh = x.shape();
             const size_t D = sh.back();
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(sh);
+            out_like(y, sh);
             const T *px = x.raw_data();
             const T *pb = b.raw_data();
             T *py = y.raw_data();
@@ -590,7 +590,7 @@ namespace Tape
             ps.out_strides = make_strides(ps.out_shape);
 
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(ps.out_shape);
+            out_like(y, ps.out_shape);
             const T *px = x.raw_data();
             T *py = y.raw_data();
             const size_t total = x.size();

@@ -58,12 +58,23 @@ namespace Tape
             // routers run): token groups per expert for up/down stages.
             std::vector<int> up_off, up_rows, dn_off, dn_rows;
             std::vector<float> up_wts, dn_wts;
+            // Scratch buffers, sized on first use and reused from then on: the
+            // router logits (N*E), one token's gate/value vectors and the
+            // backward's gradient accumulators.  They used to be allocated on
+            // every forward/backward call.
+            std::vector<float> up_logits, down_logits, u, gate, val, y;
+            std::vector<float> ds_up, ds_down, dl_up, dl_down, dh, dw_down, dw_up;
+            std::vector<std::pair<float, int>> topk_buf;
+            void adopt(const moa_state &fresh) { cfg = fresh.cfg; }
         };
 
         // Stable descending top-k (ties -> lower expert id first).
-        inline void moa_topk(const float *row, int E, int K, int *idx, float *val)
+        inline void moa_topk(const float *row, int E, int K, int *idx, float *val,
+                             std::vector<std::pair<float, int>> &buf)
         {
-            std::vector<std::pair<float, int>> buf((size_t)E);
+            // top-k scratch rides in the state: this used to allocate an E-entry
+            // vector per token per router stage.
+            buf.resize((size_t)E);
             for (int e = 0; e < E; ++e) buf[(size_t)e] = {row[e], e};
             std::partial_sort(buf.begin(), buf.begin() + K, buf.end(),
                               [](const std::pair<float, int> &a, const std::pair<float, int> &b) {
@@ -111,8 +122,8 @@ namespace Tape
             }
             auto &delta = *c.out[0];
             auto &aux = *c.out[1];
-            delta = tensor_t<T>({(size_t)N, (size_t)D});
-            aux = tensor_t<T>({1});
+            out_like(delta, {(size_t)N, (size_t)D});
+            out_like(aux, {1});
 
             st.up_i.assign((size_t)N * K, 0);
             st.down_i.assign((size_t)N * K, 0);
@@ -124,10 +135,17 @@ namespace Tape
             st.down_scores.assign((size_t)N * E, 0.f);
             st.up_cnt.assign((size_t)E, 0);
             st.down_cnt.assign((size_t)E, 0);
-            st.h = tensor_t<T>({(size_t)N, (size_t)H});
+            out_like(st.h, {(size_t)N, (size_t)H});
+            // The stages below accumulate into h (up experts add their
+            // contributions), so the reused buffer has to start at zero --
+            // a fresh Tensor used to come zero-initialised.
+            zero_(st.h);
 
-            std::vector<float> up_logits((size_t)N * E), down_logits((size_t)N * E);
-            std::vector<float> u((size_t)H);
+            st.up_logits.resize((size_t)N * E);
+            st.down_logits.resize((size_t)N * E);
+            st.u.resize((size_t)H);
+            std::vector<float> &up_logits = st.up_logits, &down_logits = st.down_logits;
+            std::vector<float> &u = st.u;
             T *h = st.h.raw_data();
 
             // ---- stage 1: up router -> mix of SwiGLU activations -----------
@@ -143,7 +161,7 @@ namespace Tape
                 }
                 moa_softmax_row(&up_logits[(size_t)n * E], &st.up_scores[(size_t)n * E], E);
                 moa_topk(&st.up_scores[(size_t)n * E], E, K, &st.up_i[(size_t)n * K],
-                         &st.up_a[(size_t)n * K]);
+                         &st.up_a[(size_t)n * K], st.topk_buf);
                 float S = cfg.eps;
                 for (int k = 0; k < K; ++k) S += st.up_a[(size_t)n * K + k];
                 for (int k = 0; k < K; ++k)
@@ -186,7 +204,7 @@ namespace Tape
                 }
                 moa_softmax_row(&down_logits[(size_t)n * E], &st.down_scores[(size_t)n * E], E);
                 moa_topk(&st.down_scores[(size_t)n * E], E, K, &st.down_i[(size_t)n * K],
-                         &st.down_a[(size_t)n * K]);
+                         &st.down_a[(size_t)n * K], st.topk_buf);
                 float S = cfg.eps;
                 for (int k = 0; k < K; ++k) S += st.down_a[(size_t)n * K + k];
                 T *dn_out = delta.raw_data() + (size_t)n * D;
@@ -256,12 +274,21 @@ namespace Tape
                 d_dnw[(size_t)e] = c.gin[(size_t)(6 + 2 * e)]->raw_data();
             }
 
-            std::vector<float> ds_up((size_t)N * E, 0.f), ds_down((size_t)N * E, 0.f);
-            std::vector<float> dl_up((size_t)N * E, 0.f), dl_down((size_t)N * E, 0.f);
-            std::vector<float> dh((size_t)N * H, 0.f);
-            std::vector<float> dw_down((size_t)N * K, 0.f);
-            std::vector<float> dw_up((size_t)N * K, 0.f);
-            std::vector<float> y((size_t)D), u((size_t)H), gate((size_t)H), val((size_t)H);
+            std::vector<float> &ds_up = st.ds_up, &ds_down = st.ds_down;
+            std::vector<float> &dl_up = st.dl_up, &dl_down = st.dl_down;
+            std::vector<float> &dh = st.dh, &dw_down = st.dw_down, &dw_up = st.dw_up;
+            std::vector<float> &y = st.y, &u = st.u, &gate = st.gate, &val = st.val;
+            ds_up.assign((size_t)N * E, 0.f);
+            ds_down.assign((size_t)N * E, 0.f);
+            dl_up.assign((size_t)N * E, 0.f);
+            dl_down.assign((size_t)N * E, 0.f);
+            dh.assign((size_t)N * H, 0.f);
+            dw_down.assign((size_t)N * K, 0.f);
+            dw_up.assign((size_t)N * K, 0.f);
+            y.resize((size_t)D);
+            u.resize((size_t)H);
+            gate.resize((size_t)H);
+            val.resize((size_t)H);
 
             // ---- (1) auxiliary balance loss into both routers' scores -------
             if (ag != 0.f)
@@ -489,6 +516,7 @@ namespace Tape
             auto o = make_op<T>(std::move(n), std::move(ins), {std::move(delta), std::move(aux)},
                                 &moa_fw<T>, &moa_bw<T>, dtype_t::Float32);
             o.cache = std::move(st);
+            o.adopt = &adopt_ptr_state<moa::moa_state<T>>;
             o.kind = "moa";
             return o;
         }

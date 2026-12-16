@@ -246,7 +246,10 @@ namespace Tape
                 if (op_kind_id(o) == (uint16_t)OK::embedding || op_kind_id(o) == (uint16_t)OK::gather || op_kind_id(o) == (uint16_t)OK::take_col)
                 {
                     const auto &ids = std::any_cast<const std::vector<int64_t> &>(o.cache);
-                    idx_dev(key(&tp, "idx/", o.name), ids);
+                    const bool row_table = op_kind_id(o) != (uint16_t)OK::take_col;
+                    idx_dev(key(&tp, "idx/", o.name), ids,
+                            row_table ? o.in[0]->shape()[0] : (size_t)0,
+                            op_kind_id(o) == (uint16_t)OK::embedding ? "embedding" : "gather");
                 }
                 else if (op_kind_id(o) == (uint16_t)OK::scatter)
                 {
@@ -642,7 +645,7 @@ namespace Tape
                     // per-thread accumulator array (8 * 128).
                     return o.in.size() >= 3 && o.in[0] && o.in[0]->shape().size() == 2 &&
                            [&] {
-                               auto st = std::any_cast<attn::mha_state<float>>(o.cache);
+                               auto st = state_cref<attn::mha_state<float>>(o.cache);
                                return st.Dh > 0 && st.Dh <= 128 * 8 && st.B > 0 && st.S > 0 &&
                                       st.H > 0 &&
                                       (long long)o.in[0]->shape()[0] == (long long)st.B * st.S &&
@@ -876,7 +879,11 @@ namespace Tape
             }
 
             // Device copy of an index/target vector, re-uploaded when it changes.
-            CUdeviceptr idx_dev(const std::string &key, const std::vector<int64_t> &ids)
+            // `rows` > 0 makes the upload validate the range as well (the host
+            // mirror copy below walks every id anyway), so callers no longer
+            // need a pre-scan of their id buffer.
+            CUdeviceptr idx_dev(const std::string &key, const std::vector<int64_t> &ids,
+                                size_t rows = 0, const char *what = "index")
             {
                 AuxI64 &a = idxs_[key];
                 const size_t bytes = ids.size() * sizeof(int64_t);
@@ -906,10 +913,22 @@ namespace Tape
                 }
                 if (a.host != ids)
                 {
+                    // The host mirror copy walks the ids anyway, so the range
+                    // check rides along: an id outside the table is an
+                    // out-of-bounds device read, and this is the one place the
+                    // host touches every id before the launch.
+                    a.host.resize(ids.size());
+                    for (size_t i = 0; i < ids.size(); ++i)
+                    {
+                        const int64_t v = ids[i];
+                        if (rows && (v < 0 || (uint64_t)v >= (uint64_t)rows))
+                            tape_fail(std::string(what) + ": id " + std::to_string(v) +
+                                      " outside [0," + std::to_string(rows) + ")");
+                        a.host[i] = v;
+                    }
                     if (bytes)
                         cudaMemcpyAsync(vp(a.d), ids.data(), bytes,
                                         cudaMemcpyHostToDevice, stream_);
-                    a.host.assign(ids.begin(), ids.end());
                 }
                 if (capturing_) capture_ptrs_[key] = a.d;
                 return a.d;
@@ -1492,7 +1511,7 @@ namespace Tape
             }
             if (op_kind_id(o) == (uint16_t)OK::mha)
             {
-                auto st = std::any_cast<attn::mha_state<float>>(o.cache);
+                auto st = state_cref<attn::mha_state<float>>(o.cache);
                 const int B = st.B, S = st.S, H = st.H, Dh = st.Dh;
                 shape_out(*o.out[0], o.in[0]->shape());
                 CUdeviceptr q = eff(tp, o, 0, bf16);
@@ -1521,7 +1540,7 @@ namespace Tape
             }
             if (op_kind_id(o) == (uint16_t)OK::vision_patch_embed)
             {
-                auto cfg = std::any_cast<vis::patch_embed_cfg>(o.cache);
+                const vis::patch_embed_cfg &cfg = state_cref<vis::patch_embed_state<float>>(o.cache).cfg;
                 const int P = (int)cfg.order.size();
                 const size_t win = (size_t)cfg.C * (size_t)cfg.T * (size_t)cfg.ph * (size_t)cfg.pw;
                 const int O = cfg.O;
@@ -1546,7 +1565,7 @@ namespace Tape
             }
             if (op_kind_id(o) == (uint16_t)OK::vision_pos_embed)
             {
-                auto cfg = std::any_cast<vis::pos_embed_cfg>(o.cache);
+                const vis::pos_embed_cfg &cfg = state_cref<vis::pos_embed_state<float>>(o.cache).cfg;
                 const size_t D = o.in[0]->shape().back();
                 const int P = (int)(cfg.idx.size() / 4);
                 shape_out(*o.out[0], {(size_t)P, D});
@@ -1565,7 +1584,7 @@ namespace Tape
             }
             if (op_kind_id(o) == (uint16_t)OK::vision_rope)
             {
-                auto cfg = std::any_cast<vis::vision_rope_cfg>(o.cache);
+                const vis::vision_rope_cfg &cfg = state_cref<vis::vision_rope_state<float>>(o.cache).cfg;
                 shape_out(*o.out[0], o.in[0]->shape());
                 CUdeviceptr x = eff(tp, o, 0, bf16);
                 CUdeviceptr pos = idx_dev(key(&tp, "idx/", o.name), cfg.pos);
@@ -1585,7 +1604,8 @@ namespace Tape
                 const long long n = (long long)ids.size();
                 shape_out(*o.out[0], {(size_t)n, (size_t)D});
                 CUdeviceptr w = eff(tp, o, 0, bf16);
-                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids);
+                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids, o.in[0]->shape()[0],
+                                          "embedding");
                 DevEntry &y = slot(key(&tp, "t/", okey), (size_t)n * D * sizeof(float));
                 check_launch(tape_launch_emb_fw(cfp(w), i64p(idp), fp(y.d), D, n, stream_),
                              "tape_emb_fw");
@@ -1600,7 +1620,8 @@ namespace Tape
                 const long long n = (long long)ids.size();
                 shape_out(*o.out[0], {(size_t)n, (size_t)D});
                 CUdeviceptr x = eff(tp, o, 0, bf16);
-                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids);
+                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids, o.in[0]->shape()[0],
+                                          "gather");
                 DevEntry &y = slot(key(&tp, "t/", okey), (size_t)n * D * sizeof(float));
                 check_launch(tape_launch_gather_fw(cfp(x), i64p(idp), fp(y.d), D, n, stream_),
                              "tape_gather_fw");
@@ -1692,7 +1713,17 @@ namespace Tape
                 DevEntry &tg = slot(akey + "/tgt", (size_t)N * sizeof(int64_t));
                 if (a.tgt_host != st->cfg.tgt)
                 {
-                    a.tgt_host = st->cfg.tgt;
+                    // Targets index the vocabulary axis on the device too: the
+                    // host mirror copy below walks them anyway, so validate while
+                    // copying (no extra pass, and no out-of-bounds device read).
+                    a.tgt_host.resize(st->cfg.tgt.size());
+                    for (size_t i = 0; i < st->cfg.tgt.size(); ++i)
+                    {
+                        const int64_t t = st->cfg.tgt[i];
+                        if (loss::bad_target(t, (size_t)V))
+                            loss::fail_target("ce_head", t, (size_t)V);
+                        a.tgt_host[i] = t;
+                    }
                     cudaMemcpyAsync(vp(tg.d), a.tgt_host.data(),
                                     a.tgt_host.size() * sizeof(int64_t),
                                     cudaMemcpyHostToDevice, stream_);
@@ -1732,6 +1763,9 @@ namespace Tape
                 zero_dev(dmx.d, (size_t)N);  // neutral seed
                 zero_dev(dsum.d, (size_t)N);
                 zero_dev(dtl.d, (size_t)N);
+                // Same contract as the CPU kernel: a target outside the
+                // vocabulary is an error, not a silently zero tl[r].
+                loss::fail_bad_target("linear_ce", st->cfg.tgt, (size_t)V);
                 cudaMemcpyAsync(vp(dtgt.d), st->cfg.tgt.data(), (size_t)N * sizeof(int64_t),
                                 cudaMemcpyHostToDevice, stream_);
                 for (int v0 = 0; v0 < V; v0 += C)
@@ -2268,7 +2302,7 @@ namespace Tape
             }
             if (op_kind_id(o) == (uint16_t)OK::mha)
             {
-                auto st = std::any_cast<attn::mha_state<float>>(o.cache);
+                auto st = state_cref<attn::mha_state<float>>(o.cache);
                 const int B = st.B, S = st.S, H = st.H, Dh = st.Dh;
                 CUdeviceptr q = eff(tp, o, 0, bf16);
                 CUdeviceptr k = eff(tp, o, 1, bf16);
@@ -2321,7 +2355,7 @@ namespace Tape
             }
             if (op_kind_id(o) == (uint16_t)OK::vision_patch_embed)
             {
-                auto cfg = std::any_cast<vis::patch_embed_cfg>(o.cache);
+                const vis::patch_embed_cfg &cfg = state_cref<vis::patch_embed_state<float>>(o.cache).cfg;
                 const int P = (int)cfg.order.size();
                 const size_t win = (size_t)cfg.C * (size_t)cfg.T * (size_t)cfg.ph * (size_t)cfg.pw;
                 const int O = cfg.O;
@@ -2377,7 +2411,7 @@ namespace Tape
             if (op_kind_id(o) == (uint16_t)OK::vision_pos_embed)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
-                auto cfg = std::any_cast<vis::pos_embed_cfg>(o.cache);
+                const vis::pos_embed_cfg &cfg = state_cref<vis::pos_embed_state<float>>(o.cache).cfg;
                 const size_t D = o.in[0]->shape().back();
                 const int P = (int)(cfg.idx.size() / 4);
                 CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
@@ -2397,7 +2431,7 @@ namespace Tape
             if (op_kind_id(o) == (uint16_t)OK::vision_rope)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
-                auto cfg = std::any_cast<vis::vision_rope_cfg>(o.cache);
+                const vis::vision_rope_cfg &cfg = state_cref<vis::vision_rope_state<float>>(o.cache).cfg;
                 CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
                 CUdeviceptr pos = idx_dev(key(&tp, "idx/", o.name), cfg.pos);
                 CUdeviceptr fq = f32_dev(key(&tp, "fq/", o.name), cfg.inv_freq);
@@ -2417,7 +2451,8 @@ namespace Tape
                 const int D = (int)o.in[0]->shape()[1];
                 const long long n = (long long)ids.size();
                 CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
-                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids);
+                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids, o.in[0]->shape()[0],
+                                          "embedding");
                 CUdeviceptr dw = slot(key(&tp, "g/", o.in_names[0]),
                                       (size_t)o.in[0]->size() * sizeof(float))
                                      .d;
@@ -2433,7 +2468,8 @@ namespace Tape
                 const int D = (int)o.in[0]->shape().back();
                 const long long n = (long long)ids.size();
                 CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
-                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids);
+                CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids, o.in[0]->shape()[0],
+                                          "gather");
                 CUdeviceptr dx = slot(key(&tp, "g/", o.in_names[0]), (size_t)o.in[0]->size() * sizeof(float)).d;
                 check_launch(tape_launch_gather_bw(cfp(dy), i64p(idp), fp(dx), D, n, stream_),
                              "tape_gather_bw");

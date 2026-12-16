@@ -129,7 +129,7 @@ namespace Tape
             auto &y = *c.out[0];
             if (a.size() != b.size())
                 tape_fail("binary op: operand size mismatch");
-            y = TensorN::Tensor<T>(a.shape());
+            out_like(y, a.shape());
             const T *pa = a.raw_data();
             const T *pb = b.raw_data();
             T *py = y.raw_data();
@@ -170,7 +170,7 @@ namespace Tape
         {
             auto &x = *c.in[0];
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(x.shape());
+            out_like(y, x.shape());
             const T *px = x.raw_data();
             T *py = y.raw_data();
             const long long n = (long long)x.size();
@@ -204,7 +204,7 @@ namespace Tape
             auto &x = *c.in[0];
             auto &y = *c.out[0];
             float a = std::any_cast<float>(*c.cache);
-            y = TensorN::Tensor<T>(x.shape());
+            out_like(y, x.shape());
             const T *px = x.raw_data();
             T *py = y.raw_data();
             const long long n = (long long)x.size();
@@ -234,7 +234,7 @@ namespace Tape
             auto &b = *c.in[1];
             auto &y = *c.out[0];
             float k = std::any_cast<float>(*c.cache);
-            y = TensorN::Tensor<T>(a.shape());
+            out_like(y, a.shape());
             const T *pa = a.raw_data();
             const T *pb = b.raw_data();
             T *py = y.raw_data();
@@ -270,7 +270,7 @@ namespace Tape
             auto &x = *c.in[0];
             auto &y = *c.out[0];
             auto pr = std::any_cast<std::pair<float, float>>(*c.cache);
-            y = TensorN::Tensor<T>(x.shape());
+            out_like(y, x.shape());
             const T *px = x.raw_data();
             T *py = y.raw_data();
             const long long n = (long long)x.size();
@@ -307,7 +307,7 @@ namespace Tape
             int H = std::any_cast<int>(*c.cache);
             size_t rows = x.shape()[0];
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>({rows, (size_t)H});
+            out_like(y, {rows, (size_t)H});
             const T *px = x.raw_data();
             T *py = y.raw_data();
             for (size_t r = 0; r < rows; ++r)
@@ -363,7 +363,7 @@ namespace Tape
             size_t rows = 1, D = sh.back();
             for (size_t i = 0; i + 1 < sh.size(); ++i) rows *= sh[i];
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(sh);
+            out_like(y, sh);
             const T *px = x.raw_data();
             T *py = y.raw_data();
             for (size_t r = 0; r < rows; ++r)

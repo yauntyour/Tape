@@ -43,6 +43,18 @@ namespace Tape
             int C = 3, T = 2, H = 0, W = 0, ph = 16, pw = 16, O = 0;
             std::vector<int64_t> order; // [P] raster patch -> block-major row
         };
+        // shared_ptr state + scratch: the forward and the backward both rebuild
+        // the float copy of the image and the gathered [P, win] patch matrix,
+        // and the backward also needs a [P, win] gradient tile.  They used to be
+        // allocated (and freed) on every call.
+        template <typename T>
+        struct patch_embed_state
+        {
+            patch_embed_cfg cfg;
+            std::vector<float> imgf, patchbuf, pg;
+            std::vector<int64_t> inv;
+            void adopt(const patch_embed_state &fresh) { cfg = fresh.cfg; }
+        };
 
         // Gather image patches into [P, win] rows laid out in block-major order
         // (row order[p]) so that a plain GEMM yields the reordered output.
@@ -80,7 +92,8 @@ namespace Tape
             auto &img = *c.in[0];
             auto &w = *c.in[1];
             auto &bias = *c.in[2];
-            auto cfg = std::any_cast<patch_embed_cfg>(*c.cache);
+            auto &st = state_ref<patch_embed_state<T>>(*c.cache);
+            const patch_embed_cfg &cfg = st.cfg;
             const int P = (int)cfg.order.size();
             const size_t win = (size_t)cfg.C * (size_t)cfg.T * (size_t)cfg.ph * (size_t)cfg.pw;
             const int O = cfg.O;
@@ -92,15 +105,15 @@ namespace Tape
                 tape_fail("vision_patch_embed: bias shape does not match config");
 
             auto &y = *c.out[0];
-            y = tensor_t<T>({(size_t)P, (size_t)O});
+            out_like(y, {(size_t)P, (size_t)O});
 
-            std::vector<float> patchbuf;
             {
-                std::vector<float> imgf(img.size());
+                st.imgf.resize(img.size());
                 const T *pi = img.raw_data();
-                for (size_t i = 0; i < img.size(); ++i) imgf[i] = num(pi[i]);
-                gather_patches(imgf.data(), cfg, patchbuf);
+                for (size_t i = 0; i < img.size(); ++i) st.imgf[i] = num(pi[i]);
+                gather_patches(st.imgf.data(), cfg, st.patchbuf);
             }
+            std::vector<float> &patchbuf = st.patchbuf;
 
             T *py = y.raw_data();
             const T *pw = w.raw_data();
@@ -138,7 +151,8 @@ namespace Tape
         template <typename T>
         void patch_embed_bw(ExecContext<T> &c)
         {
-            auto cfg = std::any_cast<patch_embed_cfg>(*c.cache);
+            auto &st = state_ref<patch_embed_state<T>>(*c.cache);
+            const patch_embed_cfg &cfg = st.cfg;
             auto &img = *c.in[0];
             auto &w = *c.in[1];
             auto &dy = *c.gout[0];
@@ -148,19 +162,21 @@ namespace Tape
             const T *pd = dy.raw_data();
             const T *pw = w.raw_data();
 
-            // Rebuild the block-major patch matrix for dW / dImg.
-            std::vector<float> patchbuf;
+            // Rebuild the block-major patch matrix for dW / dImg (scratch in
+            // the op state, reused across calls).
             {
-                std::vector<float> imgf(img.size());
+                st.imgf.resize(img.size());
                 const T *pi = img.raw_data();
-                for (size_t i = 0; i < img.size(); ++i) imgf[i] = num(pi[i]);
-                gather_patches(imgf.data(), cfg, patchbuf);
+                for (size_t i = 0; i < img.size(); ++i) st.imgf[i] = num(pi[i]);
+                gather_patches(st.imgf.data(), cfg, st.patchbuf);
             }
+            std::vector<float> &patchbuf = st.patchbuf;
 
             if (c.gin.size() > 0 && c.gin[0])
             {
                 // dImg = dy * W, then scatter block-major rows back to raster patches.
-                std::vector<float> pg((size_t)P * win, 0.0f);
+                st.pg.assign((size_t)P * win, 0.0f);
+                std::vector<float> &pg = st.pg;
                 bool pg_done = false;
 #if defined(TAPE_HAS_OPENBLAS) && TAPE_HAS_OPENBLAS
                 if constexpr (std::is_same_v<T, float>)
@@ -194,7 +210,8 @@ namespace Tape
                 // scatter must walk rows (not rasters) and map each row back to
                 // its raster position — order is the spatial-merge permutation
                 // and is not the identity.
-                std::vector<int64_t> inv((size_t)P, 0);
+                st.inv.assign((size_t)P, 0);
+                std::vector<int64_t> &inv = st.inv;
                 for (int p = 0; p < P; ++p) inv[(size_t)cfg.order[(size_t)p]] = p;
                 T *dimg = c.gin[0]->raw_data();
 #pragma omp parallel for if (omp_ok()) schedule(static)
@@ -271,18 +288,27 @@ namespace Tape
             std::vector<int64_t> idx; // [P, 4]
             std::vector<float> wgt;   // [P, 4]
         };
+        // shared_ptr state so the idx/wgt vectors (the same patch grid every
+        // frame) are refreshed in place instead of re-allocated per graph build.
+        template <typename T>
+        struct pos_embed_state
+        {
+            pos_embed_cfg cfg;
+            void adopt(const pos_embed_state &fresh) { cfg = fresh.cfg; }
+        };
 
         template <typename T>
         void pos_embed_fw(ExecContext<T> &c)
         {
             auto &table = *c.in[0];
-            auto cfg = std::any_cast<pos_embed_cfg>(*c.cache);
+            const auto &st = state_cref<pos_embed_state<T>>(*c.cache);
+            const pos_embed_cfg &cfg = st.cfg;
             if (table.shape().empty()) tape_fail("vision_pos_embed: table must have rank >= 1");
             const size_t D = table.shape().back();
             const size_t P = cfg.idx.size() / 4;
             if (table.size() % D != 0) tape_fail("vision_pos_embed: bad table shape");
             auto &y = *c.out[0];
-            y = tensor_t<T>({P, D});
+            out_like(y, {P, D});
             const T *pt = table.raw_data();
             T *py = y.raw_data();
             const size_t npos = table.size() / D;
@@ -309,7 +335,8 @@ namespace Tape
         void pos_embed_bw(ExecContext<T> &c)
         {
             if (c.gin.empty() || !c.gin[0]) return;
-            auto cfg = std::any_cast<pos_embed_cfg>(*c.cache);
+            const auto &st = state_cref<pos_embed_state<T>>(*c.cache);
+            const pos_embed_cfg &cfg = st.cfg;
             auto &table = *c.in[0];
             const size_t D = table.shape().back();
             const size_t P = cfg.idx.size() / 4;
@@ -336,6 +363,16 @@ namespace Tape
             float base = 10000.f;
             std::vector<int64_t> pos;    // [P, 2] (h, w)
             std::vector<float> inv_freq; // [Dh/4]
+        };
+        // shared_ptr state: the backward needs a scratch tile the size of the
+        // activation (the inverse rotation) and must not allocate it per call.
+        template <typename T>
+        struct vision_rope_state
+        {
+            vision_rope_cfg cfg;
+            TensorN::Tensor<T> tmp;
+            vision_rope_state() : tmp(std::vector<size_t>{0}) {}
+            void adopt(const vision_rope_state &fresh) { cfg = fresh.cfg; }
         };
 
         inline vision_rope_cfg make_rope_cfg(int P, int H, int Dh, std::vector<int64_t> pos,
@@ -386,11 +423,12 @@ namespace Tape
         void vision_rope_fw(ExecContext<T> &c)
         {
             auto &x = *c.in[0];
-            auto cfg = std::any_cast<vision_rope_cfg>(*c.cache);
+            const auto &st = state_cref<vision_rope_state<T>>(*c.cache);
+            const vision_rope_cfg &cfg = st.cfg;
             if (x.size() != (size_t)cfg.P * (size_t)cfg.H * (size_t)cfg.Dh)
                 tape_fail("vision_rope: input [P, H*Dh] does not match config");
             auto &y = *c.out[0];
-            y = tensor_t<T>(x.shape());
+            out_like(y, x.shape());
             vision_rope_apply<T>(x.raw_data(), y.raw_data(), cfg, +1.f);
         }
 
@@ -398,12 +436,14 @@ namespace Tape
         void vision_rope_bw(ExecContext<T> &c)
         {
             if (c.gin.empty() || !c.gin[0]) return;
-            auto cfg = std::any_cast<vision_rope_cfg>(*c.cache);
+            auto &st = state_ref<vision_rope_state<T>>(*c.cache);
+            const vision_rope_cfg &cfg = st.cfg;
             const T *pd = c.gout[0]->raw_data();
             T *dx = c.gin[0]->raw_data();
             const long long n = (long long)c.gin[0]->size();
-            std::vector<T> tmp((size_t)n);
-            vision_rope_apply<T>(pd, tmp.data(), cfg, -1.f);
+            out_like(st.tmp, c.gin[0]->shape());
+            vision_rope_apply<T>(pd, st.tmp.raw_data(), cfg, -1.f);
+            const T *tmp = st.tmp.raw_data();
             for (long long i = 0; i < n; ++i)
                 dx[i] = from_num<T>(num(dx[i]) + num(tmp[(size_t)i]));
         }
@@ -415,10 +455,10 @@ namespace Tape
         void reshape_fw(ExecContext<T> &c)
         {
             auto &x = *c.in[0];
-            auto shape = std::any_cast<std::vector<size_t>>(*c.cache);
+            const auto &shape = std::any_cast<const std::vector<size_t> &>(*c.cache);
             if (product(shape) != x.size()) tape_fail("reshape: element count mismatch");
             auto &y = *c.out[0];
-            y = tensor_t<T>(shape);
+            out_like(y, shape);
             const T *px = x.raw_data();
             T *py = y.raw_data();
             std::copy(px, px + x.size(), py);
@@ -457,7 +497,10 @@ namespace Tape
         cfg.pw = pw;
         cfg.O = O;
         cfg.order = std::move(order);
-        o.cache = std::move(cfg);
+        auto st = std::make_shared<vis::patch_embed_state<T>>();
+        st->cfg = std::move(cfg);
+        o.cache = st;
+        o.adopt = &adopt_ptr_state<vis::patch_embed_state<T>>;
         o.kind = "vision_patch_embed";
         return o;
     }
@@ -470,7 +513,11 @@ namespace Tape
             tape_fail("make_vision_pos_embed: idx/wgt must both be [P, 4]");
         auto o = make_op<T>(std::move(n), {std::move(table)}, {std::move(y)},
                             &vis::pos_embed_fw<T>, &vis::pos_embed_bw<T>, dtype_t::Float16);
-        o.cache = vis::pos_embed_cfg{std::move(idx), std::move(wgt)};
+        auto st = std::make_shared<vis::pos_embed_state<T>>();
+        st->cfg.idx = std::move(idx);
+        st->cfg.wgt = std::move(wgt);
+        o.cache = st;
+        o.adopt = &adopt_ptr_state<vis::pos_embed_state<T>>;
         o.kind = "vision_pos_embed";
         return o;
     }
@@ -482,7 +529,10 @@ namespace Tape
         auto o = make_op<T>(std::move(n), {std::move(x)}, {std::move(y)},
                             &vis::vision_rope_fw<T>, &vis::vision_rope_bw<T>,
                             dtype_t::Float32);
-        o.cache = vis::make_rope_cfg(P, H, Dh, std::move(pos), base);
+        auto st = std::make_shared<vis::vision_rope_state<T>>();
+        st->cfg = vis::make_rope_cfg(P, H, Dh, std::move(pos), base);
+        o.cache = st;
+        o.adopt = &adopt_ptr_state<vis::vision_rope_state<T>>;
         o.kind = "vision_rope";
         return o;
     }

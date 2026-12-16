@@ -66,28 +66,39 @@ namespace Tape
             }
         }
 
+        // shared_ptr state: the backward needs a scratch buffer the size of the
+        // activation (the inverse rotation) and must not allocate it per call.
+        template <typename T>
+        struct rope_state
+        {
+            rope_cfg cfg;
+            TensorN::Tensor<T> rot;
+            rope_state() : rot(std::vector<size_t>{0}) {}
+            void adopt(const rope_state &fresh) { cfg = fresh.cfg; }
+        };
+
         template <typename T>
         void rope_fw(ExecContext<T> &c)
         {
             auto &x = *c.in[0];
-            auto cfg = std::any_cast<rope_cfg>(*c.cache);
+            const auto &st = state_cref<rope_state<T>>(*c.cache);
             auto sh = x.shape();
             if (sh.size() != 2) tape_fail("rope: expected [B*S, H*Dh]");
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(sh);
-            rope_drive<T>(x.raw_data(), y.raw_data(), (long long)sh[0], cfg, +1.f);
+            out_like(y, sh);
+            rope_drive<T>(x.raw_data(), y.raw_data(), (long long)sh[0], st.cfg, +1.f);
         }
         template <typename T>
         void rope_bw(ExecContext<T> &c)
         {
             if (c.gin.empty() || !c.gin[0]) return;
-            auto cfg = std::any_cast<rope_cfg>(*c.cache);
+            auto &st = state_ref<rope_state<T>>(*c.cache);
             auto sh = c.in[0]->shape();
             T *dx = c.gin[0]->raw_data();
             const T *pd = c.gout[0]->raw_data();
-            TensorN::Tensor<T> rot = TensorN::Tensor<T>(sh);
-            rope_drive<T>(pd, rot.raw_data(), (long long)sh[0], cfg, -1.f);
-            const T *pr = rot.raw_data();
+            out_like(st.rot, sh);
+            rope_drive<T>(pd, st.rot.raw_data(), (long long)sh[0], st.cfg, -1.f);
+            const T *pr = st.rot.raw_data();
             for (long long i = 0; i < (long long)c.gin[0]->size(); ++i)
                 dx[i] = from_num<T>(num(dx[i]) + num(pr[i]));
         }
@@ -100,7 +111,10 @@ namespace Tape
         auto o = make_op<T>(std::move(n), {std::move(x)}, {std::move(y)},
                             &rope::rope_fw<T>, &rope::rope_bw<T>, dtype_t::Float32);
         (void)B;
-        o.cache = rope::rope_cfg{S, H, Dh, rot_dim, mode, base};
+        auto st = std::make_shared<rope::rope_state<T>>();
+        st->cfg = rope::rope_cfg{S, H, Dh, rot_dim, mode, base};
+        o.cache = st;
+        o.adopt = &adopt_ptr_state<rope::rope_state<T>>;
         return o;
     }
 

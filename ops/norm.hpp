@@ -22,7 +22,7 @@ namespace Tape
             size_t rows = 1;
             for (size_t i = 0; i + 1 < sh.size(); ++i) rows *= sh[i];
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(sh);
+            out_like(y, sh);
             const T *px = x.raw_data();
             const T *pg = g.raw_data();
             const T *pb = has_b ? c.in[2]->raw_data() : nullptr;
@@ -122,7 +122,7 @@ namespace Tape
             size_t rows = 1;
             for (size_t i = 0; i + 1 < sh.size(); ++i) rows *= sh[i];
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(sh);
+            out_like(y, sh);
             const T *px = x.raw_data();
             const T *pw = w.raw_data();
             T *py = y.raw_data();

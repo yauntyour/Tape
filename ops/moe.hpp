@@ -26,7 +26,7 @@ namespace Tape
             osh.insert(osh.end(), sh.begin(), sh.end());
             const size_t per = c.in[0]->size();
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(osh);
+            out_like(y, osh);
             T *d = y.raw_data();
             for (size_t e = 0; e < E; ++e)
             {
@@ -69,7 +69,7 @@ namespace Tape
             if ((int)W.shape()[0] != cfg.E || (int)x.shape()[0] != cfg.E * cfg.nmax || W.shape()[2] != D)
                 tape_fail("grouped_linear: shape/config mismatch");
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>({x.shape()[0], Nn});
+            out_like(y, {x.shape()[0], Nn});
             const T *px = x.raw_data();
             const T *pw = W.raw_data();
             T *py = y.raw_data();
@@ -143,6 +143,13 @@ namespace Tape
     // ---- host-side MoE routing --------------------------------------------
     namespace moe
     {
+        struct DispEnt
+        {
+            int e;
+            float w;
+            int64_t code;
+            int64_t tok;
+        };
         struct Dispatch
         {
             int N = 0, E = 0, K = 0, nmax = 0;
@@ -151,29 +158,36 @@ namespace Tape
             std::vector<float> w;           // top-k weight per sorted entry
             std::vector<int32_t> src_row;   // E*nmax padded token rows
             std::vector<int32_t> eoff, ecnt;
+            // Scratch (kept in the object so a persistent Dispatch can be refilled
+            // without allocating): the unsorted entries and one row's top-k.
+            std::vector<DispEnt> ents;
+            std::vector<std::pair<float, int>> row;
         };
 
-        inline Dispatch make_dispatch(const float *probs, int N, int E, int K, int bucket = 64)
+        // Fill `d` in place: every vector keeps its capacity, so a Dispatch that
+        // lives across steps (see Tape::flow::dispatch) allocates only once.
+        inline void dispatch_into(const float *probs, int N, int E, int K, Dispatch &d,
+                                  int bucket = 64)
         {
             if (K <= 0 || K > E || N <= 0 || E <= 0)
                 tape_fail("dispatch: invalid N/E/K");
-            Dispatch d;
             d.N = N; d.E = E; d.K = K;
-            struct Ent { int e; float w; int64_t code; int64_t tok; };
-            std::vector<Ent> ents;
+            std::vector<DispEnt> &ents = d.ents;
+            std::vector<std::pair<float, int>> &row = d.row;
+            ents.clear();
             ents.reserve((size_t)N * K);
-            std::vector<std::pair<float, int>> row(E);
+            row.resize((size_t)E);
             for (int r = 0; r < N; ++r)
             {
                 for (int e = 0; e < E; ++e) row[(size_t)e] = {probs[(size_t)r * E + e], e};
                 std::partial_sort(row.begin(), row.begin() + K, row.end(),
                                   [](const auto &a, const auto &b) { return a.first > b.first; });
                 for (int k = 0; k < K; ++k)
-                    ents.push_back({row[(size_t)k].second, row[(size_t)k].first,
-                                    (int64_t)r * K + k, r});
+                    ents.push_back(DispEnt{row[(size_t)k].second, row[(size_t)k].first,
+                                           (int64_t)r * K + k, r});
             }
             std::stable_sort(ents.begin(), ents.end(),
-                             [](const Ent &a, const Ent &b) { return a.e < b.e; });
+                             [](const DispEnt &a, const DispEnt &b) { return a.e < b.e; });
             const int64_t NK = (int64_t)N * K;
             d.order.resize((size_t)NK);
             d.tok.resize((size_t)NK);
@@ -200,6 +214,12 @@ namespace Tape
             for (int e = 0; e < E; ++e)
                 for (int i = 0; i < d.ecnt[(size_t)e]; ++i)
                     d.src_row[(size_t)e * d.nmax + i] = (int32_t)d.tok[(size_t)(d.eoff[(size_t)e] + i)];
+        }
+
+        inline Dispatch make_dispatch(const float *probs, int N, int E, int K, int bucket = 64)
+        {
+            Dispatch d;
+            dispatch_into(probs, N, E, K, d, bucket);
             return d;
         }
     } // namespace moe

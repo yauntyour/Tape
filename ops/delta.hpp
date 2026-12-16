@@ -43,7 +43,15 @@ namespace Tape
             gd_cfg cfg;
             bool alpha_vec = false;      // detected from alpha tensor size
             TensorN::Tensor<T> states;   // [B*H, L, Dk, Dv]  S_{t-1} snapshots
+            // Per-thread working set (see gd_fw): sized omp_team_size() * per so
+            // the recurrence never allocates per head or per timestep.
+            std::vector<float> scratch;
             gd_state() : states(std::vector<size_t>{0}) {}
+            void adopt(const gd_state &fresh)
+            {
+                cfg = fresh.cfg;
+                alpha_vec = fresh.alpha_vec;
+            }
         };
 
         template <typename T>
@@ -79,16 +87,23 @@ namespace Tape
             }
 
             auto &o = *c.out[0];
-            o = TensorN::Tensor<T>({(size_t)cfg.B, (size_t)cfg.H, (size_t)L, (size_t)Dv});
+            out_like(o, {(size_t)cfg.B, (size_t)cfg.H, (size_t)L, (size_t)Dv});
             T *po = o.raw_data();
-            st->states = TensorN::Tensor<T>({(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
+            out_like(st->states, {(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
             T *stt = st->states.raw_data();
             st->alpha_vec = avec;
 
+            // Per-thread scratch: S, P, z, pr -- one buffer per call instead of
+            // four heap allocations per head.
+            const size_t per = 2 * (size_t)Dk * Dv + 2 * (size_t)Dv;
+            float *scr = scratch_of(st->scratch, (size_t)omp_team_size() * per);
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long r = 0; r < R; ++r)
             {
-                std::vector<float> S(Dk * Dv, 0.f), P(Dk * Dv), z(Dv), pr(Dv);
+                float *base = scr + (size_t)omp_tid() * per;
+                float *S = base, *P = S + (size_t)Dk * Dv, *z = P + (size_t)Dk * Dv,
+                      *pr = z + Dv;
+                std::fill(S, S + (size_t)Dk * Dv, 0.f);
                 for (int t = 0; t < L; ++t)
                 {
                     const long long rt = (long long)r * L + t;
@@ -162,11 +177,18 @@ namespace Tape
                         ? c.gin[cfg.const_alpha ? 3 : 4]->raw_data()
                         : nullptr;
 
+            // Per-thread scratch (G, P, dP, z, pr, dz, dr, dbk): one buffer per
+            // call instead of an allocation per head and per timestep.
+            const size_t per = 3 * (size_t)Dk * Dv + 4 * (size_t)Dv + (size_t)Dk;
+            float *scr = scratch_of(st->scratch, (size_t)omp_team_size() * per);
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long r = 0; r < R; ++r)
             {
-                std::vector<float> G(Dk * Dv, 0.f), P(Dk * Dv), dP(Dk * Dv), z(Dv), pr(Dv);
-                for (int t = L - 1; t >= 0; --t)
+                float *base = scr + (size_t)omp_tid() * per;
+                float *G = base, *P = G + (size_t)Dk * Dv, *dP = P + (size_t)Dk * Dv;
+                float *z = dP + (size_t)Dk * Dv, *pr = z + Dv;
+                float *dz = pr + Dv, *dr = dz + Dv, *dbk = dr + Dv;
+                std::fill(G, G + (size_t)Dk * Dv, 0.f);                for (int t = L - 1; t >= 0; --t)
                 {
                     const long long rt = (long long)r * L + t;
                     const T *sp = stt + rt * Dk * Dv;
@@ -216,7 +238,7 @@ namespace Tape
 
                     // S_t = P + k⊗z
                     for (int i = 0; i < Dk * Dv; ++i) dP[i] = G[i];
-                    std::vector<float> dz(Dv, 0.f);
+                    std::fill(dz, dz + Dv, 0.f);
                     for (int e = 0; e < Dv; ++e)
                     {
                         float acc = 0.f;
@@ -232,8 +254,7 @@ namespace Tape
                         }
 
                     // z = u - r
-                    const float* du = dz.data();
-                    std::vector<float> dr(Dv);
+                    const float* du = dz;
                     for (int e = 0; e < Dv; ++e) dr[e] = -dz[e];
 
                     // u
@@ -258,7 +279,7 @@ namespace Tape
                     // r = beta * k^T P
                     if (cfg.has_beta)
                     {
-                        std::vector<float> dbk(Dk, 0.f);
+                        std::fill(dbk, dbk + Dk, 0.f);
                         for (int d = 0; d < Dk; ++d)
                         {
                             float acc = 0.f;
@@ -311,7 +332,10 @@ namespace Tape
         {
             fcda_cfg cfg;
             TensorN::Tensor<T> states; // [B*H, L, Dk, Dv]
+            // Per-thread working set (see fcda_fw/fcda_bw).
+            std::vector<float> scratch;
             fcda_state() : states(std::vector<size_t>{0}) {}
+            void adopt(const fcda_state &fresh) { cfg = fresh.cfg; }
         };
 
         inline int group_of(int e, int Dv, int G) { return e * G / Dv; }
@@ -331,15 +355,21 @@ namespace Tape
             const T *s = c.in[6]->raw_data();
             const T *ga = c.in[7]->raw_data();
             auto &o = *c.out[0];
-            o = TensorN::Tensor<T>({(size_t)cf.B, (size_t)cf.H, (size_t)L, (size_t)Dv});
+            out_like(o, {(size_t)cf.B, (size_t)cf.H, (size_t)L, (size_t)Dv});
             T *po = o.raw_data();
-            st->states = TensorN::Tensor<T>({(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
+            out_like(st->states, {(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
             T *stt = st->states.raw_data();
 
+            // Per-thread scratch (S, P, pred, er, z).
+            const size_t per = 2 * (size_t)Dk * Dv + 3 * (size_t)Dv;
+            float *scr = scratch_of(st->scratch, (size_t)omp_team_size() * per);
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long r = 0; r < R; ++r)
             {
-                std::vector<float> S(Dk * Dv, 0.f), P(Dk * Dv), pred(Dv), er(Dv), z(Dv);
+                float *base = scr + (size_t)omp_tid() * per;
+                float *S = base, *P = S + (size_t)Dk * Dv, *pred = P + (size_t)Dk * Dv,
+                      *er = pred + Dv, *z = er + Dv;
+                std::fill(S, S + (size_t)Dk * Dv, 0.f);
                 for (int t = 0; t < L; ++t)
                 {
                     const long long rt = (long long)r * L + t;
@@ -403,11 +433,19 @@ namespace Tape
             T *ds = (c.gin.size() > 6 && c.gin[6]) ? c.gin[6]->raw_data() : nullptr;
             T *dga = (c.gin.size() > 7 && c.gin[7]) ? c.gin[7]->raw_data() : nullptr;
 
+            // Per-thread scratch (Adj, P, dP, pred, er, z, dz, du, der, djs): one
+            // buffer per call -- the backward used to allocate per head and, for
+            // dz/du/der/djs, per timestep.
+            const size_t per = 3 * (size_t)Dk * Dv + 7 * (size_t)Dv;
+            float *scr = scratch_of(st->scratch, (size_t)omp_team_size() * per);
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long r = 0; r < R; ++r)
             {
-                std::vector<float> Adj(Dk * Dv, 0.f), P(Dk * Dv), dP(Dk * Dv);
-                std::vector<float> pred(Dv), er(Dv), z(Dv);
+                float *base = scr + (size_t)omp_tid() * per;
+                float *Adj = base, *P = Adj + (size_t)Dk * Dv, *dP = P + (size_t)Dk * Dv;
+                float *pred = dP + (size_t)Dk * Dv, *er = pred + Dv, *z = er + Dv;
+                float *dz = z + Dv, *du = dz + Dv, *der = du + Dv, *djs = der + Dv;
+                std::fill(Adj, Adj + (size_t)Dk * Dv, 0.f);
                 for (int t = L - 1; t >= 0; --t)
                 {
                     const long long rt = (long long)r * L + t;
@@ -452,7 +490,6 @@ namespace Tape
                     }
                     // S = P + k⊗z
                     for (int i = 0; i < Dk * Dv; ++i) dP[i] = Adj[i];
-                    std::vector<float> dz(Dv);
                     for (int e = 0; e < Dv; ++e)
                     {
                         float acc = 0.f;
@@ -467,7 +504,7 @@ namespace Tape
                             dk[rt * Dk + d] = from_num<T>(num(dk[rt * Dk + d]) + acc);
                         }
                     // z = u - er
-                    std::vector<float> du(dz), der(Dv);
+                    for (int e = 0; e < Dv; ++e) du[e] = dz[e];
                     for (int e = 0; e < Dv; ++e) der[e] = -dz[e];
                     // er = b^T P
                     if (db)
@@ -485,7 +522,6 @@ namespace Tape
                     if (dw)
                         for (int e = 0; e < Dv; ++e)
                             dw[rt * Dv + e] = from_num<T>(num(dw[rt * Dv + e]) + du[e]);
-                    std::vector<float> djs(Dv);
                     for (int e = 0; e < Dv; ++e)
                         djs[e] = gamma * num(sp[group_of(e, Dv, NG)]) * du[e];
                     if (dga)
@@ -555,7 +591,7 @@ namespace Tape
             const T *ga = c.in[2]->raw_data();
             const T *sp = c.in[3]->raw_data();
             auto &bo = *c.out[0];
-            bo = TensorN::Tensor<T>({(size_t)cf.R, (size_t)cf.H * cf.Dk});
+            out_like(bo, {(size_t)cf.R, (size_t)cf.H * cf.Dk});
             T *pb = bo.raw_data();
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long rh = 0; rh < (long long)cf.R * cf.H; ++rh)
@@ -652,6 +688,7 @@ namespace Tape
         auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v), std::move(alpha)},
                               {std::move(o)}, &gd::gd_fw<T>, &gd::gd_bw<T>, dtype_t::Float32);
         op_.cache = st;
+        op_.adopt = &adopt_ptr_state<gd::gd_state<T>>;
         return op_;
     }
 
@@ -666,6 +703,7 @@ namespace Tape
         auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v)},
                               {std::move(o)}, &gd::gd_fw<T>, &gd::gd_bw<T>, dtype_t::Float32);
         op_.cache = st;
+        op_.adopt = &adopt_ptr_state<gd::gd_state<T>>;
         return op_;
     }
 
@@ -680,6 +718,7 @@ namespace Tape
         auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v), std::move(beta)},
                               {std::move(o)}, &gd::gd_fw<T>, &gd::gd_bw<T>, dtype_t::Float32);
         op_.cache = st;
+        op_.adopt = &adopt_ptr_state<gd::gd_state<T>>;
         return op_;
     }
 
@@ -696,6 +735,7 @@ namespace Tape
                                              std::move(alpha), std::move(beta)},
                               {std::move(o)}, &gd::gd_fw<T>, &gd::gd_bw<T>, dtype_t::Float32);
         op_.cache = st;
+        op_.adopt = &adopt_ptr_state<gd::gd_state<T>>;
         return op_;
     }
 
@@ -723,6 +763,7 @@ namespace Tape
                                std::move(w), std::move(alpha), std::move(s), std::move(gamma)},
                               {std::move(o)}, &gd::fcda_fw<T>, &gd::fcda_bw<T>, dtype_t::Float32);
         op_.cache = st;
+        op_.adopt = &adopt_ptr_state<gd::fcda_state<T>>;
         op_.kind = "fcda";
         return op_;
     }

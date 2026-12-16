@@ -31,6 +31,12 @@ namespace Tape
             // Non-null (empty) tensor: TensorN's copy ctor dereferences data, so a
             // default-constructed (null) Tensor must never be copied.
             TensorN::Tensor<T> P = TensorN::Tensor<T>(std::vector<size_t>{0});
+            std::vector<float> scratch;   // per-thread dS scratch (backward)
+            void adopt(const mha_state &fresh)
+            {
+                B = fresh.B; S = fresh.S; H = fresh.H; Dh = fresh.Dh;
+                causal = fresh.causal; scale = fresh.scale;
+            }
         };
 
         template <typename T>
@@ -41,15 +47,15 @@ namespace Tape
             auto &V = *c.in[2];
             auto sh = Q.shape();
             if (sh.size() != 2) tape_fail("dense_mha: expected [B*S, H*Dh]");
-            auto st = std::any_cast<mha_state<T>>(*c.cache);
+            auto &st = state_ref<mha_state<T>>(*c.cache);
             const int B = st.B, S = st.S, H = st.H, Dh = st.Dh;
             const long long rows = (long long)B * S;
             if ((long long)sh[0] != rows || (long long)sh[1] != (long long)H * Dh)
                 tape_fail("dense_mha: shape does not match config");
 
             auto &O = *c.out[0];
-            O = TensorN::Tensor<T>(sh);
-            st.P = TensorN::Tensor<T>({(size_t)B * H, (size_t)S, (size_t)S});
+            out_like(O, sh);
+            out_like(st.P, {(size_t)B * H, (size_t)S, (size_t)S});
 
             const T *q = Q.raw_data();
             const T *k = K.raw_data();
@@ -99,13 +105,12 @@ namespace Tape
                     }
                 }
             }
-            *c.cache = st; // publish filled P for backward
         }
 
         template <typename T>
         void mha_bw(ExecContext<T> &c)
         {
-            auto st = std::any_cast<mha_state<T>>(*c.cache);
+            auto &st = state_ref<mha_state<T>>(*c.cache);
             const int B = st.B, S = st.S, H = st.H, Dh = st.Dh;
             auto &Q = *c.in[0];
             auto &K = *c.in[1];
@@ -121,12 +126,14 @@ namespace Tape
             T *dV = (c.gin.size() > 2 && c.gin[2]) ? c.gin[2]->raw_data() : nullptr;
             const float scale = st.scale;
 
+            // Per-thread dS scratch (one S-float row per thread).
+            float *dS_scr = scratch_of(st.scratch, (size_t)omp_team_size() * (size_t)S);
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long bh = 0; bh < (long long)B * H; ++bh)
             {
                 int b = (int)(bh / H), h = (int)(bh % H);
                 const T *Pb = P + bh * S * S;
-                std::vector<float> dS(S);
+                float *dS = dS_scr + (size_t)omp_tid() * (size_t)S;
                 for (int s = 0; s < S; ++s)
                 {
                     int tmax = st.causal ? s : S - 1;
@@ -173,6 +180,16 @@ namespace Tape
             int B = 1, L = 1, D = 1, E = 1;
             float eps = 1e-8f;
         };
+        // shared_ptr state carrying the per-thread scratch (see lin_bw): the
+        // backward needs L*D + L*E + L + D floats per thread and used to
+        // allocate them on every call.
+        template <typename T>
+        struct lin_state
+        {
+            lin_cfg cfg;
+            std::vector<float> scratch;
+            void adopt(const lin_state &fresh) { cfg = fresh.cfg; }
+        };
 
         inline float phi(float x) { return x > 0.f ? x + 1.f : std::exp(x); }
         inline float dphi(float x) { return x > 0.f ? 1.f : std::exp(x); }
@@ -183,23 +200,26 @@ namespace Tape
             auto &Q = *c.in[0];
             auto &K = *c.in[1];
             auto &V = *c.in[2];
-            auto cfg = std::any_cast<lin_cfg>(*c.cache);
+            auto &st = state_ref<lin_state<T>>(*c.cache);
+            const lin_cfg &cfg = st.cfg;
             const int B = cfg.B, L = cfg.L, D = cfg.D, E = cfg.E;
             auto &O = *c.out[0];
-            O = TensorN::Tensor<T>({(size_t)B * L, (size_t)E});
+            out_like(O, {(size_t)B * L, (size_t)E});
             const T *q = Q.raw_data();
             const T *k = K.raw_data();
             const T *v = V.raw_data();
             T *o = O.raw_data();
+            float *scr = scratch_of(st.scratch, (size_t)omp_team_size() * (size_t)E);
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long b = 0; b < B; ++b)
             {
-                std::vector<float> acc(E);
+                float *acc = scr + (size_t)omp_tid() * (size_t)E;
+                std::fill(acc, acc + E, 0.f);
                 for (int s = 0; s < L; ++s)
                 {
                     const T *qs = q + ((long long)b * L + s) * D;
                     float denom = 0.f;
-                    std::fill(acc.begin(), acc.end(), 0.f);
+                    std::fill(acc, acc + E, 0.f);
                     for (int t = 0; t <= s; ++t)
                     {
                         const T *kt = k + ((long long)b * L + t) * D;
@@ -219,7 +239,8 @@ namespace Tape
         template <typename T>
         void lin_bw(ExecContext<T> &c)
         {
-            auto cfg = std::any_cast<lin_cfg>(*c.cache);
+            auto &st = state_ref<lin_state<T>>(*c.cache);
+            const lin_cfg &cfg = st.cfg;
             const int B = cfg.B, L = cfg.L, D = cfg.D, E = cfg.E;
             auto &Q = *c.in[0];
             auto &K = *c.in[1];
@@ -235,11 +256,17 @@ namespace Tape
             T *dK = (c.gin.size() > 1 && c.gin[1]) ? c.gin[1]->raw_data() : nullptr;
             T *dV = (c.gin.size() > 2 && c.gin[2]) ? c.gin[2]->raw_data() : nullptr;
 
+            // Per-thread scratch: dnum(L*E), dden(L), dphik(L*D), dphiq(D).
+            const size_t per = (size_t)L * E + (size_t)L + (size_t)L * D + (size_t)D;
+            float *scr = scratch_of(st.scratch, (size_t)omp_team_size() * per);
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long bb = 0; bb < B; ++bb)
             {
                 const long long b = bb;
-                std::vector<float> dnum(L * E), dden(L), dphik(L * D, 0.f);
+                float *base = scr + (size_t)omp_tid() * per;
+                float *dnum = base, *dden = dnum + L * E, *dphik = dden + L,
+                      *dphiq = dphik + L * D;
+                std::fill(dphik, dphik + (size_t)L * D, 0.f);
                 for (int s = 0; s < L; ++s)
                 {
                     const T *qs = q + (b * L + s) * D;
@@ -265,7 +292,7 @@ namespace Tape
                 for (int s = 0; s < L; ++s)
                 {
                     const T *qs = q + (b * L + s) * D;
-                    std::vector<float> dphiq(D, 0.f);
+                    std::fill(dphiq, dphiq + D, 0.f);
                     for (int t = 0; t <= s; ++t)
                     {
                         const T *kt = k + (b * L + t) * D;
@@ -312,6 +339,13 @@ namespace Tape
             float clamp_min = 1e-6f;
             int chunk = 512;
         };
+        template <typename T>
+        struct linh_state
+        {
+            linh_cfg cfg;
+            std::vector<float> scratch;   // per-thread working set
+            void adopt(const linh_state &fresh) { cfg = fresh.cfg; }
+        };
 
         inline float phi_f(float x) { return x > 0.f ? x + 1.f : std::exp(x); }
         inline float dphi_f(float x) { return x > 0.f ? 1.f : std::exp(x); }
@@ -328,7 +362,8 @@ namespace Tape
         template <typename T>
         void linh_fw(ExecContext<T> &c)
         {
-            auto cfg = std::any_cast<linh_cfg>(*c.cache);
+            auto &st = state_ref<linh_state<T>>(*c.cache);
+            const linh_cfg &cfg = st.cfg;
             auto &Q = *c.in[0];
             auto &K = *c.in[1];
             auto &V = *c.in[2];
@@ -337,20 +372,25 @@ namespace Tape
             const size_t qs = (size_t)H * (size_t)Dk;
             const size_t vs = (size_t)H * (size_t)Dv;
             auto &O = *c.out[0];
-            O = tensor_t<T>({(size_t)B * L, vs});
+            out_like(O, {(size_t)B * L, vs});
             const T *q = Q.raw_data();
             const T *k = K.raw_data();
             const T *v = V.raw_data();
             T *o = O.raw_data();
             const float cmin = cfg.clamp_min;
 
+            // Per-thread scratch: S(Dk*Dv), phiq(Dk), phik(Dk), numv(Dv), nvec(Dk).
+            const size_t per = (size_t)Dk * Dv + 3 * (size_t)Dk + (size_t)Dv;
+            float *scr = scratch_of(st.scratch, (size_t)omp_team_size() * per);
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long bh = 0; bh < (long long)B * H; ++bh)
             {
                 const int b = (int)(bh / H), h = (int)(bh % H);
-                std::vector<float> S((size_t)Dk * (size_t)Dv, 0.f); // sum_{t<=s} k_t v_t^T
-                std::vector<float> phiq((size_t)Dk), phik((size_t)Dk), numv((size_t)Dv);
-                std::vector<float> nvec((size_t)Dk, 0.f);            // sum over earlier chunks
+                float *base = scr + (size_t)omp_tid() * per;
+                float *S = base, *phiq = S + (size_t)Dk * Dv, *phik = phiq + Dk,
+                      *numv = phik + Dk, *nvec = numv + Dv;
+                std::fill(S, S + (size_t)Dk * Dv, 0.f); // sum_{t<=s} k_t v_t^T
+                std::fill(nvec, nvec + Dk, 0.f);        // sum over earlier chunks
                 for (int start = 0; start < L; start += C)
                 {
                     const int end = std::min(start + C, L);
@@ -399,7 +439,8 @@ namespace Tape
         template <typename T>
         void linh_bw(ExecContext<T> &c)
         {
-            auto cfg = std::any_cast<linh_cfg>(*c.cache);
+            auto &st = state_ref<linh_state<T>>(*c.cache);
+            const linh_cfg &cfg = st.cfg;
             auto &Q = *c.in[0];
             auto &K = *c.in[1];
             auto &V = *c.in[2];
@@ -416,19 +457,28 @@ namespace Tape
             T *dV = (c.gin.size() > 2 && c.gin[2]) ? c.gin[2]->raw_data() : nullptr;
             const float cmin = cfg.clamp_min;
 
+            // Per-thread scratch: dnum(L*Dv), dden(L), qsumv(L), phiq(Dk),
+            // phik(Dk), S(Dk*Dv), nvec(Dk), numv(Dv), R(Dk*Dv), rqx(Dk).
+            const size_t per = (size_t)L * Dv + 2 * (size_t)L + 4 * (size_t)Dk +
+                               2 * (size_t)Dk * Dv + (size_t)Dv;
+            float *scr = scratch_of(st.scratch, (size_t)omp_team_size() * per);
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long bh = 0; bh < (long long)B * H; ++bh)
             {
                 const int b = (int)(bh / H), h = (int)(bh % H);
-                std::vector<float> dnum((size_t)L * (size_t)Dv, 0.f);
-                std::vector<float> dden((size_t)L, 0.f), qsumv((size_t)L, 0.f);
-                std::vector<float> phiq((size_t)Dk), phik((size_t)Dk);
-                std::vector<float> S((size_t)Dk * (size_t)Dv, 0.f);
-                std::vector<float> nvec((size_t)Dk, 0.f);
+                float *base = scr + (size_t)omp_tid() * per;
+                float *dnum = base, *dden = dnum + (size_t)L * Dv, *qsumv = dden + L;
+                float *phiq = qsumv + L, *phik = phiq + Dk;
+                float *S = phik + Dk, *nvec = S + (size_t)Dk * Dv, *numv = nvec + Dk;
+                float *R = numv + Dv, *rqx = R + (size_t)Dk * Dv;
+                std::fill(dnum, dnum + (size_t)L * Dv, 0.f);
+                std::fill(dden, dden + L, 0.f);
+                std::fill(qsumv, qsumv + L, 0.f);
+                std::fill(S, S + (size_t)Dk * Dv, 0.f);
+                std::fill(nvec, nvec + Dk, 0.f);
 
                 // ---- pass 1: recompute o, split d/dnum and d/dden -----------
                 {
-                    std::vector<float> numv((size_t)Dv);
                     for (int start = 0; start < L; start += C)
                     {
                         const int end = std::min(start + C, L);
@@ -484,8 +534,8 @@ namespace Tape
                 // ---- pass 2 (forward): dphi(q) ------------------------------
                 if (dQ)
                 {
-                    std::fill(S.begin(), S.end(), 0.f);
-                    std::fill(nvec.begin(), nvec.end(), 0.f);
+                    std::fill(S, S + (size_t)Dk * Dv, 0.f);
+                    std::fill(nvec, nvec + Dk, 0.f);
                     for (int start = 0; start < L; start += C)
                     {
                         const int end = std::min(start + C, L);
@@ -523,7 +573,8 @@ namespace Tape
                 }
 
                 // ---- pass 3 (reverse, per chunk): dphi(k), dphi(v) ----------
-                std::vector<float> R((size_t)Dk * (size_t)Dv, 0.f), rqx((size_t)Dk, 0.f);
+                std::fill(R, R + (size_t)Dk * Dv, 0.f);
+                std::fill(rqx, rqx + Dk, 0.f);
                 const int nchunks = (L + C - 1) / C;
                 for (int ci = nchunks - 1; ci >= 0; --ci)
                 {
@@ -594,7 +645,7 @@ namespace Tape
             const auto &x = *c.in[0];
             auto &y = *c.out[0];
             const size_t D = (size_t)cf.D;
-            y = tensor_t<T>({(size_t)cf.B * cf.H, (size_t)cf.L, D});
+            out_like(y, {(size_t)cf.B * cf.H, (size_t)cf.L, D});
             const T *px = x.raw_data();
             T *py = y.raw_data();
             for (int b = 0; b < cf.B; ++b)
@@ -629,7 +680,7 @@ namespace Tape
             auto cf = std::any_cast<heads_cfg>(*c.cache);
             auto &y = *c.out[0];
             const size_t D = (size_t)cf.D;
-            y = tensor_t<T>({(size_t)cf.B * cf.L, (size_t)cf.H * D});
+            out_like(y, {(size_t)cf.B * cf.L, (size_t)cf.H * D});
             const T *px = c.in[0]->raw_data();
             T *py = y.raw_data();
             for (int b = 0; b < cf.B; ++b)
@@ -673,7 +724,7 @@ namespace Tape
             const int D = cf.D;
             const size_t rows = x.size() / (size_t)D;
             auto &y = *c.out[0];
-            y = tensor_t<T>(x.shape());
+            out_like(y, x.shape());
             const T *px = x.raw_data();
             T *py = y.raw_data();
 #pragma omp parallel for if (omp_ok()) schedule(static)
@@ -726,7 +777,7 @@ namespace Tape
             const auto &x = *c.in[0];
             auto &y = *c.out[0];
             const size_t rows = x.size();
-            y = tensor_t<T>({rows, (size_t)cf.H});
+            out_like(y, {rows, (size_t)cf.H});
             const T *px = x.raw_data();
             T *py = y.raw_data();
             for (size_t r = 0; r < rows; ++r)
@@ -754,12 +805,15 @@ namespace Tape
     op<T> make_dense_mha(std::string n, std::string q, std::string k, std::string v, std::string o,
                          int B, int S, int H, int Dh, bool causal = true, float scale = 0.f)
     {
-        attn::mha_state<T> st;
-        st.B = B; st.S = S; st.H = H; st.Dh = Dh; st.causal = causal;
-        st.scale = scale != 0.f ? scale : 1.f / std::sqrt((float)Dh);
+        // shared_ptr state: the forward publishes the S^2*H attention matrix
+        // for the backward; a by-value cache deep-copied it twice per call.
+        auto st = std::make_shared<attn::mha_state<T>>();
+        st->B = B; st->S = S; st->H = H; st->Dh = Dh; st->causal = causal;
+        st->scale = scale != 0.f ? scale : 1.f / std::sqrt((float)Dh);
         auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v)}, {std::move(o)},
                               &attn::mha_fw<T>, &attn::mha_bw<T>, dtype_t::Float32);
         op_.cache = st;
+        op_.adopt = &adopt_ptr_state<attn::mha_state<T>>;
         op_.kind = "mha";
         return op_;
     }
@@ -770,7 +824,10 @@ namespace Tape
     {
         auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v)}, {std::move(o)},
                               &attn::lin_fw<T>, &attn::lin_bw<T>, dtype_t::Float32);
-        op_.cache = attn::lin_cfg{B, L, D, E, eps};
+        auto st = std::make_shared<attn::lin_state<T>>();
+        st->cfg = attn::lin_cfg{B, L, D, E, eps};
+        op_.cache = st;
+        op_.adopt = &adopt_ptr_state<attn::lin_state<T>>;
         op_.kind = "linear_attn";
         return op_;
     }
@@ -787,7 +844,10 @@ namespace Tape
         auto op_ = make_op<T>(std::move(n), {std::move(q), std::move(k), std::move(v)},
                               {std::move(o)}, &attn::linh_fw<T>, &attn::linh_bw<T>,
                               dtype_t::Float32);
-        op_.cache = attn::linh_cfg{B, L, H, Dk, Dv, clamp_min, chunk};
+        auto st = std::make_shared<attn::linh_state<T>>();
+        st->cfg = attn::linh_cfg{B, L, H, Dk, Dv, clamp_min, chunk};
+        op_.cache = st;
+        op_.adopt = &adopt_ptr_state<attn::linh_state<T>>;
         op_.kind = "linear_attn_heads";
         return op_;
     }

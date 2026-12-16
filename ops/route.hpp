@@ -41,7 +41,7 @@ namespace Tape
             for (int p = 0; p < 3; ++p)
             {
                 auto &y = *c.out[(size_t)p];
-                y = tensor_t<T>({rows, D});
+                out_like(y, {rows, D});
                 T *py = y.raw_data();
                 for (size_t r = 0; r < rows; ++r)
                     std::copy(px + r * D3 + (size_t)p * D, px + r * D3 + (size_t)p * D + D,
@@ -89,7 +89,7 @@ namespace Tape
             const size_t D = x.shape().back();
             const size_t rows = x.size() / D;
             auto &y = *c.out[0];
-            y = tensor_t<T>(x.shape());
+            out_like(y, x.shape());
             const T *px = x.raw_data();
             const T *pg = g.raw_data();
             T *py = y.raw_data();
@@ -145,7 +145,7 @@ namespace Tape
             auto &x = *c.in[0];
             const float s = num(c.in[1]->raw_data()[0]);
             auto &y = *c.out[0];
-            y = tensor_t<T>(x.shape());
+            out_like(y, x.shape());
             const T *px = x.raw_data();
             T *py = y.raw_data();
             const long long n = (long long)x.size();
@@ -193,11 +193,11 @@ namespace Tape
         void take_col_fw(ExecContext<T> &c)
         {
             auto &x = *c.in[0];
-            auto idx = std::any_cast<std::vector<int64_t>>(*c.cache);
+            const auto &idx = std::any_cast<const std::vector<int64_t> &>(*c.cache);
             const size_t C = x.shape().back();
             const size_t rows = idx.size();
             auto &y = *c.out[0];
-            y = tensor_t<T>({rows, (size_t)1});
+            out_like(y, {rows, (size_t)1});
             const T *px = x.raw_data();
             T *py = y.raw_data();
             for (size_t r = 0; r < rows; ++r) py[r] = px[r * C + (size_t)idx[r]];
@@ -206,7 +206,7 @@ namespace Tape
         void take_col_bw(ExecContext<T> &c)
         {
             if (c.gin.empty() || !c.gin[0]) return;
-            auto idx = std::any_cast<std::vector<int64_t>>(*c.cache);
+            const auto &idx = std::any_cast<const std::vector<int64_t> &>(*c.cache);
             const size_t C = c.in[0]->shape().back();
             const T *g = c.gout[0]->raw_data();
             T *dx = c.gin[0]->raw_data();
@@ -242,7 +242,7 @@ namespace Tape
             auto &x = *c.in[0];
             const size_t D = x.shape().back();
             auto &y = *c.out[0];
-            y = tensor_t<T>({(size_t)cfg.B, D});
+            out_like(y, {(size_t)cfg.B, D});
             const T *px = x.raw_data();
             T *py = y.raw_data();
             for (int b = 0; b < cfg.B; ++b)
@@ -314,11 +314,11 @@ namespace Tape
         template <typename T>
         void router_balance_fw(ExecContext<T> &c)
         {
-            auto cfg = std::any_cast<router_balance_cfg>(*c.cache);
+            const auto &cfg = std::any_cast<const router_balance_cfg &>(*c.cache);
             auto &s = *c.in[0];
             const size_t B = s.shape()[0], G = s.shape()[1];
             auto &y = *c.out[0];
-            y = tensor_t<T>({1});
+            out_like(y, {1});
             const T *p = s.raw_data();
             double acc = 0.0;
             for (size_t j = 0; j < G; ++j)
@@ -335,7 +335,7 @@ namespace Tape
         void router_balance_bw(ExecContext<T> &c)
         {
             if (c.gin.empty() || !c.gin[0]) return;
-            auto cfg = std::any_cast<router_balance_cfg>(*c.cache);
+            const auto &cfg = std::any_cast<const router_balance_cfg &>(*c.cache);
             auto &s = *c.in[0];
             const size_t B = s.shape()[0], G = s.shape()[1];
             const float g = num(c.gout[0]->raw_data()[0]) * aux_scale_of(c.bcfg) * cfg.scale;

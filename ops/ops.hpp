@@ -40,6 +40,9 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace Tape
 {
@@ -138,6 +141,33 @@ namespace Tape
     }
     inline bool omp_ok() noexcept { return !worker_flag(); }
 
+    // Team position / size for kernels that keep a per-thread scratch buffer:
+    // the buffer is sized omp_team_size() * per_thread and indexed with
+    // omp_tid(), so the kernel never allocates on the hot path (0 / 1 outside a
+    // parallel region or without OpenMP).
+    inline int omp_tid() noexcept
+    {
+#ifdef _OPENMP
+        return omp_get_thread_num();
+#else
+        return 0;
+#endif
+    }
+    inline int omp_team_size() noexcept
+    {
+#ifdef _OPENMP
+        return omp_get_max_threads();
+#else
+        return 1;
+#endif
+    }
+    // Ensure `buf` holds at least `n` floats; no-op once it does.
+    inline float *scratch_of(std::vector<float> &buf, size_t n)
+    {
+        if (buf.size() < n) buf.resize(n);
+        return buf.data();
+    }
+
     // Forward declaration of the executor handle used by op factories.
     template <typename T>
     class Tape;
@@ -218,6 +248,12 @@ namespace Tape
 
         std::any cache;                         // fw -> bw state
 
+        // Optional hook that lets the engine keep an op's state across graph
+        // rebuilds (Tape::add looks the name up in its state pool).  Stateful
+        // ops keep their large scratch buffers inside `cache`; without this a
+        // rebuild would re-allocate them on every microbatch.
+        void (*adopt)(std::any &keep, std::any &&fresh) = nullptr;
+
         ExecContext<T> make_ctx(const BackwardConfig *bcfg = nullptr) noexcept
         {
             tensor_t **inp = in_eff.empty() ? in.data() : in_eff.data();
@@ -280,6 +316,74 @@ namespace Tape
     {
         if (t.raw_data())
             std::fill(t.raw_data(), t.raw_data() + t.size(), T(0));
+    }
+
+    // Adopt a persistent per-op state across graph rebuilds.
+    //
+    // Every step rebuilds the op table (clear_ops + add) with the same names, so
+    // a stateful op's cache -- which now carries the scratch buffers -- would be
+    // re-allocated and freed on every microbatch.  Tape keeps one `std::any` per
+    // op name; the freshly built state only contributes its per-step fields
+    // through S::adopt(const S&), the buffers stay where they are.
+    template <typename S>
+    inline void adopt_ptr_state(std::any &keep, std::any &&fresh)
+    {
+        if (keep.type() != fresh.type())
+        {
+            keep = std::move(fresh); // different op kind at this name
+            return;
+        }
+        auto &k = std::any_cast<std::shared_ptr<S> &>(keep);
+        const std::shared_ptr<S> f = std::any_cast<std::shared_ptr<S>>(fresh);
+        if (!k)
+        {
+            k = f;
+            return;
+        }
+        if (f && f != k) k->adopt(*f);
+    }
+
+    // Mutable per-op state lives behind a shared_ptr so a kernel can read and
+    // update it in place.  `std::any_cast<S>(*c.cache)` returns a *copy*, which
+    // for a payload that carries vectors or tensors (dense_mha's P is S^2*H
+    // floats) means a deep copy on every forward and every backward call;
+    // going through the shared_ptr costs one refcount.
+    template <typename S>
+    inline S &state_ref(std::any &cache)
+    {
+        return *std::any_cast<std::shared_ptr<S> &>(cache);
+    }
+    template <typename S>
+    inline const S &state_cref(const std::any &cache)
+    {
+        return *std::any_cast<const std::shared_ptr<S> &>(cache);
+    }
+
+    // Reshape an operator output / state buffer in place.
+    //
+    // The op tables are rebuilt every step with the *same* names (clear_ops()
+    // resets the name counter), so the tensor already holds a buffer of the
+    // right shape and the kernel only has to overwrite it.  `y = Tensor(sh)`
+    // instead allocates and zero-fills a fresh buffer on every forward and
+    // frees the old one -- for a 4096x1024 activation that is 16 MB of
+    // malloc + memset + free per operator per microbatch for nothing.
+    //
+    // Storage is kept only when the shape matches exactly; a different shape
+    // (new seq_len, new batch) still reallocates, which is what makes the
+    // reuse safe for dynamic graphs.
+    template <typename T>
+    inline TensorN::Tensor<T> &out_like(TensorN::Tensor<T> &t, const std::vector<size_t> &shape)
+    {
+        size_t n = 1;
+        for (size_t d : shape) n *= d;
+        if (t.shape() == shape && t.size() == n) return t;
+        t = TensorN::Tensor<T>(shape);
+        return t;
+    }
+    template <typename T>
+    inline TensorN::Tensor<T> &out_like(TensorN::Tensor<T> &t, std::initializer_list<size_t> shape)
+    {
+        return out_like<T>(t, std::vector<size_t>(shape));
     }
 
     // dst += src, with mandatory matching size. The Tape serialises writers of

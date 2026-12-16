@@ -24,7 +24,7 @@ namespace Tape
             int causal_off = std::any_cast<int>(*c.cache);
             auto [rows, cols] = rows_cols(x.shape());
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(x.shape());
+            out_like(y, x.shape());
             const T *px = x.raw_data();
             T *py = y.raw_data();
 #pragma omp parallel for if (omp_ok()) schedule(static)
@@ -84,7 +84,7 @@ namespace Tape
             auto &x = *c.in[0];
             auto [rows, cols] = rows_cols(x.shape());
             auto &y = *c.out[0];
-            y = TensorN::Tensor<T>(x.shape());
+            out_like(y, x.shape());
             const T *px = x.raw_data();
             T *py = y.raw_data();
 #pragma omp parallel for if (omp_ok()) schedule(static)
@@ -128,23 +128,26 @@ namespace Tape
             int K = 0;
             long long rows = 0;
             std::vector<int64_t> idx; // rows*K
+            std::vector<std::pair<float, int64_t>> buf; // scratch, sized to cols
+            void adopt(const topk_state &fresh) { K = fresh.K; }
         };
 
         template <typename T>
         void topk_norm_fw(ExecContext<T> &c)
         {
             auto &gs = *c.in[0];
-            topk_state st = std::any_cast<topk_state>(*c.cache);
-            const int K = st.K;
+            auto st = std::any_cast<std::shared_ptr<topk_state>>(*c.cache);
+            const int K = st->K;
             auto [rows, cols] = rows_cols(gs.shape());
             if ((size_t)K > cols) tape_fail("topk_norm: K > columns");
             auto &w = *c.out[0];
-            w = TensorN::Tensor<T>({rows, (size_t)K});
+            out_like(w, {rows, (size_t)K});
             const T *p = gs.raw_data();
             T *o = w.raw_data();
-            st.rows = (long long)rows;
-            st.idx.resize(rows * K);
-            std::vector<std::pair<float, int64_t>> buf(cols);
+            st->rows = (long long)rows;
+            st->idx.resize(rows * K);
+            std::vector<std::pair<float, int64_t>> &buf = st->buf;
+            buf.resize(cols);
             for (size_t r = 0; r < rows; ++r)
             {
                 for (size_t i = 0; i < cols; ++i) buf[i] = {num(p[r * cols + i]), (int64_t)i};
@@ -156,36 +159,35 @@ namespace Tape
                 for (int j = 0; j < K; ++j)
                 {
                     o[r * K + j] = from_num<T>(buf[j].first * inv);
-                    st.idx[r * K + j] = buf[j].second;
+                    st->idx[r * K + j] = buf[j].second;
                 }
             }
-            *c.cache = st;
         }
 
         template <typename T>
         void topk_norm_bw(ExecContext<T> &c)
         {
             if (c.gin.empty() || !c.gin[0]) return;
-            auto st = std::any_cast<topk_state>(*c.cache);
+            auto st = std::any_cast<std::shared_ptr<topk_state>>(*c.cache);
             auto &gs = *c.in[0];
             const T *p = gs.raw_data();
             const int cols = (int)gs.shape().back();
             const T *dw = c.gout[0]->raw_data();
             T *dgs = c.gin[0]->raw_data();
-            for (long long r = 0; r < st.rows; ++r)
+            for (long long r = 0; r < st->rows; ++r)
             {
                 float s = 0.f, dot = 0.f;
-                for (int j = 0; j < st.K; ++j)
+                for (int j = 0; j < st->K; ++j)
                 {
-                    float v = num(p[r * cols + st.idx[r * st.K + j]]);
+                    float v = num(p[r * cols + st->idx[r * st->K + j]]);
                     s += v;
-                    dot += num(dw[r * st.K + j]) * v;
+                    dot += num(dw[r * st->K + j]) * v;
                 }
                 float inv = s > 0.f ? 1.f / s : 0.f;
-                for (int j = 0; j < st.K; ++j)
+                for (int j = 0; j < st->K; ++j)
                 {
-                    int64_t id = st.idx[r * st.K + j];
-                    float g = num(dw[r * st.K + j]) * inv - dot * inv * inv;
+                    int64_t id = st->idx[r * st->K + j];
+                    float g = num(dw[r * st->K + j]) * inv - dot * inv * inv;
                     dgs[r * cols + id] = from_num<T>(num(dgs[r * cols + id]) + g);
                 }
             }
@@ -210,11 +212,14 @@ namespace Tape
     template <typename T>
     op<T> make_topk_norm(std::string n, std::string gs, std::string w, int K)
     {
-        sm::topk_state st;
-        st.K = K;
+        // shared_ptr payload: the forward publishes the per-row top-k indices
+        // for the backward.  By value, each pass deep-copied the rows*K vector.
+        auto st = std::make_shared<sm::topk_state>();
+        st->K = K;
         auto o = make_op<T>(std::move(n), {std::move(gs)}, {std::move(w)},
                             &sm::topk_norm_fw<T>, &sm::topk_norm_bw<T>, dtype_t::Float32);
         o.cache = st;
+        o.adopt = &adopt_ptr_state<sm::topk_state>;
         return o;
     }
 

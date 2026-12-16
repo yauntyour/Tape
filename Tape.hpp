@@ -533,6 +533,10 @@ namespace Tape
             std::unordered_map<std::string, tensor_t> grads;
             std::unordered_map<std::string, op<T>> ops;
             std::vector<std::string> order; // operator insertion order
+            // Per-op state that survives a graph rebuild (see Tape::add): the
+            // op table is cleared every step, but a stateful op's cache holds
+            // its scratch buffers, which must not be re-allocated each time.
+            std::unordered_map<std::string, std::any> state_pool;
 
             std::unordered_set<std::string> param_names; // names marked as parameters
             // ---- BF16 参数副本缓存 (无锁) ------------------------------------
@@ -1529,6 +1533,20 @@ namespace Tape
             if (ops.count(o.name))
                 tape_fail("duplicate op name: " + o.name);
             if (!o.kind_id) o.kind_id = op_kind_of(o.kind);
+            // Reuse the persistent state registered under this op name: the
+            // graph is rebuilt every step with the same names, and a stateful
+            // op's cache carries its scratch buffers (ce_head's N*chunk tile,
+            // fcda's per-thread workspace, ...).  The freshly built state only
+            // contributes its per-step fields -- see adopt_ptr_state in ops.hpp.
+            if (o.adopt && o.cache.has_value())
+            {
+                std::any &slot = g_->state_pool[o.name];
+                if (!slot.has_value())
+                    slot = o.cache;
+                else
+                    o.adopt(slot, std::any(std::move(o.cache)));
+                o.cache = slot;
+            }
             // Resolve zero-copy operand pointers (references into the store
             // stay valid across rehash because unordered_map is node-based).
             o.in.clear();
@@ -1871,6 +1889,7 @@ namespace Tape
             param_names_.clear();
             bf16_slot_of_.clear();
             bf16_slots_.clear();
+            g_->state_pool.clear();   // persistent op states die with the graph
         }
 
         // ==================================================================
@@ -4009,6 +4028,17 @@ namespace Tape
             if (sp.size() != (size_t)N * (size_t)E)
                 tape_fail("dispatch: scores must be [N,E]");
             return moe::make_dispatch(sp.data(), N, E, K, bucket);
+        }
+        // Same, into a Dispatch that lives across steps: every vector keeps its
+        // capacity (see moe::dispatch_into), so a training loop allocates once.
+        template <typename T>
+        void dispatch_into(Var<T> scores, int N, int E, int K, moe::Dispatch &d,
+                           int bucket = 64)
+        {
+            auto sp = scores.span();
+            if (sp.size() != (size_t)N * (size_t)E)
+                tape_fail("dispatch: scores must be [N,E]");
+            moe::dispatch_into(sp.data(), N, E, K, d, bucket);
         }
         // Two-stage mixture of active experts: (delta, aux) as graph tensors.
         template <typename T>
