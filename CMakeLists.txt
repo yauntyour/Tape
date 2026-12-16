@@ -399,13 +399,41 @@ if(TAPE_ENABLE_CUDA)
             "without nvcc: tests/run_tests.sh builds tests/vision_kernels.cpp "
             "against the host CUDA emulation in tests/emu.")
     endif()
+    # CUDA architectures, chosen *before* enable_language(CUDA).
+    #
+    # CMake's own default during CUDA compiler detection is 52 (Maxwell), and
+    # the guard below only fires when the caller did not pick something, which
+    # is exactly the case CMake's default hides: ops/cuda_kernels.cu uses
+    # atomicAdd(double *, double), available from sm_60 on, so arch=52 fails
+    # the build on any modern GPU.  Ask nvidia-smi for the compute capabilities
+    # of the GPUs in this machine and target those (deduplicated); with no GPU
+    # visible fall back to 60 (the lowest arch these kernels support).
+    # Override any time with -DCMAKE_CUDA_ARCHITECTURES=80;120 ...
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(_tape_cuda_arches "")
+        find_program(TAPE_NVIDIA_SMI nvidia-smi)
+        if(TAPE_NVIDIA_SMI)
+            execute_process(
+                COMMAND "${TAPE_NVIDIA_SMI}" --query-gpu=compute_cap --format=csv,noheader
+                OUTPUT_VARIABLE _tape_caps ERROR_QUIET RESULT_VARIABLE _tape_rc)
+            if(_tape_rc EQUAL 0)
+                string(REGEX MATCHALL "[0-9]+\\.[0-9]+" _tape_caps "${_tape_caps}")
+                foreach(_c IN LISTS _tape_caps)
+                    string(REPLACE "." "" _c "${_c}")
+                    list(APPEND _tape_cuda_arches "${_c}")
+                endforeach()
+                list(REMOVE_DUPLICATES _tape_cuda_arches)
+            endif()
+        endif()
+        if(NOT _tape_cuda_arches)
+            set(_tape_cuda_arches "60")
+        endif()
+        set(CMAKE_CUDA_ARCHITECTURES "${_tape_cuda_arches}" CACHE STRING
+            "CUDA architectures (default: the GPUs in this machine, else 60)")
+        message(STATUS "Tape: CUDA architectures ${CMAKE_CUDA_ARCHITECTURES}")
+    endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
-    # Default to the architecture of the GPU in this machine (sm_120 for
-    # Blackwell, ...) unless the caller picks one explicitly.
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES native)
-    endif()
     # A STATIC library (not OBJECT): its CUDA-language objects would be dropped
     # from the link line of a CXX-only consumer when passed as an object library.
     add_library(TapeCuda STATIC
