@@ -197,9 +197,11 @@ BF16/F16/F32 三种 dtype 都能读。
 0.3.34 的 `cblas_sgemm_batch_strided` 是将来做这条路径的入口。
 
 > 构建期想确认 BLAS 真的被用上：配置输出里应有 `Tape: BLAS found (...)`（或
-> `Tape: OpenBLAS ...`）与 `Tape: cblas.h in <prefix>/include` 两行；缺任一行时
-> 头文件里的 `__has_include(<openblas/cblas.h>)` 会静默取 false。加
-> `-DTAPE_REQUIRE_BLAS=ON` 可以把这个静默降级变成配置期报错。
+> `Tape: OpenBLAS ...`）、`Tape: cblas.h in <prefix>/include` 与
+> `Tape: CPU BLAS backend enabled (...)`；这个开关由 CMake 写成
+> `TAPE_HAS_OPENBLAS=1/0`（`Tape::Blas` 接口目标携带库、头目录与宏），
+> 所以头文件与链接命令行必然一致。加 `-DTAPE_REQUIRE_BLAS=ON`
+> 可以把这个静默降级变成配置期报错。
 
 CUDA 后端的分发在 `ops/cuda.hpp`（`supports()` / `forward()` / `backward()`），
 设备侧 scratch（MHA 的 `lse`/`dsum`、patch 缓冲）走 `slot()` 复用。

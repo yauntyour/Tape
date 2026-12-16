@@ -38,12 +38,15 @@ endif()
 # ----------------------------------------------------------------------------
 # Optional CPU GEMM backend (OpenBLAS).
 #
-# ops/matmul.hpp, ops/loss.hpp and ops/vision.hpp select the cblas path with
-# __has_include(<openblas/cblas.h>), so CMake must provide two things: the link
+# ops/matmul.hpp, ops/loss.hpp and ops/vision.hpp take the cblas path when
+# TAPE_HAS_OPENBLAS is 1.  That macro is decided here (section 4), never by
+# __has_include in the translation unit, so the header view and the link line
+# can never disagree.  Two things have to be found for it to be 1: the link
 # library and the header directory.  A build can get only one of them (a vcpkg
-# tree never populated for the triplet, a configure that forgot the toolchain)
-# and then every FP32 GEMM silently falls back to the portable kernel, so
-# TAPE_REQUIRE_BLAS=ON turns that downgrade into a configure error.
+# tree never populated for the triplet, a configure that forgot the toolchain,
+# a system header tree with no library linked into one target) and then every
+# FP32 GEMM silently falls back to the portable kernel, so TAPE_REQUIRE_BLAS=ON
+# turns that downgrade into a configure error.
 #
 # Both searches also need guarding on MSVC.  CMake's Windows search uses the
 # prefixes "" / "lib" and the suffixes ".dll.lib" / ".lib" / ".a", so with an
@@ -156,9 +159,9 @@ else()
         message(STATUS "Tape: no BLAS; portable blocked GEMM fallback")
     endif()
 endif()
-if(TAPE_BLAS_LIB)
-    target_link_libraries(Tape INTERFACE ${TAPE_BLAS_LIB})
-endif()
+# The library half is attached to Tape further down, once the header half is
+# known too: both halves go out through the Tape::Blas interface target so that
+# no consumer can end up compiling the cblas path without the link library.
 
 # 3) Header half: the same guards.  vcpkg puts the header under
 #    include/openblas, system packages under include/.
@@ -186,13 +189,42 @@ if(TAPE_CBLAS_INCLUDE_DIR AND MSVC)
     endif()
 endif()
 if(TAPE_CBLAS_INCLUDE_DIR)
-    target_include_directories(Tape INTERFACE ${TAPE_CBLAS_INCLUDE_DIR})
     message(STATUS "Tape: cblas.h in ${TAPE_CBLAS_INCLUDE_DIR}")
 else()
     message(STATUS "Tape: no cblas.h on the include path; ops/*.hpp keep the portable GEMM kernel")
 endif()
 
-if(TAPE_REQUIRE_BLAS AND (NOT TAPE_BLAS_LIB OR NOT TAPE_CBLAS_INCLUDE_DIR))
+# 4) Bundle both halves into one INTERFACE target.
+#
+#    ops/*.hpp used to pick the cblas path with __has_include(<openblas/cblas.h>)
+#    alone, which is a *per-translation-unit* answer while the link library is a
+#    *per-target* property.  A system header tree is on the compiler's default
+#    include path, so any target that forgot to link the library (tape_vision_kernels,
+#    which deliberately does not link Tape::Tape because it must not pull the
+#    nvcc objects) compiled cblas_sgemm / openblas_* calls and then failed with
+#    "undefined reference to `cblas_sgemm'" at link time.
+#
+#    So CMake now decides once, from what it actually found, and every consumer
+#    inherits the same answer: TAPE_HAS_OPENBLAS=1 plus the library and the
+#    include dir, or TAPE_HAS_OPENBLAS=0 and the portable blocked SIMD kernel.
+#    ops/matmul.hpp, ops/loss.hpp and ops/vision.hpp honour a predefined
+#    TAPE_HAS_OPENBLAS, so the header and the link line can no longer disagree.
+add_library(TapeBlas INTERFACE)
+add_library(Tape::Blas ALIAS TapeBlas)
+if(TAPE_BLAS_LIB AND TAPE_CBLAS_INCLUDE_DIR)
+    set(TAPE_BLAS_ENABLED TRUE)
+    target_link_libraries(TapeBlas INTERFACE ${TAPE_BLAS_LIB})
+    target_include_directories(TapeBlas INTERFACE ${TAPE_CBLAS_INCLUDE_DIR})
+    target_compile_definitions(TapeBlas INTERFACE TAPE_HAS_OPENBLAS=1)
+    message(STATUS "Tape: CPU BLAS backend enabled (${TAPE_BLAS_LIB}, TAPE_HAS_OPENBLAS=1)")
+else()
+    set(TAPE_BLAS_ENABLED FALSE)
+    target_compile_definitions(TapeBlas INTERFACE TAPE_HAS_OPENBLAS=0)
+    message(STATUS "Tape: CPU BLAS backend disabled (TAPE_HAS_OPENBLAS=0, portable GEMM)")
+endif()
+target_link_libraries(Tape INTERFACE TapeBlas)
+
+if(TAPE_REQUIRE_BLAS AND NOT TAPE_BLAS_ENABLED)
     message(FATAL_ERROR
         "TAPE_REQUIRE_BLAS=ON but the CPU BLAS backend is incomplete "
         "(library: '${TAPE_BLAS_LIB}', cblas.h dir: '${TAPE_CBLAS_INCLUDE_DIR}').\n"
@@ -317,6 +349,11 @@ if(TAPE_BUILD_TESTS)
     else()
         target_compile_features(tape_vision_kernels PRIVATE cxx_std_26)
     endif()
+    # BLAS only, never Tape::Tape: this target must not pull the nvcc objects,
+    # but it does include ops/vision.hpp, so it needs the same
+    # library/include/define bundle as Tape (otherwise the cblas fast path is
+    # compiled against a link line that has no -lopenblas).
+    target_link_libraries(tape_vision_kernels PRIVATE Tape::Blas)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(tape_vision_kernels PRIVATE OpenMP::OpenMP_CXX)
         target_compile_definitions(tape_vision_kernels PRIVATE TAPE_HAS_OPENMP=1)

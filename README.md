@@ -87,10 +87,14 @@ target_link_libraries(my_app PRIVATE Tape::Tape)
 
 `CMakeLists.txt` 会自动探测 OpenMP/BLAS，并把 `tests/` 下的自检程序注册进 CTest。
 BLAS 探测分两半——链接库（`find_package(BLAS)` / `find_library(openblas)`）与头文件
-（`find_path(.../cblas.h)`）；缺任一半，`ops/*.hpp` 里的 `__has_include(<openblas/cblas.h>)`
-就静默取 false、全部 FP32 GEMM 退回便携内核。配置输出里应能看到
-`Tape: BLAS found (...)`（或 `Tape: OpenBLAS ...`）和 `Tape: cblas.h in ...` 两行，
-加 `-DTAPE_REQUIRE_BLAS=ON` 则把这种降级直接变成配置期 `FATAL_ERROR`。
+（`find_path(.../cblas.h)`）。只有两半都找到，CMake 才定义 `TAPE_HAS_OPENBLAS=1` 并把库和
+头文件目录一起挂到 `Tape::Blas` 接口目标上；缺任一半就是 `TAPE_HAS_OPENBLAS=0`，全部
+FP32 GEMM 退回便携内核。头文件不再各自用 `__has_include` 猜，所以"编译进 cblas 调用、
+却没链上库"这种 `undefined reference to cblas_sgemm` 不可能再发生；自己建目标时照抄
+`target_link_libraries(<tgt> PRIVATE Tape::Blas)` 即可（它会一并带上 OpenBLAS）。
+配置输出里应能看到 `Tape: BLAS found (...)`（或 `Tape: OpenBLAS ...`）、
+`Tape: cblas.h in ...` 与 `Tape: CPU BLAS backend enabled (...)` 三行，
+加 `-DTAPE_REQUIRE_BLAS=ON` 则把降级直接变成配置期 `FATAL_ERROR`。
 MSVC 上还会忽略来自 MinGW/MSYS2 前缀的候选：CMake 的 Windows 默认搜索后缀含 `.a`，
 于是只要 PATH 上有 `msys2/ucrt64/bin`，`find_library(openblas)` 就会返回
 `.../ucrt64/lib/libopenblas.a`（MinGW 归档，MSVC 链接不了）、`find_path` 也会返回对应的
@@ -107,11 +111,11 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 
 # 带 CUDA 后端（Windows 上 nvcc 需要 MSVC 作为宿主编译器；vcpkg 提供 OpenBLAS）
-cmake -S . -B build_gpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DTAPE_ENABLE_CUDA=ON -DTAPE_REQUIRE_BLAS=ON \
-      -DCMAKE_TOOLCHAIN_FILE=D:/x64/vcpkg/scripts/buildsystems/vcpkg.cmake
-cmake --build build_gpu -j
-ctest --test-dir build_gpu --output-on-failure
+      -DCMAKE_TOOLCHAIN_FILE=/vcpkg/scripts/buildsystems/vcpkg.cmake
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 
 # WSL / Linux（Arch: pacman -S openblas；Debian: apt install libopenblas-dev）
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAPE_REQUIRE_BLAS=ON
@@ -495,6 +499,11 @@ cmake --build build -j && ctest --test-dir build --output-on-failure
 
 # 同一套测试的 g++/MinGW 脚本版（自动探测 OpenBLAS；CPU-only，除非另行打开 CUDA）
 tests/run_tests.sh
+# Windows 上 core.autocrlf=true 会把文本签出成 CRLF，而同一份工作树常被 WSL 通过
+# /mnt/d/... 直接用；脚本一旦是 CRLF，shebang 变成 "#!/usr/bin/env bash\r"，会报
+#   env: 'bash\r': No such file or directory
+# 仓库根的 .gitattributes 把 *.sh / *.py 钉成 eol=lf，老克隆重新签出一次即可：
+#   git checkout -- tests/run_tests.sh          （或 sed -i 's/\r$//' tests/run_tests.sh）
 
 # 生成共享权重（仅首次）
 python tools/bench_torch.py --save --weights weights.safetensors
