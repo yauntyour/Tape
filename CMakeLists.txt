@@ -35,30 +35,174 @@ if(OpenMP_CXX_FOUND)
     target_compile_definitions(Tape INTERFACE TAPE_HAS_OPENMP=1)
 endif()
 
-# Optional CPU GEMM backend. ops/matmul.hpp auto-detects cblas.h and uses
-# OpenBLAS when available; link the library so the header-only include resolves.
+# ----------------------------------------------------------------------------
+# Optional CPU GEMM backend (OpenBLAS).
+#
+# ops/matmul.hpp, ops/loss.hpp and ops/vision.hpp select the cblas path with
+# __has_include(<openblas/cblas.h>), so CMake must provide two things: the link
+# library and the header directory.  A build can get only one of them (a vcpkg
+# tree never populated for the triplet, a configure that forgot the toolchain)
+# and then every FP32 GEMM silently falls back to the portable kernel, so
+# TAPE_REQUIRE_BLAS=ON turns that downgrade into a configure error.
+#
+# Both searches also need guarding on MSVC.  CMake's Windows search uses the
+# prefixes "" / "lib" and the suffixes ".dll.lib" / ".lib" / ".a", so with an
+# MSYS2 ucrt64/bin on PATH (common on these dev machines) find_library()
+# returns D:/x64/msys2/ucrt64/lib/libopenblas.a — a MinGW archive MSVC cannot
+# link — and find_path() returns the matching MinGW include dir, which makes
+# the headers compile the cblas path against a library that will never link.
+# Guards: restrict the search to MSVC's own naming (no "lib" prefix, .lib
+# only), reject candidates under a MinGW/MSYS2 root, and prefer explicit
+# prefixes (CMAKE_PREFIX_PATH / vcpkg toolchain / -D) over PATH-derived ones.
+# ----------------------------------------------------------------------------
+
+# True when <path> lives under an MSYS2/MinGW root: MSVC cannot consume those
+# headers or archives, while a genuine MSVC/MinGW build never needs them mixed.
+function(tape_is_mingw_root path out_var)
+    string(TOLOWER "${path}" _low)
+    string(REPLACE "\\" "/" _low "${_low}")
+    set(_hit FALSE)
+    foreach(_p "/msys2/" "/msys64/" "/msys32/" "/mingw32/" "/mingw64/" "/ucrt64/"
+               "/clang32/" "/clang64/" "/clangarm64/" "/usr/")
+        string(FIND "${_low}" "${_p}" _i)
+        if(NOT _i EQUAL -1)
+            set(_hit TRUE)
+        endif()
+    endforeach()
+    set(${out_var} ${_hit} PARENT_SCOPE)
+endfunction()
+
+# True when <path> is a BLAS library the active toolchain can link.
+function(tape_blas_linkable path out_var)
+    set(_ok FALSE)
+    if(EXISTS "${path}")
+        set(_ok TRUE)
+        if(MSVC)
+            get_filename_component(_ext "${path}" EXT)
+            string(TOLOWER "${_ext}" _ext)
+            if(NOT _ext STREQUAL ".lib")
+                set(_ok FALSE)          # .a / .dll.a is MinGW-only
+            endif()
+            tape_is_mingw_root("${path}" _mingw)
+            if(_mingw)
+                set(_ok FALSE)
+            endif()
+        endif()
+    endif()
+    set(${out_var} ${_ok} PARENT_SCOPE)
+endfunction()
+
+option(TAPE_REQUIRE_BLAS "Fail configure when no linkable BLAS library + cblas.h is found" OFF)
+
+set(TAPE_BLAS_LIB "")
+
+# 1) find_package(BLAS), trusted only if every absolute entry it reports is
+#    linkable by this toolchain.
 find_package(BLAS QUIET)
+set(_tape_blas_pkg_ok FALSE)
 if(BLAS_FOUND)
-    target_link_libraries(Tape INTERFACE ${BLAS_LIBRARIES})
+    set(_tape_blas_pkg_ok TRUE)
+    foreach(_l IN LISTS BLAS_LIBRARIES)
+        if(IS_ABSOLUTE "${_l}")
+            tape_blas_linkable("${_l}" _l_ok)
+            if(NOT _l_ok)
+                set(_tape_blas_pkg_ok FALSE)
+            endif()
+        endif()
+    endforeach()
+endif()
+if(_tape_blas_pkg_ok)
+    set(TAPE_BLAS_LIB ${BLAS_LIBRARIES})
     message(STATUS "Tape: BLAS found (${BLAS_LIBRARIES})")
 else()
-    find_library(TAPE_OPENBLAS openblas)
+    if(BLAS_FOUND)
+        message(STATUS "Tape: ignoring find_package(BLAS) result (${BLAS_LIBRARIES}): "
+                       "not linkable by ${CMAKE_CXX_COMPILER_ID}")
+    endif()
+
+    # 2) our own search.
+    set(_tape_saved_lib_prefixes "${CMAKE_FIND_LIBRARY_PREFIXES}")
+    set(_tape_saved_lib_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+    if(MSVC)
+        set(CMAKE_FIND_LIBRARY_PREFIXES "")
+        set(CMAKE_FIND_LIBRARY_SUFFIXES ".lib")
+        # A stale cache entry from an earlier (un-toolchained) configure can
+        # still point at the MinGW archive.
+        if(TAPE_OPENBLAS)
+            tape_blas_linkable("${TAPE_OPENBLAS}" _cached_ok)
+            if(NOT _cached_ok)
+                message(STATUS "Tape: discarding cached TAPE_OPENBLAS=${TAPE_OPENBLAS} "
+                               "(not linkable by MSVC)")
+                unset(TAPE_OPENBLAS CACHE)
+            endif()
+        endif()
+    endif()
+    find_library(TAPE_OPENBLAS NAMES openblas)
+    set(CMAKE_FIND_LIBRARY_PREFIXES "${_tape_saved_lib_prefixes}")
+    set(CMAKE_FIND_LIBRARY_SUFFIXES "${_tape_saved_lib_suffixes}")
+    if(TAPE_OPENBLAS AND MSVC)
+        tape_blas_linkable("${TAPE_OPENBLAS}" _found_ok)
+        if(NOT _found_ok)
+            message(STATUS "Tape: ignoring OpenBLAS candidate ${TAPE_OPENBLAS}: "
+                           "not linkable by MSVC")
+            unset(TAPE_OPENBLAS CACHE)
+            find_library(TAPE_OPENBLAS NAMES openblas NO_DEFAULT_PATH)
+        endif()
+    endif()
     if(TAPE_OPENBLAS)
-        target_link_libraries(Tape INTERFACE ${TAPE_OPENBLAS})
+        set(TAPE_BLAS_LIB ${TAPE_OPENBLAS})
         message(STATUS "Tape: OpenBLAS ${TAPE_OPENBLAS}")
     else()
         message(STATUS "Tape: no BLAS; portable blocked GEMM fallback")
     endif()
 endif()
+if(TAPE_BLAS_LIB)
+    target_link_libraries(Tape INTERFACE ${TAPE_BLAS_LIB})
+endif()
 
-# A BLAS library is only used if the headers are reachable too: ops/matmul.hpp
-# and ops/loss.hpp select the cblas path with __has_include(<openblas/cblas.h>)
-# or <cblas.h>.  Point the include path at the same prefix (vcpkg puts the
-# header under include/openblas, system packages under include/).
-find_path(TAPE_CBLAS_INCLUDE_DIR NAMES openblas/cblas.h cblas.h)
+# 3) Header half: the same guards.  vcpkg puts the header under
+#    include/openblas, system packages under include/.
+if(MSVC AND TAPE_CBLAS_INCLUDE_DIR)
+    tape_is_mingw_root("${TAPE_CBLAS_INCLUDE_DIR}" _inc_stale)
+    if(_inc_stale)
+        message(STATUS "Tape: discarding cached TAPE_CBLAS_INCLUDE_DIR=${TAPE_CBLAS_INCLUDE_DIR}")
+        unset(TAPE_CBLAS_INCLUDE_DIR CACHE)
+    endif()
+endif()
+if(MSVC)
+    # Explicit prefixes first (CMAKE_PREFIX_PATH, vcpkg toolchain, -D).
+    find_path(TAPE_CBLAS_INCLUDE_DIR NAMES openblas/cblas.h cblas.h NO_DEFAULT_PATH)
+endif()
+if(NOT TAPE_CBLAS_INCLUDE_DIR)
+    find_path(TAPE_CBLAS_INCLUDE_DIR NAMES openblas/cblas.h cblas.h)
+endif()
+if(TAPE_CBLAS_INCLUDE_DIR AND MSVC)
+    tape_is_mingw_root("${TAPE_CBLAS_INCLUDE_DIR}" _inc_mingw)
+    if(_inc_mingw)
+        message(STATUS "Tape: ignoring cblas.h in ${TAPE_CBLAS_INCLUDE_DIR}: "
+                       "MinGW/MSYS2 headers cannot be paired with MSVC")
+        unset(TAPE_CBLAS_INCLUDE_DIR CACHE)
+        find_path(TAPE_CBLAS_INCLUDE_DIR NAMES openblas/cblas.h cblas.h NO_DEFAULT_PATH)
+    endif()
+endif()
 if(TAPE_CBLAS_INCLUDE_DIR)
     target_include_directories(Tape INTERFACE ${TAPE_CBLAS_INCLUDE_DIR})
     message(STATUS "Tape: cblas.h in ${TAPE_CBLAS_INCLUDE_DIR}")
+else()
+    message(STATUS "Tape: no cblas.h on the include path; ops/*.hpp keep the portable GEMM kernel")
+endif()
+
+if(TAPE_REQUIRE_BLAS AND (NOT TAPE_BLAS_LIB OR NOT TAPE_CBLAS_INCLUDE_DIR))
+    message(FATAL_ERROR
+        "TAPE_REQUIRE_BLAS=ON but the CPU BLAS backend is incomplete "
+        "(library: '${TAPE_BLAS_LIB}', cblas.h dir: '${TAPE_CBLAS_INCLUDE_DIR}').\n"
+        "  vcpkg: install openblas:x64-windows and configure with\n"
+        "    -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake\n"
+        "    (or -DCMAKE_PREFIX_PATH=<vcpkg>/installed/x64-windows)\n"
+        "  MinGW/MSYS2 candidates are ignored on MSVC: a MinGW archive or header\n"
+        "  tree cannot be linked into an MSVC binary (and Windows CUDA needs the\n"
+        "  MSVC host compiler anyway).\n"
+        "  Otherwise drop TAPE_REQUIRE_BLAS to accept the portable GEMM fallback.")
 endif()
 
 # CUDA backend.  ops/cuda.hpp links cuda_runtime.h + cuBLAS and the kernels

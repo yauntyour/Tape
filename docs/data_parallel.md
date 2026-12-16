@@ -308,29 +308,29 @@ SPMD 约定：各 rank 必须以**相同顺序**发起集合通信（`DataParall
   重传），结论不变
 
 ```bash
-# 构建（本仓库的 Tape 已静态链接 CUDA 后端，统一走 CMake）
-cmake --preset msvc-release
-cmake --build --preset msvc-release --target tape_dp_test
-./build/msvc-release/Release/tape_dp_test.exe --ranks 4 --steps 20
+# 构建（没有 preset 文件；CUDA 分支需要 -DTAPE_ENABLE_CUDA=ON 的构建，CPU-only 也能跑）
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target tape_dp_threads -j
+./build/tape_dp_threads --ranks 4 --steps 20
 
 # 各种 loss 家族
-./build/msvc-release/Release/tape_dp_test.exe --loss xent
-./build/msvc-release/Release/tape_dp_test.exe --loss mse
-./build/msvc-release/Release/tape_dp_test.exe --loss bal
-./build/msvc-release/Release/tape_dp_test.exe --loss sumsq
-./build/msvc-release/Release/tape_dp_test.exe --loss kl
-./build/msvc-release/Release/tape_dp_test.exe --loss rbal      # 同步统计量 → 精确
-./build/msvc-release/Release/tape_dp_test.exe --loss rbal_raw  # 不同步统计量 → 偏差
+./build/tape_dp_threads --loss xent
+./build/tape_dp_threads --loss mse
+./build/tape_dp_threads --loss bal
+./build/tape_dp_threads --loss sumsq
+./build/tape_dp_threads --loss kl
+./build/tape_dp_threads --loss rbal      # 同步统计量 → 精确
+./build/tape_dp_threads --loss rbal_raw  # 不同步统计量 → 偏差
 
 # 反证实验 / 不等长 shard / BF16 / 单 rank CUDA
-./build/msvc-release/Release/tape_dp_test.exe --no-grad-reduce --steps 5
-./build/msvc-release/Release/tape_dp_test.exe --no-loss-gather --steps 5
-./build/msvc-release/Release/tape_dp_test.exe --rows 31 --ranks 3
-./build/msvc-release/Release/tape_dp_test.exe --bf16
-./build/msvc-release/Release/tape_dp_test.exe --cuda --ranks 1
+./build/tape_dp_threads --no-grad-reduce --steps 5
+./build/tape_dp_threads --no-loss-gather --steps 5
+./build/tape_dp_threads --rows 31 --ranks 3
+./build/tape_dp_threads --bf16
+./build/tape_dp_threads --cuda --ranks 1
 
 # 单 Tape 逐阶段跟踪（调试新 loss 家族用）
-./build/msvc-release/Release/tape_dp_test.exe --loss mse --probe --steps 2
+./build/tape_dp_threads --loss mse --probe --steps 2
 ```
 
 实测（本机，FP32 计算，20 步，4 rank × 8 行，默认 `ce_head`）：

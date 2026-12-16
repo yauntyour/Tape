@@ -41,7 +41,7 @@ OpenBLAS + OpenMP；GPU 侧由 `ops/cuda.hpp` 直接链接 cudart + cuBLASLt 与
 | 聊天模板（Jinja） | `Tape::text::jinja` 是自足的 Jinja2 子集引擎（宏、`namespace`、`loop.*`、切片、`is` 测试、常用过滤器、空白控制）；`ChatTemplate` 直接渲染 HF `chat_template`，内置 Qwen3.5 模板，多模态消息自动插入视觉块 |
 | 多模态 | `Tape::vision`：stb_image 解码 → `smart_resize` → 可分离双三次（tap 预计算，**4.9 → 1.97 ms / 2.5×**）→ 归一化 → patch 编号；`VisionModel` 把 ViT + merger 搭成标准 Tape 子图，同尺寸图像**复用算子列表**只重放 `forward()` |
 | mRoPE | `Tape::multimodal::build_mrope_positions`：文本 + 图像混合序列的三轴位置与 `rope_delta`（decode 增量步位置） |
-| 三端算子 | 新增算子（`gelu`/`layernorm`/`mha`/`reshape`/`vision_patch_embed`/`vision_pos_embed`/`vision_rope`）都有 C++ Native + OpenBLAS + CUDA 三端实现；CUDA 侧 `tape_mha_*` 用在线 softmax（只存 `lse`/`D`，不落 S×S 概率矩阵） |
+| 算子后端 | 新增算子（`gelu`/`layernorm`/`mha`/`reshape`/`vision_pos_embed`/`vision_rope`）是 C++ Native + CUDA 双端；`vision_patch_embed` 的投影 GEMM 另有一条 `cblas_sgemm` 快路径（前向 / dPatch / dW）。BLAS 只覆盖稠密线性代数，逐元素/归约/重排算子没有第三方 BLAS 入口（对照表见 `docs/text_multimodal.md`）。CUDA 侧 `tape_mha_*` 用在线 softmax（只存 `lse`/`D`，不落 S×S 概率矩阵） |
 | 纯 CPU 可构建 | `ops/cuda_stub.hpp` 在无 CUDA 头文件（或 `-DTAPE_NO_CUDA`）时代替真实后端：同一套 `cuda_be::Backend` 接口、`ok()==false`、全部走 CPU，`#include "Tape.hpp"` 不再需要 CUDA SDK |
 
 ## 快速开始
@@ -59,9 +59,10 @@ git submodule update --init --recursive
 
 ### 依赖
 
-- C++26 编译器：GCC 16.2+（本仓库在 MSYS2 UCRT64 / g++ 16.2 验证）或 Clang 20+
+- C++26 编译器：GCC 16.2+（在 MSYS2 UCRT64 / g++ 16.2 与 WSL2 Arch / g++ 16.2.1 验证）
+  或 Clang 20+；Windows 上带 GPU 的构建需要 MSVC 19.5x（见下）
 - OpenMP（可选但推荐）
-- OpenBLAS（可选；检测到 `cblas.h` 时自动启用，否则使用内置分块 SIMD GEMM）
+- OpenBLAS（可选；检测到 `cblas.h` **且**找得到库时自动启用，否则使用内置分块 SIMD GEMM；`-DTAPE_REQUIRE_BLAS=ON` 可把"没找到"从静默降级变成配置期报错）
 - CUDA 工具链（可选，仅 `TAPE_ENABLE_CUDA=ON` 时需要）：nvcc + cudart + cuBLAS/cuBLASLt
 - Python 3.10+（仅基准/绘图/校验：`torch`, `safetensors`, `numpy`, `psutil`, `matplotlib`）
 
@@ -85,20 +86,36 @@ target_link_libraries(my_app PRIVATE Tape::Tape)
 ```
 
 `CMakeLists.txt` 会自动探测 OpenMP/BLAS，并把 `tests/` 下的自检程序注册进 CTest。
+BLAS 探测分两半——链接库（`find_package(BLAS)` / `find_library(openblas)`）与头文件
+（`find_path(.../cblas.h)`）；缺任一半，`ops/*.hpp` 里的 `__has_include(<openblas/cblas.h>)`
+就静默取 false、全部 FP32 GEMM 退回便携内核。配置输出里应能看到
+`Tape: BLAS found (...)`（或 `Tape: OpenBLAS ...`）和 `Tape: cblas.h in ...` 两行，
+加 `-DTAPE_REQUIRE_BLAS=ON` 则把这种降级直接变成配置期 `FATAL_ERROR`。
+MSVC 上还会忽略来自 MinGW/MSYS2 前缀的候选：CMake 的 Windows 默认搜索后缀含 `.a`，
+于是只要 PATH 上有 `msys2/ucrt64/bin`，`find_library(openblas)` 就会返回
+`.../ucrt64/lib/libopenblas.a`（MinGW 归档，MSVC 链接不了）、`find_path` 也会返回对应的
+MinGW 头文件目录。现在 MSVC 只用 `""` 前缀 + `.lib` 后缀搜索，并丢弃
+`/msys2/ /msys64/ /mingw*/ /ucrt64/ /clang*/` 下的候选（MinGW 构建不受影响，照旧命中；
+Windows 上的 CUDA 本来也要求 MSVC 作为 host 编译器）。
 CUDA 后端是可选项：`-DTAPE_ENABLE_CUDA=ON` 时用 nvcc 编译 `ops/*.cu` 并链接
 cudart/cuBLAS；默认 OFF，走 `ops/cuda_stub.hpp` 的纯 CPU 构建（不需要 CUDA SDK）。
 
 ```bash
-# CPU-only
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+# CPU-only（Windows / Linux / WSL 通用）
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 
-# 带 CUDA 后端（Windows 上 nvcc 需要 MSVC 作为宿主编译器）
+# 带 CUDA 后端（Windows 上 nvcc 需要 MSVC 作为宿主编译器；vcpkg 提供 OpenBLAS）
 cmake -S . -B build_gpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DTAPE_ENABLE_CUDA=ON -DCMAKE_PREFIX_PATH=/vcpkg/installed/x64-windows
+      -DTAPE_ENABLE_CUDA=ON -DTAPE_REQUIRE_BLAS=ON \
+      -DCMAKE_TOOLCHAIN_FILE=D:/x64/vcpkg/scripts/buildsystems/vcpkg.cmake
 cmake --build build_gpu -j
 ctest --test-dir build_gpu --output-on-failure
+
+# WSL / Linux（Arch: pacman -S openblas；Debian: apt install libopenblas-dev）
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAPE_REQUIRE_BLAS=ON
+cmake --build build -j && ctest --test-dir build --output-on-failure
 
 # 示例
 cmake -S . -B build -DTAPE_BUILD_EXAMPLES=ON
@@ -247,8 +264,12 @@ auto feat = vm.forward(prep);                     // [n_tokens, out_hidden]
 逐 token 完全一致，见 `docs/text_multimodal.md`。）
 
 新增算子（`gelu`/`layernorm`/`mha`/`reshape`/`vision_patch_embed`/`vision_pos_embed`/
-`vision_rope`）三端齐备：C++ Native、OpenBLAS（`cblas_sgemm`）、CUDA
-（`ops/cuda_vision.cu`，由 `ops/cuda.hpp` 分发）。
+`vision_rope`）的 CPU 内核是自足的 C++ Native 实现（`ops/vision.hpp`、`ops/norm.hpp`、
+`ops/elementwise.hpp`、`ops/attention.hpp`），CUDA 侧在 `ops/cuda_vision.cu`
+（由 `ops/cuda.hpp` 分发）。OpenBLAS 只加在 `vision_patch_embed` 的投影 GEMM 上
+（前向 / dPatch / dW 三条 `cblas_sgemm`）：其余几个是逐元素、归约或 gather 类算子，
+BLAS 没有对应入口；`mha` 的 QKᵀ/PV 虽是 GEMM，但每头很小，且 vcpkg 的 OpenBLAS
+无锁、必须走 `mm::sgemm_serialized` 的进程级锁，按 head 并发反而串行化。
 
 详见 [文本与多模态](docs/text_multimodal.md)。
 
@@ -303,8 +324,9 @@ t.set_device(TT::Device::CUDA);   // 初始化失败会抛错
 t.sync();                         // 显式等待设备工作
 ```
 
-> 运行时需要 CUDA Toolkit 中的 `nvrtc64_*.dll` 与 `cublas64_*.dll`（驱动 `nvcuda.dll`
-> 由显卡驱动提供）。不在 PATH 时设置 `TAPE_CUDA_DIR=<CUDA 根目录>`。
+> 构建期需要 CUDA Toolkit（nvcc + 头文件/库，配合 `-DTAPE_ENABLE_CUDA=ON`）；运行期需要
+> CUDA Toolkit 的动态库 `cudart64_*.dll` / `cublas64_*.dll` / `cublasLt64_*.dll`
+> （驱动 `nvcuda.dll` 随显卡驱动安装）。这些库不在 `PATH` 中时把 CUDA 的 `bin` 目录加进去。
 
 详见 [CUDA 后端设计](docs/cuda_backend.md)。
 
@@ -401,24 +423,37 @@ ops/
   route.hpp              # 层间路由原语：summary/take_col/row_scale/scalar_scale/router_balance
   reduction.hpp          # 归约/argmax
   vision.hpp             # vision_patch_embed / vision_pos_embed / vision_rope / reshape
-  cuda.hpp               # 原生 CUDA 后端（cudart + cuBLASLt，设备镜像，CUDA Graph）
+  cuda.hpp               # 原生 CUDA 后端（cudart + cuBLAS/cuBLASLt，设备镜像，CUDA Graph/PDL）
+  cuda_kernels.cu        # 基础内核：fill/round/emb/layernorm/ce/adamw/muon/…
+  cuda_ops.cu cuda_ops2.cu  # MetaModel 侧算子内核（softmax/heads/scatter/fcda/moa/moe）
   cuda_vision.cu         # 视觉/文本新算子的 CUDA 内核（gelu-exact/layernorm/mha/vision_*）
+  cuda_launch.hpp cuda_ops_launch.hpp  # 内核的 extern "C" 启动器声明（宿主与 nvcc 共享）
+  cuda_pdl.cuh           # Programmatic Dependent Launch 辅助
   cuda_stub.hpp          # 无 CUDA 时的惰性后端（CPU-only 构建）
 TensorN/                 # TensorN 子模块（tensor/operations/BLAS/HF + json.hpp + cnpy）
 parallel/
   data_parallel.hpp      # 数据并行：Comm 传输接口 + ThreadComm（同进程多线程）+ DataParallel 一步协议
-tests/                   # 9 组算子/优化器测试 + 数据并行 + 文本/多模态 + 内核宿主模拟
+tests/                   # 9 组算子/优化器测试 + 数据并行 + 文本/多模态 + 内核宿主模拟（emu/）
                          #   + CUDA 对齐（cuda_parity / cuda_vision_parity，需 TAPE_ENABLE_CUDA）
-tools/                   # 基准与绘图脚本（bench_text.cpp 测非算子开销）
+                         #   + run_tests.sh（g++/MinGW CPU-only 脚本版）
+tools/                   # 基准与绘图脚本（bench_tape/bench_torch/plot_benchmark、bench_text、tf32_probe）
 example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 架构图/基准图
-docs/                    # 设计指南、CUDA 后端、文本与多模态、基准报告
+docs/                    # 设计指南、CUDA 后端、数据并行、文本与多模态、模型包、工具集、基准报告
 ```
 
 ## 验证
 
-- 两套构建都跑同一组用例：`cmake + MSVC + nvcc(sm_120) + vcpkg OpenBLAS` 的
-  `ctest` 17/17 通过（含 `cuda_parity`、`cuda_vision_parity`、`linear_ce` 的 CUDA
-  分支），以及 `tests/run_tests.sh` 的 g++/MinGW CPU-only 构建 15/15 通过。
+- **三套构建跑同一组用例**（自检程序 `exit code 0 == 通过`，CMake 注册进 CTest）：
+
+  | 环境 | 工具链 | 结果 |
+  |---|---|---|
+  | Windows + MSVC 19.52 + Ninja + nvcc(sm_120) + vcpkg OpenBLAS | 完整构建（`-DTAPE_ENABLE_CUDA=ON`） | `ctest` **17/17**（含 `cuda_parity`、`cuda_vision_parity`、`linear_ce` 的 CUDA 分支） |
+  | Windows + MinGW g++ 16.2 + MSYS2 OpenBLAS | `tests/run_tests.sh`（CPU-only） | **15/15** |
+  | WSL2 Arch Linux + GCC 16.2.1 + CMake 4.5.1 | 无 OpenBLAS（走便携分块 SIMD GEMM）、CPU-only | `ctest` **15/15** |
+
+  WSL 那套跑通时顺带修掉了一处 LP64 问题：CUDA 启动器的索引/目标参数原先写成
+  `long long *`，而 Linux 上 `int64_t` 是 `long`，`tests/vision_kernels.cpp`（把 `.cu`
+  当普通 C++ 编译）直接编译失败；现在统一为 `int64_t *`。
 - `tests/cuda_vision_parity.cpp`：文本/多模态算子（`gelu` exact/`layernorm`/`dense_mha`/
   `reshape`/`vision_*`）的同一张图分别建在 CPU tape 与 CUDA tape 上，前向输出与输入
   梯度对齐到 ≤1.7e-7 —— `ops/cuda.hpp` 的分发与设备镜像记账在真实 GPU 上的端到端验证。
@@ -481,18 +516,21 @@ python tools/plot_benchmark.py --data tools/bench_results.json --out example/ben
 - [文档索引](docs/README.md)
 - [设计指南](docs/design_guide.md)：算子模型、调度、精度、优化器、MoE、CUDA、性能分析。
 - [数据并行](docs/data_parallel.md)：多 rank 一步协议、`LossMode`（CE/MSE/aux/sum 各自的因子落点）、loss 收集归约、梯度全归约、`Comm` 传输层、batch 耦合 loss 的边界与单机多线程验证。
-- [文本与多模态](docs/text_multimodal.md)：BPE 分词器（id 化快速路径）、Jinja 引擎与聊天模板、图像预处理与 mRoPE、视觉编码器子图、三端算子支持与非算子开销优化。
-- [CUDA 后端](docs/cuda_backend.md)：运行时加载、设备镜像、流序、BF16、支持算子与排错。
+- [文本与多模态](docs/text_multimodal.md)：BPE 分词器（id 化快速路径）、Jinja 引擎与聊天模板、图像预处理与 mRoPE、视觉编码器子图、CPU/OpenBLAS/CUDA 算子对照与非算子开销优化。
+- [CUDA 后端](docs/cuda_backend.md)：nvcc 静态编译与链接、初始化与内核派发、PDL、设备镜像、流序、BF16、支持算子与回退、CUDA Graph、内存/诊断与排错。
 - [工具集与权重 I/O](docs/utilities.md)：Tape::util / Optimizer::num_params / Tape::io / TensorN HF。
 - [基准报告](docs/benchmark_report.md)：环境、方法、原始数据、拆解、限制与复现。
 
 ## 已知限制
 
-- CUDA 后端覆盖 `linear/matmul/bias/add/silu/gelu/gelu_tanh/embedding/gather/rmsnorm/
-  layernorm/mha/reshape/ce_head/vision_patch_embed/vision_pos_embed/vision_rope/AdamW`；
-  `cross_entropy`、线性注意力族等仍回退 CPU，混合图会有额外同步（示例中 27 GPU + 3 CPU）。
-- CUDA 内核由 nvcc 编译（`TAPE_ENABLE_CUDA=1`）；Windows 上 nvcc 需要 MSVC 作为宿主编译器。
-  没有它时用 `-DTAPE_NO_CUDA`（或 CMake 默认）走 `ops/cuda_stub.hpp` 的纯 CPU 构建。
+- CUDA 后端覆盖 30 多个算子（`linear`/`matmul`/`bias_add`/`add`/`silu`/`gelu*`/
+  `layernorm`/`rmsnorm`/`embedding`/`gather`/`scatter`/`ce_head`/`linear_ce`/`softmax`/
+  `mha`/`vision_*`/`fcda`/`moa`…，完整清单见 [CUDA 后端](docs/cuda_backend.md) §9）；
+  未覆盖的算子（线性注意力族、部分组合算子等）自动回退 CPU，混合图会有额外同步。
+  `Tape::cuda_covers_all_ops()` 可在建模后核对覆盖率，`MM_OPSTATS=1` 可统计回退情况。
+- CUDA 内核由 nvcc 在构建期编译（`cmake -DTAPE_ENABLE_CUDA=ON`）；Windows 上 nvcc 需要
+  MSVC 作为宿主编译器。没有工具链时（或 `-DTAPE_NO_CUDA`）走 `ops/cuda_stub.hpp` 的
+  纯 CPU 构建。
 - `tape_mha_*` 是「正确性优先」的实现：一个 block 负责一行 query/key，块内 128 线程分摊
   键（或查询）轴，在线 softmax 只保留 `lse`/`D` 两个 S 维向量。视觉塔规模下够用，
   长序列解码的 flash-attention 快路径尚未实现；`head_dim` 上限 1024（每线程 8 个累加器）。
@@ -503,8 +541,9 @@ python tools/plot_benchmark.py --data tools/bench_results.json --out example/ben
   过滤器与 `is` 测试按聊天模板实际用到的集合提供。
 - CPU 速度依赖 OpenBLAS；无 BLAS 时使用可移植分块 SIMD 内核，性能会下降。
 - `Hybrid` 适合分支图；顺序链仍建议 `Eager`（少一次 DAG/线程池调度）。
-- Windows + WDDM 的 kernel launch/同步开销高于 Linux；CUDA Graph、cuBLASLt 融合
-  epilogue 与 BF16 tensor-core 是下一步优化点。
+- Windows + WDDM 的 kernel launch/同步开销高于 Linux；CUDA Graph 回放与 cuBLASLt 已就位，
+  剩下的大头是 BF16 tensor-core GEMM（`cublasGemmEx` + `CUDA_R_16BF`）与 cuBLASLt 的
+  fused epilogue / split-K。
 - 数据并行：`Tape::dist` 的集合通信在 host 侧（多卡应换 NCCL 设备端）；**多个 Tape
   （多个 rank 线程）共享同一张 CUDA 卡在该后端上是竞态的**（实测约 1/5 次分叉），
   测试默认拒绝该配置（需 `--share-device`，且对比降为 INFO），多 rank 验证走 CPU 线程

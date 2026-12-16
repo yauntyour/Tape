@@ -6,6 +6,7 @@
 // fcda_erase, fcda, moa).
 // ============================================================================
 #include <cuda_runtime.h>
+#include <cstdint>
 
 extern "C"
 {
@@ -59,9 +60,9 @@ extern "C"
                                     cudaStream_t s);
     int tape_launch_scalar_scale_bw(const float *x, const float *scale, const float *dy, float *dx,
                                     float *ds, long long n, cudaStream_t s);
-    int tape_launch_take_col_fw(const float *x, const long long *idx, float *y, long long rows,
+    int tape_launch_take_col_fw(const float *x, const int64_t *idx, float *y, long long rows,
                                 int C, cudaStream_t s);
-    int tape_launch_take_col_bw(const float *g, const long long *idx, float *dx, long long rows,
+    int tape_launch_take_col_bw(const float *g, const int64_t *idx, float *dx, long long rows,
                                 int C, cudaStream_t s);
     int tape_launch_summary_fw(const float *x, float *y, int B, int L, int D, int mean,
                                cudaStream_t s);
@@ -74,9 +75,9 @@ extern "C"
                                       float scale, cudaStream_t s);
 
     // ---- scatter (plain) ---------------------------------------------------
-    int tape_launch_scatter_fw(const float *delta, const long long *idx, float *y, long long n,
+    int tape_launch_scatter_fw(const float *delta, const int64_t *idx, float *y, long long n,
                                int D, cudaStream_t s);
-    int tape_launch_scatter_bw(const float *g, const long long *idx, float *dd, long long n, int D,
+    int tape_launch_scatter_bw(const float *g, const int64_t *idx, float *dd, long long n, int D,
                                cudaStream_t s);
 
     // ---- FCDA erase --------------------------------------------------------
@@ -193,21 +194,21 @@ extern "C"
                                 const float *lse, const float *dsum, float *dk, float *dv, int B,
                                 int S, int H, int Dh, int causal, float scale, cudaStream_t s);
     // order[p]: block-major row of raster patch p; inv[row]: raster patch of a row.
-    int tape_launch_vision_patch_gather(const float *img, const long long *order,
+    int tape_launch_vision_patch_gather(const float *img, const int64_t *order,
                                         float *patchbuf, int P, int C, int T, int H, int W,
                                         int ph, int pw, cudaStream_t s);
-    int tape_launch_vision_patch_scatter(const float *patchgrad, const long long *inv,
+    int tape_launch_vision_patch_scatter(const float *patchgrad, const int64_t *inv,
                                          float *dimg, int P, int C, int T, int H, int W, int ph,
                                          int pw, cudaStream_t s);
-    int tape_launch_vision_pos_embed_fw(const float *table, float *y, const long long *idx,
+    int tape_launch_vision_pos_embed_fw(const float *table, float *y, const int64_t *idx,
                                         const float *wgt, int P, int D, long long npos,
                                         cudaStream_t s);
-    int tape_launch_vision_pos_embed_bw(const float *dy, float *dtable, const long long *idx,
+    int tape_launch_vision_pos_embed_bw(const float *dy, float *dtable, const int64_t *idx,
                                         const float *wgt, int P, int D, long long npos,
                                         cudaStream_t s);
-    int tape_launch_vision_rope_fw(const float *x, float *y, const long long *pos,
+    int tape_launch_vision_rope_fw(const float *x, float *y, const int64_t *pos,
                                    const float *inv_freq, int P, int H, int Dh, cudaStream_t s);
-    int tape_launch_vision_rope_bw(const float *dy, float *dx, const long long *pos,
+    int tape_launch_vision_rope_bw(const float *dy, float *dx, const int64_t *pos,
                                    const float *inv_freq, int P, int H, int Dh, cudaStream_t s);
 
 

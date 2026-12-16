@@ -22,8 +22,5 @@ weights.bin
 weights.safetensors
 
 # IDE
-.vs/
-.idea/
-
-# keep the placeholder inside the generated example build dir
-!example/build/.gitignore
+.vscode
+.cell

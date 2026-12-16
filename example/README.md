@@ -1,7 +1,8 @@
 # Tape 示例
 
-按编号拆分为 5 个自包含的 C++ 示例 + 1 个 PyTorch 校验脚本。只依赖
-`Tape.hpp`（CPU 需 OpenBLAS，CUDA 需驱动 + NVRTC + cuBLAS）。
+按编号拆分为 5 个自包含的 C++ 示例 + 1 个 PyTorch 校验脚本。CPU 侧只依赖
+`Tape.hpp` + OpenBLAS（可选）；要跑 `--cuda` 需用 `cmake -DTAPE_ENABLE_CUDA=ON`
+构建（CUDA 内核由 nvcc 编译，运行期需要 CUDA 的 `cudart`/`cublas` 动态库）。
 
 | 文件 | 内容 | 设备 |
 |---|---|---|
@@ -43,11 +44,11 @@ cmake --build build --target tape_example1 -j     # tape_example1 .. tape_exampl
 ./example/build/example5.exe                         # 优化器扩展
 ```
 
-CUDA 运行时若 NVRTC/cuBLAS 不在 PATH：
+CUDA 运行时若找不到 CUDA 的动态库（`cudart64_*.dll` / `cublas64_*.dll` /
+`cublasLt64_*.dll`），把 CUDA 的 `bin` 目录加进 PATH：
 
 ```bash
-export TAPE_CUDA_DIR="/d/x64/CUDA Kit/CUDA134"
-export PATH="$TAPE_CUDA_DIR/bin/x64:$PATH"
+export PATH="/d/x64/CUDA Kit/CUDA134/bin/x64:$PATH"
 ```
 
 ## example1：精简 GPT

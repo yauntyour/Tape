@@ -1,8 +1,8 @@
 # Tape 设计指南
 
 > 目标读者：维护 Tape 引擎、编写新算子或在 Tape 上搭建训练/推理流程的工程师。
-> 本文描述当前实现（C++26、TensorN、OpenBLAS/OpenMP、NVRTC+cuBLAS）的结构、
-> 关键决策与扩展方式。
+> 本文描述当前实现（C++26、TensorN、OpenBLAS/OpenMP CPU 后端、nvcc 编译的 CUDA 内核
+> + cudart/cuBLAS/cuBLASLt）的结构、关键决策与扩展方式。
 
 ---
 
@@ -19,8 +19,9 @@ Tape 要解决的问题是：**用一套极薄的运行时，把「算子库 + �
    引擎据此决定是否做 BF16 autocast。主权重与梯度始终 FP32。
 4. **没有框架税**。不需要 Python、序列化或解释器；顺序模型的调度开销应与手写 C++
    循环同量级。
-5. **后端可插拔**。CPU 用 OpenBLAS + OpenMP；CUDA 不做构建期依赖，运行时加载，
-   没有 CUDA 的机器仍能运行 CPU 路径。
+5. **后端可插拔**。CPU 用 OpenBLAS + OpenMP；CUDA 内核在构建期由 nvcc 编译
+   （`-DTAPE_ENABLE_CUDA=ON`）。没有 CUDA 工具链时 `ops/cuda_stub.hpp` 接管，
+   构建与运行都回到纯 CPU（同一套 `cuda_be::Backend` 接口，`ok()==false`）。
 
 架构总览：
 
@@ -495,27 +496,35 @@ S ← (I − κbᵀ) P + κuᵀ,   o = qᵀS
 
 完整细节见 [cuda_backend.md](cuda_backend.md)。设计要点：
 
-- **无构建期 CUDA 依赖**：运行时加载 `nvcuda` / NVRTC / cuBLAS；NVRTC 按设备算力
-  编译内核；适用于 Windows + MinGW（nvcc 只支持 MSVC）等工具链受限环境。
-- **设备镜像**：按 `(tape, namespace, name)` 缓存；namespace 区分 `t/` 张量、`g/`
-  梯度、`w/` bf16 权重、`r/` 舍入 scratch、`m/`/`v/` Adam 状态、`ce/` CE 辅助缓冲。
-- **单流有序**：内核、cuBLAS、H2D/D2H、memset 全部在同一条非阻塞流上；所有 memset
-  必须是 **async** 版本，否则默认流与自定义流不保序（曾导致首步梯度被清零）。
+- **构建期编译**：`-DTAPE_ENABLE_CUDA=ON` 时 `enable_language(CUDA)`，`ops/cuda_kernels.cu`
+  / `cuda_ops.cu` / `cuda_ops2.cu` / `cuda_vision.cu` 由 nvcc 编成静态库，宿主蓝图链接
+  `CUDA::cudart` / `CUDA::cublas` / `CUDA::cublasLt`（`TAPE_HAS_CUDA=1`）。Windows 上
+  nvcc 需要 MSVC 宿主，所以 GPU 构建走 `cmake + MSVC`，CPU-only 仍可在 MinGW/g++ 上跑。
+- **设备镜像**：按 `(tape, namespace, name)` 缓存；namespace 区分 `t/` 张量、`g/` 梯度、
+  `w/` bf16 权重、`r/` 舍入 scratch、`m/`/`v/` 优化器状态、`ce/` CE 辅助缓冲、`idx/`
+  索引/目标、`rb/` router-balance 统计。容量按 key 单调增长并复用。
+- **单流有序**：内核、cuBLAS/cuBLASLt、H2D/D2H、memset 全部在同一条非阻塞流上；所有
+  memset 必须是 **async** 版本，否则默认流与自定义流不保序（曾导致首步梯度被清零）。
 - **BF16 一致**：有效输入/权重舍入、FP32 GEMM、输出舍入；参数舍入缓存按
   `weight_version` 失效。
+- **CUDA Graph + PDL**：反向图按签名捕获成 `cudaGraphExec_t` 回放（`TAPE_CUDA_GRAPH=0`
+  关闭，缓存上限 `TAPE_CUDA_GRAPH_CACHE_CAP`），回放前校验设备指针与分配代数；连续内核
+  之间可用 PDL（`ops/cuda_pdl.cuh`，`sm_90+` 才有实际收益）。
 - **按需回拷**：host 读取（`tensor()`/`grad()`/CPU 回退算子）触发同步与 D2H；
   训练热路径不做逐参数 D2H。
-- **支持范围**：`linear`、`matmul`、`bias_add`、`add`、`silu`、`gelu_tanh`、
-  `embedding`、`gather`、`rmsnorm`、`ce_head`、`AdamW`；MHA、`cross_entropy` 等
-  自动回退 CPU。CPU 算子写回后会使对应设备镜像失效，避免混合图读到旧值。
+- **支持范围**：30 多个 `kind`（`linear`/`matmul`/`bias_add`/`add`/`silu`/`gelu*`/
+  `layernorm`/`rmsnorm`/`embedding`/`gather`/`scatter`/`ce_head`/`linear_ce`/`softmax`/
+  `mha`/`vision_*`/`fcda`/`moa`…，完整清单见 [cuda_backend.md](cuda_backend.md) §9）；
+  不在清单里的算子自动回退 CPU。CPU 算子写回后会使对应设备镜像失效，避免混合图读到旧值。
+  `Tape::cuda_covers_all_ops()` 可在建模后核对，`MM_OPSTATS=1` 可统计回退情况。
 
-运行时依赖：
+构建期 / 运行期依赖：
 
 ```text
-nvcuda.dll                 显卡驱动
-nvrtc64_*.dll              CUDA Toolkit
-cublas64_*.dll             CUDA Toolkit
-TAPE_CUDA_DIR              （可选）指向 CUDA 根目录
+nvcc + CUDA Toolkit（头文件与库）  构建期，仅 -DTAPE_ENABLE_CUDA=ON
+cudart64_*.dll                   运行期（CUDA::cudart）
+cublas64_*.dll、cublasLt64_*.dll 运行期（CUDA::cublas / CUDA::cublasLt）
+nvcuda.dll                       显卡驱动
 ```
 
 ---
@@ -524,6 +533,12 @@ TAPE_CUDA_DIR              （可选）指向 CUDA 根目录
 
 - **GEMM**：检测到 `cblas.h` 时，`linear/matmul/CE` 的 FP32 路径直接调用
   `cblas_sgemm`；否则使用内置的缓存分块 SIMD 内核（`mm::simd::*`）。
+  目前只有 `ops/matmul.hpp`、`ops/loss.hpp`、`ops/vision.hpp`（`vision_patch_embed`
+  投影的三条 GEMM）带 `TAPE_HAS_OPENBLAS` 分支：`gelu/layernorm/reshape/rope/
+  pos_embed` 是逐元素、归约或 gather 类算子，BLAS 没有对应原语；`mha` 的 QKᵀ/PV
+  虽是 GEMM，但每头很小，且下面的 serialized GEMM 锁会让按 head 的并发串行化。
+  探测分外两半（库 + 头文件），`-DTAPE_REQUIRE_BLAS=ON` 把"少一半"变成配置期报错，
+  免得静默退回便携内核。
 - **CE**：前向/反向的 dot 使用 `omp simd reduction`；反向 `dW` 按词表行并行；
   批量 logits 路径使用 BLAS。
 - **优化器**：AdamW 使用 `parallel for simd`，`sqrtf` 允许在 `-fno-math-errno` 下
@@ -591,6 +606,11 @@ PyTorch 2.15.0+cu134、OpenBLAS 0.3.34、8 CPU 线程。
 - PyTorch 互操作：C++ 训练的精简 GPT 导出 safetensors，PyTorch strict 加载并复现
   logits/loss/梯度（示例中 ~1e-6 / ~1e-8）；
 - 工具集与 I/O：工厂/设备/CLI/范数/参数计数，safetensors 写入→读回一致。
+
+三套构建（见 [文档索引](README.md) 的构建矩阵）跑同一组用例：Windows + MSVC + nvcc +
+vcpkg OpenBLAS（`ctest` 17/17，含真实 GPU 对齐）、Windows + MinGW g++ 的
+`tests/run_tests.sh`（15/15）、WSL2 Arch Linux + GCC 16.2.1 无 OpenBLAS（`ctest` 15/15，
+走便携分块 SIMD GEMM）。
 - FCDA：首 token 闭式解（`o = (q·κ)(w + γ s v)`）、八路输入梯度检查、因果性
   （改 `v_t` 不移动 `s < t`）、擦除不变量 `b·κ = min(β, 1.96−gain)·‖κ‖²/(‖κ‖+ε)`；
   `heads_split/heads_merge` 往返一致性与梯度、`unit_norm_heads` 的 `‖y‖² = 1`。
@@ -599,10 +619,13 @@ PyTorch 2.15.0+cu134、OpenBLAS 0.3.34、8 CPU 线程。
 
 ## 15. 限制与路线图
 
-- CUDA 后端尚未覆盖 norm/softmax/embedding/attention；这些算子会回退 CPU 并同步。
-- 未使用 CUDA Graph；Windows WDDM 下 kernel launch 与 sync 仍是主要固定开销。
-- GEMM 尚未使用 cuBLASLt 的 fused epilogue / tensor-core BF16；这是下一步最大的
-  GPU 收益点。
+- CUDA 后端覆盖 30 多个算子（完整清单见 [cuda_backend.md](cuda_backend.md) §9）；线性注意力
+  族、部分组合算子仍回退 CPU 并同步。
+- CUDA Graph 与 cuBLASLt 已在用（`TAPE_CUDA_GRAPH=0` 可关）；剩下最大的 GPU 收益点是
+  BF16 tensor-core GEMM（`cublasGemmEx` + `CUDA_R_16BF`）与 cuBLASLt 的 fused epilogue /
+  split-K。
+- MHA 的 CUDA 内核是正确性优先的在线 softmax 实现，长序列解码还缺 flash-attention 快路径。
 - 线性注意力仍是逐时间步递推；chunked / WY 表示可进一步提升长序列吞吐。
 - 优化器状态尚未做 checkpoint 序列化；多卡/分布式不在当前范围。
-- CPU 侧依赖 OpenBLAS 才能达到文中数字；无 BLAS 时以可移植内核运行。
+- CPU 侧依赖 OpenBLAS 才能达到文中数字；无 BLAS 时以可移植内核运行
+  （Windows 上 vcpkg 的 OpenBLAS 还受 `USE_THREAD=OFF` 影响，见 §12）。

@@ -166,19 +166,40 @@ BF16/F16/F32 三种 dtype 都能读。
 原地更新 `pixels` 张量后调用一次 `forward()`，避免每帧重建图（免掉 fresh-name 分配、
 哈希表插入与 `clear_ops()`）。
 
-## 5. 三端算子支持
+## 5. 算子后端对照（CPU / OpenBLAS / CUDA）
 
-视觉/文本新增的算子，与它们的 CPU / OpenBLAS / CUDA 三端实现：
+视觉/文本新增的算子的 CPU / OpenBLAS / CUDA 实现对照（`—` 表示该算子没有 BLAS 入口，见下表后的说明）：
 
 | 算子 | CPU（C++ Native） | OpenBLAS | CUDA 内核（`ops/cuda_vision.cu`） |
 |---|---|---|---|
-| `gelu`（exact/erf） | 标量内核 | — | `tape_gelu_exact_fw/bw` |
-| `layernorm` | 分块向量化 | — | `tape_layernorm_fw/bw`（块内归约，`dg/db` 用 `atomicAdd` 累加） |
-| `mha`（因果 / 双向） | 参考实现 | — | `tape_mha_fw` + `tape_mha_bwd_dq` + `tape_mha_bwd_dkv`（在线 softmax，只存 `lse` 与 `D`，不落 S×S 概率矩阵） |
-| `reshape` | 直拷 | — | `tape_copy_f32`（`add_inplace` 做反向累加） |
-| `vision_patch_embed` | gather + 分块 GEMM 回退 | `cblas_sgemm`（前向 / dPatch / dW 三条） | `tape_vision_patch_gather/scatter` + 复用后端 cuBLAS GEMM |
-| `vision_pos_embed` | 4 tap 双线性 | — | `tape_vision_pos_embed_fw/bw` |
-| `vision_rope` | 半维配对 2D 旋转 | — | `tape_vision_rope`（fw 覆盖写、bw 累加） |
+| `gelu`（exact/erf） | 标量内核 | —（非 BLAS 原语：逐元素超越函数） | `tape_gelu_exact_fw/bw` |
+| `layernorm` | 分块向量化 | —（非 BLAS 原语：归约 + 归一化） | `tape_layernorm_fw/bw`（块内归约，`dg/db` 用 `atomicAdd` 累加） |
+| `mha`（因果 / 双向） | 参考实现 | —（QKᵀ/PV 是 GEMM，但见下方说明） | `tape_mha_fw` + `tape_mha_bwd_dq` + `tape_mha_bwd_dkv`（在线 softmax，只存 `lse` 与 `D`，不落 S×S 概率矩阵） |
+| `reshape` | 直拷 | —（非 BLAS 原语：纯重排） | `tape_copy_f32`（`add_inplace` 做反向累加） |
+| `vision_patch_embed` | gather + 分块 GEMM 回退 | `cblas_sgemm`（前向 / dPatch / dW 三条；gather/scatter 段本身不是 BLAS） | `tape_vision_patch_gather/scatter` + 复用后端 cuBLAS GEMM |
+| `vision_pos_embed` | 4 tap 双线性 | —（非 BLAS 原语：gather + 加权和） | `tape_vision_pos_embed_fw/bw` |
+| `vision_rope` | 半维配对 2D 旋转 | —（非 BLAS 原语：逐元素 sin/cos） | `tape_vision_rope`（fw 覆盖写、bw 累加） |
+
+**关于那一列 `—`**：OpenBLAS 是 BLAS 的实现，只提供稠密线性代数入口
+（`axpy/scal/dot/nrm2`、`gemv/ger`、`gemm/symm/syrk/trmm/trsm` 以及
+`cblas_sgemm_batch*`），没有逐元素超越函数（那是 VML/SLEEF 的范畴）、没有
+"归约+归一化"的融合算子、也没有 gather/scatter/permute 类。所以"没有 OpenBLAS 版"
+= 没有可调用的 BLAS 入口，而不是缺实现；装了 OpenBLAS 之后真正变快的只有
+`linear/matmul/CE` 与 `vision_patch_embed` 的投影 GEMM
+（`ops/matmul.hpp`、`ops/loss.hpp`、`ops/vision.hpp` 里的 `TAPE_HAS_OPENBLAS` 分支），
+视觉塔的 FLOPs 也几乎都在这几个 linear 上。
+
+`mha` 是唯一"数学上是 GEMM 但故意不用 BLAS"的：每头 S 很小（视觉窗口/短 prompt 几十
+到几百），GEMM 调用开销占比高；而且 vcpkg 的 OpenBLAS 默认不带 `threads` feature
+（`USE_THREAD=OFF` / `USE_LOCKING=OFF`），所有 FP32 GEMM 必须走
+`mm::sgemm_serialized`（进程级 mutex），按 head 并发调用 `cblas_sgemm` 会在锁上串行化，
+比现在 over-`B*H` 的 OpenMP 并行更慢；因果掩码下还会丢掉下三角一半的省算量。
+0.3.34 的 `cblas_sgemm_batch_strided` 是将来做这条路径的入口。
+
+> 构建期想确认 BLAS 真的被用上：配置输出里应有 `Tape: BLAS found (...)`（或
+> `Tape: OpenBLAS ...`）与 `Tape: cblas.h in <prefix>/include` 两行；缺任一行时
+> 头文件里的 `__has_include(<openblas/cblas.h>)` 会静默取 false。加
+> `-DTAPE_REQUIRE_BLAS=ON` 可以把这个静默降级变成配置期报错。
 
 CUDA 后端的分发在 `ops/cuda.hpp`（`supports()` / `forward()` / `backward()`），
 设备侧 scratch（MHA 的 `lse`/`dsum`、patch 缓冲）走 `slot()` 复用。
@@ -216,7 +237,10 @@ CUDA 后端的分发在 `ops/cuda.hpp`（`supports()` / `forward()` / `backward(
 
 `tests/vision_kernels.cpp`（**无需 nvcc/GPU**）：把 `ops/cuda_vision.cu` 当普通 C++ 编译到
 `tests/emu/cuda_runtime.h`（宿主端模拟 CUDA 子集：线程下标空间、真实块内 barrier、
-块共享存储、`atomicAdd`），逐个内核与 CPU 算子对比。
+块共享存储、`atomicAdd`），逐个内核与 CPU 算子对比。它也是唯一能在 Linux/WSL 上验证
+内核算术的路径——正因为它会去调用启动器，索引参数的宽度问题（`long long *` vs
+`int64_t *`，LP64 上 `int64_t` 是 `long`）才在 WSL 构建里被暴露出来；现在启动器统一
+用 `int64_t *`。
 
 ```text
 kernel copy_f32        maxrel=0

@@ -16,7 +16,7 @@
 | 驱动 / CUDA | 621.24 / CUDA 13.4 |
 | PyTorch | 2.15.0+cu134（Python 3.12） |
 | OpenBLAS | 0.3.34（MSYS2 UCRT64，USE_OPENMP） |
-| Tape | C++26，g++ 16.2；CUDA 后端 NVRTC + Driver + cuBLAS |
+| Tape | C++26，g++ 16.2；CUDA 侧为当时的运行时加载实现（NVRTC + cuBLAS）。该后端现已换成 nvcc 静态编译（见 [CUDA 后端](cuda_backend.md)），下表数字未重测 |
 | CPU 线程 | OpenMP 与 OpenBLAS 均为 **8** 线程（PyTorch 同为 8） |
 | 运行平台 | Windows 11（WDDM） |
 
@@ -183,8 +183,9 @@ FP32 的差异在 float 归约顺序的量级。
 ## 7. 复现
 
 ```bash
-# 环境：MSYS2 UCRT64 g++ 16.2 + OpenBLAS；CUDA 13.4 的 nvrtc/cublas 在 PATH
-# （或设置 TAPE_CUDA_DIR）
+# 环境：MSYS2 UCRT64 g++ 16.2 + OpenBLAS；CUDA 侧当时走 NVRTC 运行时加载
+# （现在是 nvcc 静态编译：cmake -DTAPE_ENABLE_CUDA=ON，运行时只需 CUDA 的
+#  cudart/cublas DLL 在 PATH）
 
 # 1) 生成共享权重（仅首次）
 python tools/bench_torch.py --save --weights weights.safetensors

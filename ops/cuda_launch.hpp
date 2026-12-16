@@ -9,6 +9,7 @@
 // a failed launch into a loud Tape error.
 // ============================================================================
 #include <cuda_runtime.h>
+#include <cstdint>
 
 extern "C"
 {
@@ -25,13 +26,13 @@ extern "C"
     int tape_launch_gelu_fw(const float *x, float *y, long long n, cudaStream_t s);
     int tape_launch_gelu_bw(const float *x, const float *g, float *dx, long long n, cudaStream_t s);
 
-    int tape_launch_emb_fw(const float *w, const long long *ids, float *y, int D, long long n,
+    int tape_launch_emb_fw(const float *w, const int64_t *ids, float *y, int D, long long n,
                            cudaStream_t s);
-    int tape_launch_emb_bw(const float *dy, const long long *ids, float *dw, int D, long long n,
+    int tape_launch_emb_bw(const float *dy, const int64_t *ids, float *dw, int D, long long n,
                            cudaStream_t s);
-    int tape_launch_gather_fw(const float *x, const long long *ids, float *y, int D, long long n,
+    int tape_launch_gather_fw(const float *x, const int64_t *ids, float *y, int D, long long n,
                               cudaStream_t s);
-    int tape_launch_gather_bw(const float *dy, const long long *ids, float *dx, int D, long long n,
+    int tape_launch_gather_bw(const float *dy, const int64_t *ids, float *dx, int D, long long n,
                               cudaStream_t s);
 
     int tape_launch_rms_fw(const float *x, const float *w, float *y, int D, float eps, int one_plus,
@@ -43,9 +44,9 @@ extern "C"
                              cudaStream_t s);
     int tape_launch_bias_db(const float *g, float *db, int M, int D, cudaStream_t s);
 
-    int tape_launch_ce_rows(const float *logits, const long long *tgt, float *lse, float *loss,
+    int tape_launch_ce_rows(const float *logits, const int64_t *tgt, float *lse, float *loss,
                             int N, int V, cudaStream_t s);
-    int tape_launch_dlogits(const float *logits, const float *lse, const long long *tgt,
+    int tape_launch_dlogits(const float *logits, const float *lse, const int64_t *tgt,
                             const float *gout, float *p, float scale, int N, int V,
                             cudaStream_t s);
 
@@ -66,9 +67,9 @@ extern "C"
     int tape_launch_muon_apply(float *w, const float *X, long long R, long long C,
                                int transposed, float decay, float lr_adj, cudaStream_t s);
 
-    int tape_launch_lce_reduce(const float *tile, const long long *tgt, float *mx, float *sum,
+    int tape_launch_lce_reduce(const float *tile, const int64_t *tgt, float *mx, float *sum,
                                float *tl, int N, int C, int v0, cudaStream_t s);
-    int tape_launch_lce_prob(float *tile, const float *lse, const long long *tgt,
+    int tape_launch_lce_prob(float *tile, const float *lse, const int64_t *tgt,
                              const float *gout, int C, int v0, float scale, unsigned N,
                              cudaStream_t s);
     int tape_launch_lce_loss(const float *mx, const float *sum, const float *tl, float *lse,

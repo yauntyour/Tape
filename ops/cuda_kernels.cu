@@ -6,6 +6,7 @@
 // LoadLibrary/dlopen of the CUDA runtime.
 // ============================================================================
 #include <cuda_runtime.h>
+#include <cstdint>
 #include "cuda_pdl.cuh"
 
 extern "C" { int tape_pdl_enabled = 1; }
@@ -103,7 +104,7 @@ extern "C" __global__ void tape_gelu_bw(const float *x, const float *g, float *d
     TAPE_PDL_TRIGGER();
 }
 
-extern "C" __global__ void tape_emb_fw(const float *w, const long long *ids, float *y, int D,
+extern "C" __global__ void tape_emb_fw(const float *w, const int64_t *ids, float *y, int D,
                                        long long n)
 {
     TAPE_PDL_SYNC();
@@ -119,7 +120,7 @@ extern "C" __global__ void tape_emb_fw(const float *w, const long long *ids, flo
     TAPE_PDL_TRIGGER();
 }
 
-extern "C" __global__ void tape_emb_bw(const float *dy, const long long *ids, float *dw, int D,
+extern "C" __global__ void tape_emb_bw(const float *dy, const int64_t *ids, float *dw, int D,
                                        long long n)
 {
     TAPE_PDL_SYNC();
@@ -135,7 +136,7 @@ extern "C" __global__ void tape_emb_bw(const float *dy, const long long *ids, fl
     TAPE_PDL_TRIGGER();
 }
 
-extern "C" __global__ void tape_gather_fw(const float *x, const long long *ids, float *y, int D,
+extern "C" __global__ void tape_gather_fw(const float *x, const int64_t *ids, float *y, int D,
                                           long long n)
 {
     TAPE_PDL_SYNC();
@@ -150,7 +151,7 @@ extern "C" __global__ void tape_gather_fw(const float *x, const long long *ids, 
     TAPE_PDL_TRIGGER();
 }
 
-extern "C" __global__ void tape_gather_bw(const float *dy, const long long *ids, float *dx, int D,
+extern "C" __global__ void tape_gather_bw(const float *dy, const int64_t *ids, float *dx, int D,
                                           long long n)
 {
     TAPE_PDL_SYNC();
@@ -276,7 +277,7 @@ extern "C" __global__ void tape_bias_db(const float *g, float *db, int M, int D)
 }
 
 // row-wise log-sum-exp + mean NLL; loss is atomically accumulated.
-extern "C" __global__ void tape_ce_rows(const float *logits, const long long *tgt, float *lse,
+extern "C" __global__ void tape_ce_rows(const float *logits, const int64_t *tgt, float *lse,
                                         float *loss, int N, int V)
 {
     TAPE_PDL_SYNC();
@@ -313,7 +314,7 @@ extern "C" __global__ void tape_ce_rows(const float *logits, const long long *tg
 }
 
 extern "C" __global__ void tape_dlogits(const float *logits, const float *lse,
-                                        const long long *tgt, const float *gout, float *p,
+                                        const int64_t *tgt, const float *gout, float *p,
                                         float scale, int N, int V)
 {
     TAPE_PDL_SYNC();
@@ -435,7 +436,7 @@ extern "C" __global__ void tape_muon_apply(float *w, const float *X, long long R
 // One block per row: fold a vocabulary tile into the running (max, sumexp) and
 // remember the target logit when it lands in this tile.  Seeding max=0 / sum=0
 // is neutral, so no -inf has to be uploaded.
-extern "C" __global__ void tape_lce_reduce(const float *tile, const long long *tgt, float *mx,
+extern "C" __global__ void tape_lce_reduce(const float *tile, const int64_t *tgt, float *mx,
                                            float *sum, float *tl, int N, int C, int v0)
 {
     TAPE_PDL_SYNC();
@@ -476,7 +477,7 @@ extern "C" __global__ void tape_lce_reduce(const float *tile, const long long *t
 }
 
 // tile -> P = (softmax - onehot) * scale * dL/dloss, in place
-extern "C" __global__ void tape_lce_prob(float *tile, const float *lse, const long long *tgt,
+extern "C" __global__ void tape_lce_prob(float *tile, const float *lse, const int64_t *tgt,
                                          const float *gout, int C, int v0, float scale)
 {
     TAPE_PDL_SYNC();
@@ -572,7 +573,7 @@ extern "C" int tape_launch_gelu_bw(const float *x, const float *g, float *dx, lo
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_emb_fw(const float *w, const long long *ids, float *y, int D,
+extern "C" int tape_launch_emb_fw(const float *w, const int64_t *ids, float *y, int D,
                                   long long n, cudaStream_t s)
 {
     long long total = n * D;
@@ -580,7 +581,7 @@ extern "C" int tape_launch_emb_fw(const float *w, const long long *ids, float *y
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_emb_bw(const float *dy, const long long *ids, float *dw, int D,
+extern "C" int tape_launch_emb_bw(const float *dy, const int64_t *ids, float *dw, int D,
                                   long long n, cudaStream_t s)
 {
     long long total = n * D;
@@ -588,7 +589,7 @@ extern "C" int tape_launch_emb_bw(const float *dy, const long long *ids, float *
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_gather_fw(const float *x, const long long *ids, float *y, int D,
+extern "C" int tape_launch_gather_fw(const float *x, const int64_t *ids, float *y, int D,
                                      long long n, cudaStream_t s)
 {
     long long total = n * D;
@@ -596,7 +597,7 @@ extern "C" int tape_launch_gather_fw(const float *x, const long long *ids, float
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_gather_bw(const float *dy, const long long *ids, float *dx, int D,
+extern "C" int tape_launch_gather_bw(const float *dy, const int64_t *ids, float *dx, int D,
                                      long long n, cudaStream_t s)
 {
     long long total = n * D;
@@ -632,14 +633,14 @@ extern "C" int tape_launch_bias_db(const float *g, float *db, int M, int D, cuda
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_ce_rows(const float *logits, const long long *tgt, float *lse,
+extern "C" int tape_launch_ce_rows(const float *logits, const int64_t *tgt, float *lse,
                                    float *loss, int N, int V, cudaStream_t s)
 {
     if (N > 0) TAPE_PDL_LAUNCH(tape_ce_rows, (unsigned)N, 256, 0, s, logits, tgt, lse, loss, N, V);
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_dlogits(const float *logits, const float *lse, const long long *tgt,
+extern "C" int tape_launch_dlogits(const float *logits, const float *lse, const int64_t *tgt,
                                    const float *gout, float *p, float scale, int N, int V,
                                    cudaStream_t s)
 {
@@ -710,7 +711,7 @@ extern "C" int tape_launch_muon_apply(float *w, const float *X, long long R, lon
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_lce_reduce(const float *tile, const long long *tgt, float *mx,
+extern "C" int tape_launch_lce_reduce(const float *tile, const int64_t *tgt, float *mx,
                                       float *sum, float *tl, int N, int C, int v0,
                                       cudaStream_t s)
 {
@@ -718,7 +719,7 @@ extern "C" int tape_launch_lce_reduce(const float *tile, const long long *tgt, f
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_lce_prob(float *tile, const float *lse, const long long *tgt,
+extern "C" int tape_launch_lce_prob(float *tile, const float *lse, const int64_t *tgt,
                                     const float *gout, int C, int v0, float scale, unsigned N,
                                     cudaStream_t s)
 {

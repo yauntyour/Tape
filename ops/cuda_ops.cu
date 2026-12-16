@@ -3,6 +3,7 @@
 // elementwise, layout, routing, softmax, scatter, fcda_erase).
 // ============================================================================
 #include <cuda_runtime.h>
+#include <cstdint>
 #include "cuda_pdl.cuh"
 
 #define TAPE_OPS_BLOCKS(n) (unsigned)(((long long)(n) + 255) / 256)
@@ -604,7 +605,7 @@ extern "C" int tape_launch_scalar_scale_bw(const float *x, const float *sc, cons
     TAPE_OPS_END();
 }
 
-extern "C" __global__ void tape_take_col_fw_k(const float *x, const long long *idx, float *y,
+extern "C" __global__ void tape_take_col_fw_k(const float *x, const int64_t *idx, float *y,
                                               long long rows, int C)
 {
     TAPE_PDL_SYNC();
@@ -612,14 +613,14 @@ extern "C" __global__ void tape_take_col_fw_k(const float *x, const long long *i
     if (r < rows) y[r] = x[r * C + idx[r]];
     TAPE_PDL_TRIGGER();
 }
-extern "C" int tape_launch_take_col_fw(const float *x, const long long *idx, float *y,
+extern "C" int tape_launch_take_col_fw(const float *x, const int64_t *idx, float *y,
                                        long long rows, int C, cudaStream_t s)
 {
     if (rows > 0)
         TAPE_PDL_LAUNCH(tape_take_col_fw_k, (unsigned)((rows + 255) / 256), 256, 0, s, x, idx, y, rows, C);
     TAPE_OPS_END();
 }
-extern "C" __global__ void tape_take_col_bw_k(const float *g, const long long *idx, float *dx,
+extern "C" __global__ void tape_take_col_bw_k(const float *g, const int64_t *idx, float *dx,
                                               long long rows, int C)
 {
     TAPE_PDL_SYNC();
@@ -627,7 +628,7 @@ extern "C" __global__ void tape_take_col_bw_k(const float *g, const long long *i
     if (r < rows) dx[r * C + idx[r]] += g[r];
     TAPE_PDL_TRIGGER();
 }
-extern "C" int tape_launch_take_col_bw(const float *g, const long long *idx, float *dx,
+extern "C" int tape_launch_take_col_bw(const float *g, const int64_t *idx, float *dx,
                                        long long rows, int C, cudaStream_t s)
 {
     if (rows > 0)
@@ -740,7 +741,7 @@ extern "C" int tape_launch_router_balance_bw(const float *scores, const float *t
 // ===========================================================================
 // Plain scatter
 // ===========================================================================
-extern "C" __global__ void tape_scatter_fw_k(const float *delta, const long long *idx, float *y,
+extern "C" __global__ void tape_scatter_fw_k(const float *delta, const int64_t *idx, float *y,
                                              long long n, int D)
 {
     TAPE_PDL_SYNC();
@@ -754,7 +755,7 @@ extern "C" __global__ void tape_scatter_fw_k(const float *delta, const long long
     }
     TAPE_PDL_TRIGGER();
 }
-extern "C" int tape_launch_scatter_fw(const float *delta, const long long *idx, float *y,
+extern "C" int tape_launch_scatter_fw(const float *delta, const int64_t *idx, float *y,
                                       long long n, int D, cudaStream_t s)
 {
     long long total = n * D;
@@ -762,7 +763,7 @@ extern "C" int tape_launch_scatter_fw(const float *delta, const long long *idx, 
         TAPE_PDL_LAUNCH(tape_scatter_fw_k, TAPE_OPS_BLOCKS(total), 256, 0, s, delta, idx, y, n, D);
     TAPE_OPS_END();
 }
-extern "C" __global__ void tape_scatter_bw_k(const float *g, const long long *idx, float *dd,
+extern "C" __global__ void tape_scatter_bw_k(const float *g, const int64_t *idx, float *dd,
                                              long long n, int D)
 {
     TAPE_PDL_SYNC();
@@ -776,7 +777,7 @@ extern "C" __global__ void tape_scatter_bw_k(const float *g, const long long *id
     }
     TAPE_PDL_TRIGGER();
 }
-extern "C" int tape_launch_scatter_bw(const float *g, const long long *idx, float *dd,
+extern "C" int tape_launch_scatter_bw(const float *g, const int64_t *idx, float *dd,
                                       long long n, int D, cudaStream_t s)
 {
     long long total = n * D;

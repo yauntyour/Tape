@@ -64,9 +64,9 @@ namespace Tape
         inline float *fp(CUdeviceptr p) noexcept { return reinterpret_cast<float *>(p); }
         inline const float *cfp(CUdeviceptr p) noexcept { return reinterpret_cast<const float *>(p); }
         inline void *vp(CUdeviceptr p) noexcept { return reinterpret_cast<void *>(p); }
-        inline const long long *i64p(CUdeviceptr p) noexcept
+        inline const int64_t *i64p(CUdeviceptr p) noexcept
         {
-            return reinterpret_cast<const long long *>(p);
+            return reinterpret_cast<const int64_t *>(p);
         }
 
         inline const char *i32p(CUdeviceptr p) noexcept

@@ -18,6 +18,7 @@
 // parity holds to float rounding.
 // ============================================================================
 #include <cuda_runtime.h>
+#include <cstdint>
 #include "cuda_pdl.cuh"
 
 #define TAPE_BLOCKS(n) (unsigned)(((long long)(n) + 255) / 256)
@@ -433,7 +434,7 @@ extern "C" __global__ void tape_mha_bwd_dkv_k(const float *q, const float *k, co
 // inv[r]   : raster patch for block-major row r      (scatter)
 // patchbuf : [P, win] with win = C*T*ph*pw, element order (c, t, pr, pc)
 // ---------------------------------------------------------------------------
-extern "C" __global__ void tape_vision_patch_gather_k(const float *img, const long long *order,
+extern "C" __global__ void tape_vision_patch_gather_k(const float *img, const int64_t *order,
                                                       float *patchbuf, int C, int T, int H,
                                                       int W, int ph, int pw)
 {
@@ -460,7 +461,7 @@ extern "C" __global__ void tape_vision_patch_gather_k(const float *img, const lo
 }
 
 extern "C" __global__ void tape_vision_patch_scatter_k(const float *patchgrad,
-                                                       const long long *inv, float *dimg, int C,
+                                                       const int64_t *inv, float *dimg, int C,
                                                        int T, int H, int W, int ph, int pw)
 {
     TAPE_PDL_SYNC();
@@ -489,7 +490,7 @@ extern "C" __global__ void tape_vision_patch_scatter_k(const float *patchgrad,
 // vision pos_embed: bilinear interpolation with four taps per patch
 // ---------------------------------------------------------------------------
 extern "C" __global__ void tape_vision_pos_embed_fw_k(const float *table, float *y,
-                                                      const long long *idx, const float *wgt,
+                                                      const int64_t *idx, const float *wgt,
                                                       long long npos, int D)
 {
     TAPE_PDL_SYNC();
@@ -510,7 +511,7 @@ extern "C" __global__ void tape_vision_pos_embed_fw_k(const float *table, float 
 }
 
 extern "C" __global__ void tape_vision_pos_embed_bw_k(const float *dy, float *dtable,
-                                                      const long long *idx, const float *wgt,
+                                                      const int64_t *idx, const float *wgt,
                                                       long long npos, int D)
 {
     TAPE_PDL_SYNC();
@@ -533,7 +534,7 @@ extern "C" __global__ void tape_vision_pos_embed_bw_k(const float *dy, float *dt
 // h position, the rest with w; frequencies 1/base^(k/(Dh/4)) precomputed.
 // `accum` = 1 accumulates into y (backward), 0 overwrites (forward).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void tape_vision_rope_k(const float *x, float *y, const long long *pos,
+extern "C" __global__ void tape_vision_rope_k(const float *x, float *y, const int64_t *pos,
                                               const float *inv_freq, int H, int Dh, float sign,
                                               int accum)
 {
@@ -647,7 +648,7 @@ extern "C" int tape_launch_mha_bwd_dkv(const float *q, const float *k, const flo
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_vision_patch_gather(const float *img, const long long *order,
+extern "C" int tape_launch_vision_patch_gather(const float *img, const int64_t *order,
                                                float *patchbuf, int P, int C, int T, int H,
                                                int W, int ph, int pw, cudaStream_t s)
 {
@@ -657,7 +658,7 @@ extern "C" int tape_launch_vision_patch_gather(const float *img, const long long
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_vision_patch_scatter(const float *patchgrad, const long long *inv,
+extern "C" int tape_launch_vision_patch_scatter(const float *patchgrad, const int64_t *inv,
                                                 float *dimg, int P, int C, int T, int H, int W,
                                                 int ph, int pw, cudaStream_t s)
 {
@@ -667,7 +668,7 @@ extern "C" int tape_launch_vision_patch_scatter(const float *patchgrad, const lo
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_vision_pos_embed_fw(const float *table, float *y, const long long *idx,
+extern "C" int tape_launch_vision_pos_embed_fw(const float *table, float *y, const int64_t *idx,
                                                const float *wgt, int P, int D, long long npos,
                                                cudaStream_t s)
 {
@@ -678,7 +679,7 @@ extern "C" int tape_launch_vision_pos_embed_fw(const float *table, float *y, con
 }
 
 extern "C" int tape_launch_vision_pos_embed_bw(const float *dy, float *dtable,
-                                               const long long *idx, const float *wgt, int P,
+                                               const int64_t *idx, const float *wgt, int P,
                                                int D, long long npos, cudaStream_t s)
 {
     if (P > 0 && D > 0)
@@ -687,7 +688,7 @@ extern "C" int tape_launch_vision_pos_embed_bw(const float *dy, float *dtable,
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_vision_rope_fw(const float *x, float *y, const long long *pos,
+extern "C" int tape_launch_vision_rope_fw(const float *x, float *y, const int64_t *pos,
                                           const float *inv_freq, int P, int H, int Dh,
                                           cudaStream_t s)
 {
@@ -697,7 +698,7 @@ extern "C" int tape_launch_vision_rope_fw(const float *x, float *y, const long l
     TAPE_LAUNCH_END();
 }
 
-extern "C" int tape_launch_vision_rope_bw(const float *dy, float *dx, const long long *pos,
+extern "C" int tape_launch_vision_rope_bw(const float *dy, float *dx, const int64_t *pos,
                                           const float *inv_freq, int P, int H, int Dh,
                                           cudaStream_t s)
 {
