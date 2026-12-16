@@ -26,7 +26,7 @@ tok.load("tokenizer.json");                     // 或 load_from_json_string(...
 auto ids = tok.encode("<|im_start|>user\n你好<|im_end|>", /*with_special=*/false);
 std::string text = tok.decode(ids);
 
-// 批量（持久 jthread 线程池；扁平结果无逐样本 malloc）
+// 批量（无锁持久 jthread 线程池；扁平结果无逐样本 malloc）
 auto flat = tok.encode_batch_fast(std::vector<std::string_view>{"prompt A", "prompt B"},
                                   /*with_special=*/false);
 ```
@@ -43,7 +43,9 @@ auto flat = tok.encode_batch_fast(std::vector<std::string_view>{"prompt A", "pro
   `token_id` / `vocab_size` / `get_bos_id` / `get_eos_id`
 
 **边界**：分词器是 CPU 组件，`load()` 之后 `const` 方法线程安全（每线程一份词缓存 +
-一个自旋/阻塞混合等待的持久线程池）。预分词仍是针对三类正则的专用实现，而不是通用
+一个无锁持久线程池：原子发布/完成计数 + `std::atomic::wait/notify`，无 `std::mutex`）。
+≥256 KB 的单个文本 `encode()` 也会自动按安全分句点切块并行（`num_threads` 参数可覆盖，
+传 1 则强制单线程）；归一化与特殊 token 扫描仍在调用线程串行执行。预分词仍是针对三类正则的专用实现，而不是通用
 PCRE/Oniguruma 引擎；非常规 `pre_tokenizer` 组合会回退到近似路径。
 
 ### 性能：id 化 BPE + 词缓存
