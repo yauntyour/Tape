@@ -125,6 +125,9 @@ cmake --build build -j && ctest --test-dir build --output-on-failure
 cmake -S . -B build -DTAPE_BUILD_EXAMPLES=ON
 cmake --build build --target tape_example1 -j
 ./build/example/tape_example1 --steps 60
+
+# 一键跑完 ctest 全部自检 + 5 个示例（缺 build 会先配置/构建，最后给汇总表）
+./tests/run_all_tests.sh
 ```
 
 构建要点：
@@ -496,6 +499,11 @@ docs/                    # 设计指南、CUDA 后端、数据并行、文本与
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAPE_ENABLE_CUDA=ON \
       -DCMAKE_PREFIX_PATH=D:/x64/vcpkg/installed/x64-windows
 cmake --build build -j && ctest --test-dir build --output-on-failure
+
+# 一键全套：ctest 全部自检 + example/ 的 5 个示例（缺 build 会先配置并构建）
+./tests/run_all_tests.sh                 # 复用 build/，只补 TAPE_BUILD_TESTS/EXAMPLES=ON
+./tests/run_all_tests.sh --no-build      # 只跑，不重新配置/编译
+./tests/run_all_tests.sh --cpu --steps 60 --with-script --with-python
 
 # 同一套测试的 g++/MinGW 脚本版（自动探测 OpenBLAS；CPU-only，除非另行打开 CUDA）
 tests/run_tests.sh

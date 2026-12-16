@@ -1,7 +1,9 @@
 #include "Tape.hpp"
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <random>
+#include <system_error>
 
 namespace tp = Tape;
 using TF = float;
@@ -42,6 +44,13 @@ int main()
 
     // ---- capture + save ---------------------------------------------------
     const std::string pkg = "tests/build/mlp.tpkg";
+    // tests/build is a generated directory: create it here instead of relying
+    // on tests/utilities.cpp (or tests/run_tests.sh) having run first — ctest
+    // may start this program on a clean tree.
+    {
+        std::error_code ec;
+        std::filesystem::create_directories("tests/build", ec);
+    }
     tp::model::save(pkg, t);
     auto spec = tp::model::capture(t);
     bool ok = spec.tensors.size() == 5 && spec.layers.size() == 5 &&
