@@ -236,7 +236,7 @@ namespace Tape
                 if (omp_ok() && N * V <= (size_t)8 * 1024 * 1024)
                 {
                     st->logits.resize(N * V);
-                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasTrans,
                                 (int)N, (int)V, (int)D, 1.f, h, (int)D, w, (int)D,
                                 0.f, st->logits.data(), (int)V);
                     st->lse.resize(N);
@@ -343,11 +343,11 @@ namespace Tape
                         pr[t] -= scale;
                     }
                     if (dH)
-                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                        ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                                     (int)N, (int)D, (int)V, 1.f, p, (int)V, w, (int)D,
                                     1.f, dH, (int)D);
                     if (dW)
-                        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                        ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasTrans, CblasNoTrans,
                                     (int)V, (int)D, (int)N, 1.f, p, (int)V, h, (int)D,
                                     1.f, dW, (int)D);
                     return;
@@ -486,7 +486,7 @@ namespace Tape
 #if TAPE_HAS_OPENBLAS
                     if (blas)
                     {
-                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)N, (int)vs,
+                        ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasTrans, (int)N, (int)vs,
                                     (int)D, 1.f, h, (int)D, w + v0 * D, (int)D, 0.f, tr,
                                     (int)chunk);
                         return;
@@ -574,7 +574,7 @@ namespace Tape
                 {
 #if TAPE_HAS_OPENBLAS
                     if (blas)
-                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)N, (int)vs,
+                        ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasTrans, (int)N, (int)vs,
                                     (int)D, 1.f, h, (int)D, w + v0 * D, (int)D, 0.f, p,
                                     (int)chunk);
 #endif
@@ -618,7 +618,7 @@ namespace Tape
                     {
 #if TAPE_HAS_OPENBLAS
                         if (blas)
-                            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)N,
+                            ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)N,
                                         (int)D, (int)vs, 1.f, p, (int)chunk, w + v0 * D,
                                         (int)D, 1.f, (float *)dH, (int)D);
                         else
@@ -672,7 +672,7 @@ namespace Tape
                     {
 #if TAPE_HAS_OPENBLAS
                         if (blas)
-                            cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, (int)vs, (int)D,
+                            ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasTrans, CblasNoTrans, (int)vs, (int)D,
                                         (int)N, 1.f, p, (int)chunk, h, (int)D, 1.f,
                                         (float *)dW + v0 * D, (int)D);
                         else

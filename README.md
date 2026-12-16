@@ -5,8 +5,9 @@
 
 Tape 把「模型张量」「算子」「梯度」放进同一组哈希表，用 `operator|` 组成张量流
 DSL；编译期固定的图与运行时循环构造的图落到**同一份**执行记录上。CPU 侧走
-OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加载，
-不需要 nvcc/MSVC，也能在不装 CUDA 的机器上回退到纯 CPU。
+OpenBLAS + OpenMP；GPU 侧由 `ops/cuda.hpp` 直接链接 cudart + cuBLASLt 与 `ops/*.cu`
+内核（早期 NVRTC/Driver 运行时加载方案已被替换）。没有 CUDA 工具链时
+`ops/cuda_stub.hpp` 接管，构建与运行都回到纯 CPU。
 
 ## 架构
 
@@ -30,12 +31,18 @@ OpenBLAS + OpenMP，GPU 侧通过 NVRTC + CUDA Driver + cuBLAS 在运行时加�
 | 线性注意力 | GLA / Retention / DeltaNet / GDN / KDA 统一 gated-delta 递推 + 反向伴随；FCDA 流控变体；分头 ELU+1 分块前缀变体 |
 | FCDA 支撑 | `fcda_erase`（平行于键的擦除方向 + 写入增益截顶）、`heads_split`/`heads_merge`（位置主序 ↔ 头主序）、`unit_norm_heads`（逐头单位化键）、`expand_heads`（逐 token 门 → 逐头） |
 | 层间路由 | `summary` / `take_col` / `row_scale` / `scalar_scale` / `router_balance`：序列级路由评分、门控与均衡损失原语 |
-| 原生 CUDA | 运行时 NVRTC 编译；驱动 API + cuBLAS；设备镜像懒同步；BF16 语义与 CPU autocast 完全一致 |
+| 原生 CUDA | 宿主侧 `ops/cuda.hpp` + 内核 `ops/*.cu`（nvcc 静态链接 cudart/cuBLASLt）；设备镜像懒同步、CUDA Graph 捕获重放、PDL；BF16 语义与 CPU autocast 完全一致；无 CUDA 时 `ops/cuda_stub.hpp` 接管 |
 | 自描述模型包 | `Tape::model::capture/save/load`：参数 manifest + 层拓扑 + 属性；加载时自动分配参数并重建图 |
 | 工具集与 I/O | `Tape::util`（随机/设备/范数/CLI）+ `Tape::io` safetensors（复用 TensorN/core/HF，内置 single-header json.hpp） |
 | PyTorch 互操作 | 训练后导出 safetensors（PyTorch state_dict 命名）；PyTorch 可 `strict=True` 加载并复现 logits/loss/梯度（~1e-6 / ~1e-8） |
 | 可观测性 | 前向/反向/优化器分段时间、Host RSS、设备分配峰值、loss 对齐 |
 | 数据并行 | `Tape::dist`：`Comm`（rank/world/barrier/all_reduce_sum/all_gather/broadcast）+ `DataParallel` 一步协议——相同初始化 → 广播 → 本地 loss → 本地反向（`n_r/N` 本地算）→ **一次**梯度桶全归约（loss 搭便车回来）→ 更新；与 loss 家族无关（CE / MSE / aux / sum 各按其归一化形状落因子，见 `LossMode`），batch 耦合 loss 用 `sync_tensor_mean` 先归约充分统计量 + `LossMode::GlobalSynced`；`ThreadComm` 用同进程多线程即可在单卡机器上验证 |
+| 分词器 | `Tape::text::BPETokenizer`：原生 BPE，直接读 HF `tokenizer.json`（三类预分词 + NFC 归一化 + added_tokens trie），**与 `huggingface/tokenizers` 逐 token 一致**，无 Python；id 化合并 + 布隆过滤器 + 线程局部词缓存（MSVC encode **1.38 → 0.197 ms**），另有并行 `encode_batch` / `encode_batch_fast` |
+| 聊天模板（Jinja） | `Tape::text::jinja` 是自足的 Jinja2 子集引擎（宏、`namespace`、`loop.*`、切片、`is` 测试、常用过滤器、空白控制）；`ChatTemplate` 直接渲染 HF `chat_template`，内置 Qwen3.5 模板，多模态消息自动插入视觉块 |
+| 多模态 | `Tape::vision`：stb_image 解码 → `smart_resize` → 可分离双三次（tap 预计算，**4.9 → 1.97 ms / 2.5×**）→ 归一化 → patch 编号；`VisionModel` 把 ViT + merger 搭成标准 Tape 子图，同尺寸图像**复用算子列表**只重放 `forward()` |
+| mRoPE | `Tape::multimodal::build_mrope_positions`：文本 + 图像混合序列的三轴位置与 `rope_delta`（decode 增量步位置） |
+| 三端算子 | 新增算子（`gelu`/`layernorm`/`mha`/`reshape`/`vision_patch_embed`/`vision_pos_embed`/`vision_rope`）都有 C++ Native + OpenBLAS + CUDA 三端实现；CUDA 侧 `tape_mha_*` 用在线 softmax（只存 `lse`/`D`，不落 S×S 概率矩阵） |
+| 纯 CPU 可构建 | `ops/cuda_stub.hpp` 在无 CUDA 头文件（或 `-DTAPE_NO_CUDA`）时代替真实后端：同一套 `cuda_be::Backend` 接口、`ok()==false`、全部走 CPU，`#include "Tape.hpp"` 不再需要 CUDA SDK |
 
 ## 快速开始
 
@@ -55,8 +62,12 @@ git submodule update --init --recursive
 - C++26 编译器：GCC 16.2+（本仓库在 MSYS2 UCRT64 / g++ 16.2 验证）或 Clang 20+
 - OpenMP（可选但推荐）
 - OpenBLAS（可选；检测到 `cblas.h` 时自动启用，否则使用内置分块 SIMD GEMM）
-- CUDA 运行时（可选）：NVIDIA 驱动 + `nvcuda`、NVRTC、cuBLAS；无需 nvcc
+- CUDA 工具链（可选，仅 `TAPE_ENABLE_CUDA=ON` 时需要）：nvcc + cudart + cuBLAS/cuBLASLt
 - Python 3.10+（仅基准/绘图/校验：`torch`, `safetensors`, `numpy`, `psutil`, `matplotlib`）
+
+> 没有 CUDA SDK 也能构建：`ops/ops.hpp` 会退回惰性的 `ops/cuda_stub.hpp`
+> （同一套后端接口、`ok()==false`、全部走 CPU）。要真的编译 CUDA 内核，用
+> `cmake -DTAPE_ENABLE_CUDA=ON`（或 `-DTAPE_HAS_CUDA=1` 并自行编译 `ops/*.cu`）。
 
 ### 头文件方式
 
@@ -73,14 +84,46 @@ add_subdirectory(Tape)
 target_link_libraries(my_app PRIVATE Tape::Tape)
 ```
 
-`CMakeLists.txt` 会自动探测 OpenMP/BLAS。CUDA 后端在运行时加载，无需
-`enable_language(CUDA)`。构建示例：
+`CMakeLists.txt` 会自动探测 OpenMP/BLAS，并把 `tests/` 下的自检程序注册进 CTest。
+CUDA 后端是可选项：`-DTAPE_ENABLE_CUDA=ON` 时用 nvcc 编译 `ops/*.cu` 并链接
+cudart/cuBLAS；默认 OFF，走 `ops/cuda_stub.hpp` 的纯 CPU 构建（不需要 CUDA SDK）。
 
 ```bash
+# CPU-only
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+
+# 带 CUDA 后端（Windows 上 nvcc 需要 MSVC 作为宿主编译器）
+cmake -S . -B build_gpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DTAPE_ENABLE_CUDA=ON -DCMAKE_PREFIX_PATH=/vcpkg/installed/x64-windows
+cmake --build build_gpu -j
+ctest --test-dir build_gpu --output-on-failure
+
+# 示例
 cmake -S . -B build -DTAPE_BUILD_EXAMPLES=ON
 cmake --build build --target tape_example1 -j
 ./build/example/tape_example1 --steps 60
 ```
+
+构建要点：
+
+* **MSVC**：CMake 的 MSVC 特性表只到 `cxx_std_23`，所以 `CMakeLists.txt` 在 MSVC 下
+  请求 `/std:c++latest`（Tape 用到 C++26 的 `consteval`/固定字符串）。GCC/Clang 仍是
+  `cxx_std_26`。
+* **nvcc 的宿主编译器**：Windows 上 nvcc 只能驱动 MSVC 的 `cl.exe`。用 MinGW/g++ 时
+  `-DTAPE_ENABLE_CUDA=ON` 会在配置期直接给出可操作的报错；没有 nvcc 的机器仍可用
+  `tests/vision_kernels.cpp` + `tests/emu` 的宿主机 CUDA 模拟验证内核算术。
+* **OpenBLAS 的并发安全**：vcpkg 的 OpenBLAS 端口按 `USE_THREAD=OFF` /
+  `USE_LOCKING=OFF` 构建，库内部没有锁，多个线程同时进 `cblas_sgemm` 会互相踩内存
+  （数据并行 rank 线程会撞上）。Tape 因此把所有 FP32 GEMM 走了进程级锁
+  （`mm::sgemm_serialized`）；换成带锁的 OpenBLAS/MKL 时可以用 `TAPE_BLAS_LOCK=0`
+  关掉锁换并行度。
+* **TF32 默认关闭**：`cublasGemmEx` 默认 `CUBLAS_COMPUTE_32F`，与 CPU 结果对齐到
+  ~1e-7；`TAPE_TF32=1` 才启用 TF32 张量核（快，但结果偏 ~1e-3，对齐测试默认不开）。
+  误差来源用 `tools/tf32_probe.cpp` 量化：GPU(TF32) 与「操作数先舍入到 10 位尾数再
+  精确点积」的软件模拟一致到 1e-7，说明误差全部来自操作数尾数截断（≤2^-11 = 4.88e-4），
+  累加仍是 FP32；细节见 [CUDA 后端](docs/cuda_backend.md) 文首。
 
 ## 张量流 DSL
 
@@ -161,6 +204,54 @@ CE targets 与 loss 名称。加载时不再出现 `W1/b1` 之类的硬编码；
 > 原则：模型包是**同一张图的序列化**，不是另一套解释器；训练用 DSL 创作，
 > 发布/复现/推理用包。
 
+## 文本与多模态
+
+`#include "Tape.hpp"` 即可用，无需 Python 侧组件：
+
+```cpp
+namespace tx = Tape::text;
+
+tx::BPETokenizer tok;
+tok.load("tokenizer.json");                       // HF tokenizer.json，原生 BPE
+tx::ChatMessage m;
+m.role = "user";
+m.content_parts = {{"image", ""}, {"text", "这张图里有什么？"}};
+std::string prompt = tx::render_qwen_chat({m});   // Jinja 渲染 HF chat_template
+auto ids = tok.encode(prompt, /*with_special=*/false);
+```
+
+视觉侧同样是一张 Tape 图（ViT + merger，权重按 `model.visual.*` 原名读入）：
+
+```cpp
+Tape::vision::VisionModel vm;
+vm.load("Qwen3.5-0.8B");                          // config.json + model.safetensors
+Tape::vision::LoadedImage img;
+Tape::vision::load_image("cat.jpg", img);
+auto prep = Tape::vision::prepare_image(img);     // smart_resize → 双三次 → 归一化 → patch 编号
+auto feat = vm.forward(prep);                     // [n_tokens, out_hidden]
+```
+
+聊天模板由内置的 Jinja 引擎（`text/jinja.hpp`：宏、`namespace`、`loop.*`、切片、
+`is` 测试、常用过滤器、空白控制）渲染，换模型只需
+`ChatTemplate::from_tokenizer_config("tokenizer_config.json")`。
+
+| 引擎服务 | 头文件 | 非算子开销（`tools/bench_text.cpp`） |
+|---|---|---|
+| BPE 分词 `encode` | `text/tokenizer.hpp` | 50,688 字符 → **0.197 ms**（id 化合并 + 词缓存） |
+| 聊天模板渲染 | `text/jinja.hpp` + `text/chat.hpp` | 13 条消息 → **0.081 ms** |
+| 图像预处理 | `multimodal/image.hpp` | 500×375 → 768×576 → **2.79 ms**（tap 预计算） |
+| 视觉塔重放 | `multimodal/vision.hpp` | 同网格尺寸复用算子列表，只更新 `pixels` |
+
+（MSVC 19.52 + `/std:c++latest` 数字；分词器还有确定性校验：四种 `tokenizer.json`
+（GPT-2 / Minimind / Qwen / yi64k）在 5.2 MB 语料上约 1650 万个 id 与 HF `tokenizers`
+逐 token 完全一致，见 `docs/text_multimodal.md`。）
+
+新增算子（`gelu`/`layernorm`/`mha`/`reshape`/`vision_patch_embed`/`vision_pos_embed`/
+`vision_rope`）三端齐备：C++ Native、OpenBLAS（`cblas_sgemm`）、CUDA
+（`ops/cuda_vision.cu`，由 `ops/cuda.hpp` 分发）。
+
+详见 [文本与多模态](docs/text_multimodal.md)。
+
 ## 执行策略
 
 | 策略 | 构造 | 行为 | 适用 |
@@ -186,17 +277,24 @@ CE targets 与 loss 名称。加载时不再出现 `W1/b1` 之类的硬编码；
 
 ## 原生 CUDA 后端
 
-`ops/cuda.hpp` 不包含任何 CUDA 头文件：
+`ops/cuda.hpp` 是后端宿主侧，内核在 `ops/cuda_kernels.cu` / `cuda_ops.cu` / `cuda_ops2.cu` /
+`cuda_vision.cu`，由 nvcc 与 cudart/cuBLASLt 静态链接：
 
-1. 运行时 `LoadLibrary` 加载 `nvcuda`、`nvrtc`、`cuBLAS`；自动搜索 `TAPE_CUDA_DIR`、
-   `CUDA_PATH`、`PATH` 与常见安装目录。
-2. NVRTC 以当前设备算力（如 `compute_120`）编译内嵌内核，Driver API 加载模块。
-3. 张量仍是 host-resident；按 `(tape, namespace, name)` 维护设备镜像，懒 H2D/D2H。
-4. 所有内核/拷贝在一条非阻塞流上排队；**异步 memset** 保证与 cuBLAS 同序。
+1. 张量仍是 host-resident；按 `(tape, namespace, name)` 维护设备镜像，懒 H2D/D2H。
+2. 所有内核/拷贝在一条非阻塞流上排队；支持 PDL（programmatic dependent launch）。
+3. GEMM 走 cuBLASLt（按形状缓存 descriptor/algo + 常驻 workspace），退化到 `cublasSgemm`。
+4. 反复执行的图可被 **CUDA Graph** 捕获重放（`TAPE_CUDA_GRAPH=0` 关闭）。
 5. BF16 语义与 CPU 完全一致：有效输入/权重舍入、FP32 GEMM、输出再舍入。
-6. 支持：`linear`、`matmul`、`bias_add`、`add`、`silu`、`gelu_tanh`、
-   `embedding`、`gather`、`rmsnorm`、分块 `ce_head`、`AdamW`；
-   未覆盖的算子（如 MHA、`cross_entropy`）自动回退 CPU，并按其输入/梯度做按需同步。
+6. 未覆盖的算子自动回退 CPU，并按其输入/梯度做按需同步。
+
+支持：`linear`、`matmul`、`bias_add`、`add`、`silu`、`gelu`、`gelu_tanh`、`embedding`、
+`gather`、`rmsnorm`、`layernorm`、`mha`（因果/双向）、`reshape`、`softmax`、`split_qkv`、
+`heads_split/merge`、`unit_norm_heads`、`expand_heads`、`row_scale`、`scalar_scale`、
+`take_col`、`summary`、`router_balance`、`fcda(_erase)`、`moa`、`scatter`、分块 `ce_head`、
+`vision_patch_embed`、`vision_pos_embed`、`vision_rope`、`AdamW`、`Muon`。
+
+> 没有 CUDA 工具链（或 Windows 上没有 MSVC 供 nvcc 使用）时，`ops/ops.hpp` 会退回
+> `ops/cuda_stub.hpp`：同一套接口、`ok()==false`、全部走 CPU，构建不需要 CUDA SDK。
 
 ```cpp
 TT t;
@@ -279,6 +377,16 @@ python example/gpt_torch_check.py --dir example/build
 
 ```text
 Tape.hpp                 # 引擎：Var / Tape / Optimizer / DataflowPool / static_graph / flow / model
+text/
+  tokenizer.hpp          # 原生 BPE：tokenizer.json（三类预分词 + NFC）、与 HF 逐 token 一致、批处理
+  nfc.hpp                # Unicode NFC 归一化表与算法（normalizer: NFC）
+  unicode.hpp            # \p{L}/\p{M}/\p{N} 与空白判定
+  jinja.hpp              # Jinja2 子集引擎（词法/语法/求值 + 过滤器）
+  chat.hpp qwen35_template.hpp  # ChatTemplate / ChatMessage，内置 Qwen3.5 模板
+multimodal/
+  image.hpp              # stb_image 解码、smart_resize、双三次、归一化、patch 编号
+  mrope.hpp              # 文本+图像三轴位置与 rope_delta
+  vision.hpp             # ViT + merger 子图（VisionModel）
 ops/
   ops.hpp                # 算子描述符、ExecContext、精度契约、OpenMP 协作
   elementwise.hpp        # 一元/二元、激活、scale/clamp/swiglu/l2norm
@@ -286,24 +394,34 @@ ops/
   norm.hpp softmax.hpp   # LayerNorm / RMSNorm / softmax / log_softmax / topk
   loss.hpp               # CE / MSE / KL / balance + 分块 ce_head
   embedding.hpp rope.hpp # embedding/gather/scatter、RoPE
-  attention.hpp          # 因果 MHA、线性注意力族（含分头 ELU+1 分块前缀）、头主序重排/单位化、FCDA
+  attention.hpp          # 因果/双向 MHA、线性注意力族、头主序重排/单位化、FCDA
   delta.hpp              # GLA / Retention / DeltaNet / GDN / KDA / FCDA 递推 + 伴随、FCDA 擦除门
   moe.hpp                # MoE dispatch/stack/grouped_linear
   moa.hpp                # 两阶段 MoA（SwiGLU 专家混合 + 双平衡项 aux）
   route.hpp              # 层间路由原语：summary/take_col/row_scale/scalar_scale/router_balance
   reduction.hpp          # 归约/argmax
-  cuda.hpp               # 原生 CUDA 后端（NVRTC + Driver + cuBLAS）
+  vision.hpp             # vision_patch_embed / vision_pos_embed / vision_rope / reshape
+  cuda.hpp               # 原生 CUDA 后端（cudart + cuBLASLt，设备镜像，CUDA Graph）
+  cuda_vision.cu         # 视觉/文本新算子的 CUDA 内核（gelu-exact/layernorm/mha/vision_*）
+  cuda_stub.hpp          # 无 CUDA 时的惰性后端（CPU-only 构建）
 TensorN/                 # TensorN 子模块（tensor/operations/BLAS/HF + json.hpp + cnpy）
 parallel/
   data_parallel.hpp      # 数据并行：Comm 传输接口 + ThreadComm（同进程多线程）+ DataParallel 一步协议
-tests/                   # 9 组算子/优化器测试 + 数据并行 + CUDA 对齐测试 + 运行脚本
-tools/                   # 基准与绘图脚本
+tests/                   # 9 组算子/优化器测试 + 数据并行 + 文本/多模态 + 内核宿主模拟
+                         #   + CUDA 对齐（cuda_parity / cuda_vision_parity，需 TAPE_ENABLE_CUDA）
+tools/                   # 基准与绘图脚本（bench_text.cpp 测非算子开销）
 example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 架构图/基准图
-docs/                    # 设计指南、CUDA 后端、基准报告
+docs/                    # 设计指南、CUDA 后端、文本与多模态、基准报告
 ```
 
 ## 验证
 
+- 两套构建都跑同一组用例：`cmake + MSVC + nvcc(sm_120) + vcpkg OpenBLAS` 的
+  `ctest` 17/17 通过（含 `cuda_parity`、`cuda_vision_parity`、`linear_ce` 的 CUDA
+  分支），以及 `tests/run_tests.sh` 的 g++/MinGW CPU-only 构建 15/15 通过。
+- `tests/cuda_vision_parity.cpp`：文本/多模态算子（`gelu` exact/`layernorm`/`dense_mha`/
+  `reshape`/`vision_*`）的同一张图分别建在 CPU tape 与 CUDA tape 上，前向输出与输入
+  梯度对齐到 ≤1.7e-7 —— `ops/cuda.hpp` 的分发与设备镜像记账在真实 GPU 上的端到端验证。
 - 9 组算子/精度/优化器/MoE/MoA/权重版本测试：基础算子、扩展算子、BF16 门控、
   GLA/GDN/KDA/FCDA、flow/ranges、优化器/CE/autocast、MoE 组合、权重缓存版本化，
   以及 MoA（对独立 host 参考实现的前向语义 + 梯度）、分头 ELU+1 线性注意力
@@ -322,9 +440,25 @@ docs/                    # 设计指南、CUDA 后端、基准报告
   `--loss rbal` 演示 batch 耦合 loss 先 `sync_tensor_mean` 归约充分统计量后同样精确
   （`--loss rbal_raw` 不同步 → 偏差 52% 的反证）；`--no-grad-reduce` 反证梯度归约不可省。
 - 基准脚本可重复生成上表与图表（见下）。
+- 文本与多模态（`tests/text_multimodal.cpp`）：分词器 `encode/decode` 往返、ByteLevel 前导
+  空格、added token 整串匹配、未知字节；Jinja 的循环/条件/未定义/过滤器/macro+namespace/
+  方法、切片与算术；Qwen3.5 聊天模板的文本多轮、`enable_thinking`、多模态内容块、
+  `add_vision_id` 与自定义模板；mRoPE 三轴位置、图像段、`rope_delta` 与 decode 增量步；
+  `gelu`/`layernorm`/`dense_mha`（因果+双向）/`reshape`/`vision_patch_embed`
+  （**非对合** spatial-merge 排列）/`vision_pos_embed`/`vision_rope` 的数值梯度；以及合成
+  checkpoint 上视觉塔的 `load → prepare_image → forward` 与同网格重放确定性。
+- CUDA 内核宿主模拟（`tests/vision_kernels.cpp`）：把 `ops/cuda_vision.cu` 当普通 C++ 编译到
+  `tests/emu/cuda_runtime.h`（线程下标空间、真实块内 barrier、块共享存储、`atomicAdd`），
+  逐个内核与 CPU 算子对比，全部在 1.5e-7（float 1~2 ULP）以内 —— 无需 nvcc/GPU 即可验证
+  内核算术。
 
 ```bash
-# 算子/优化器/CUDA 对齐测试（自动探测 OpenBLAS；有 GPU 时追加 CUDA 测试）
+# 全部测试：CMake + MSVC（含 nvcc 编译 ops/*.cu 的真实 CUDA 对齐）
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAPE_ENABLE_CUDA=ON \
+      -DCMAKE_PREFIX_PATH=D:/x64/vcpkg/installed/x64-windows
+cmake --build build -j && ctest --test-dir build --output-on-failure
+
+# 同一套测试的 g++/MinGW 脚本版（自动探测 OpenBLAS；CPU-only，除非另行打开 CUDA）
 tests/run_tests.sh
 
 # 生成共享权重（仅首次）
@@ -347,14 +481,26 @@ python tools/plot_benchmark.py --data tools/bench_results.json --out example/ben
 - [文档索引](docs/README.md)
 - [设计指南](docs/design_guide.md)：算子模型、调度、精度、优化器、MoE、CUDA、性能分析。
 - [数据并行](docs/data_parallel.md)：多 rank 一步协议、`LossMode`（CE/MSE/aux/sum 各自的因子落点）、loss 收集归约、梯度全归约、`Comm` 传输层、batch 耦合 loss 的边界与单机多线程验证。
+- [文本与多模态](docs/text_multimodal.md)：BPE 分词器（id 化快速路径）、Jinja 引擎与聊天模板、图像预处理与 mRoPE、视觉编码器子图、三端算子支持与非算子开销优化。
 - [CUDA 后端](docs/cuda_backend.md)：运行时加载、设备镜像、流序、BF16、支持算子与排错。
 - [工具集与权重 I/O](docs/utilities.md)：Tape::util / Optimizer::num_params / Tape::io / TensorN HF。
 - [基准报告](docs/benchmark_report.md)：环境、方法、原始数据、拆解、限制与复现。
 
 ## 已知限制
 
-- CUDA 后端覆盖 `linear/matmul/bias/add/silu/gelu/embedding/gather/rmsnorm/ce_head/AdamW`；
-  MHA、`cross_entropy` 等仍回退 CPU，混合图会有额外同步（示例中 27 GPU + 3 CPU）。
+- CUDA 后端覆盖 `linear/matmul/bias/add/silu/gelu/gelu_tanh/embedding/gather/rmsnorm/
+  layernorm/mha/reshape/ce_head/vision_patch_embed/vision_pos_embed/vision_rope/AdamW`；
+  `cross_entropy`、线性注意力族等仍回退 CPU，混合图会有额外同步（示例中 27 GPU + 3 CPU）。
+- CUDA 内核由 nvcc 编译（`TAPE_ENABLE_CUDA=1`）；Windows 上 nvcc 需要 MSVC 作为宿主编译器。
+  没有它时用 `-DTAPE_NO_CUDA`（或 CMake 默认）走 `ops/cuda_stub.hpp` 的纯 CPU 构建。
+- `tape_mha_*` 是「正确性优先」的实现：一个 block 负责一行 query/key，块内 128 线程分摊
+  键（或查询）轴，在线 softmax 只保留 `lse`/`D` 两个 S 维向量。视觉塔规模下够用，
+  长序列解码的 flash-attention 快路径尚未实现；`head_dim` 上限 1024（每线程 8 个累加器）。
+- 分词器的预分词是 HF 正则的**专用实现**（不是通用 PCRE/Oniguruma 引擎）：ByteLevel /
+  Qwen2-3 `\p{L}\p{M}` / SentencePiece 三类之外的 `pre_tokenizer` 组合会走近似回退；
+  这三类的 `normalizer`（NFC、`Replace(" "->"▁")`）已按 `tokenizer.json` 生效。
+- Jinja 是子集实现：不支持 `{% extends %}`/`{% include %}`、自定义过滤器、异步等；
+  过滤器与 `is` 测试按聊天模板实际用到的集合提供。
 - CPU 速度依赖 OpenBLAS；无 BLAS 时使用可移植分块 SIMD 内核，性能会下降。
 - `Hybrid` 适合分支图；顺序链仍建议 `Eager`（少一次 DAG/线程池调度）。
 - Windows + WDDM 的 kernel launch/同步开销高于 Linux；CUDA Graph、cuBLASLt 融合

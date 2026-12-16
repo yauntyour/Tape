@@ -123,6 +123,12 @@ namespace Tape
                 size_t n = 0, cap = 0;
                 std::vector<int64_t> host;
             };
+            struct AuxF32
+            {
+                CUdeviceptr d = 0;
+                size_t n = 0, cap = 0;
+                std::vector<float> host;
+            };
 
         public:
             struct DevEntry
@@ -208,10 +214,14 @@ namespace Tape
                     graph_enabled_ = !(g[0] == '0' || g[0] == 'n' || g[0] == 'N');
                 else
                     graph_enabled_ = true;
+                // TF32 (10-bit-mantissa tensor-core math) is opt-in: it moves
+                // GEMM results by ~1e-3 relative, which would silently break
+                // CPU-vs-GPU parity and make results depend on cuBLAS'
+                // per-architecture kernel heuristics.  TAPE_TF32=1 opts in.
                 if (const char *t32 = std::getenv("TAPE_TF32"))
                     tf32_ = (t32[0] == '1' || t32[0] == 'y' || t32[0] == 'Y');
                 else
-                    tf32_ = (major_ >= 8); // TF32 GEMMs on Ampere+ by default
+                    tf32_ = false;
                 ok_ = true;
                 return true;
             }
@@ -623,7 +633,21 @@ namespace Tape
                 case OK::row_scale: case OK::scalar_scale: case OK::take_col:
                 case OK::summary: case OK::router_balance: case OK::fcda_erase:
                 case OK::fcda: case OK::moa:
+                // Multimodal / text-side operators (ops/cuda_vision.cu).
+                case OK::gelu: case OK::layernorm: case OK::reshape:
+                case OK::vision_patch_embed: case OK::vision_pos_embed: case OK::vision_rope:
                     return true;
+                case OK::mha:
+                    // Dense attention: head_dim is bounded by the kernel's
+                    // per-thread accumulator array (8 * 128).
+                    return o.in.size() >= 3 && o.in[0] && o.in[0]->shape().size() == 2 &&
+                           [&] {
+                               auto st = std::any_cast<attn::mha_state<float>>(o.cache);
+                               return st.Dh > 0 && st.Dh <= 128 * 8 && st.B > 0 && st.S > 0 &&
+                                      st.H > 0 &&
+                                      (long long)o.in[0]->shape()[0] == (long long)st.B * st.S &&
+                                      (long long)o.in[0]->shape()[1] == (long long)st.H * st.Dh;
+                           }();
                 default:
                     return false;
                 }
@@ -886,6 +910,43 @@ namespace Tape
                         cudaMemcpyAsync(vp(a.d), ids.data(), bytes,
                                         cudaMemcpyHostToDevice, stream_);
                     a.host.assign(ids.begin(), ids.end());
+                }
+                if (capturing_) capture_ptrs_[key] = a.d;
+                return a.d;
+            }
+
+            // Device copy of a float side-table (pos_embed weights, rotary
+            // frequencies): re-uploaded only when the host values change.
+            CUdeviceptr f32_dev(const std::string &key, const std::vector<float> &v)
+            {
+                AuxF32 &a = f32s_[key];
+                const size_t bytes = v.size() * sizeof(float);
+                if (!a.d || v.size() > a.cap)
+                {
+                    ++mem_gen_;
+                    if (a.d)
+                    {
+                        free_raw(a.d, a.cap * sizeof(float));
+                        cur_ -= a.cap * sizeof(float);
+                    }
+                    a.d = 0;
+                    a.cap = 0;
+                    a.n = 0;
+                    if (bytes)
+                    {
+                        a.d = alloc_raw(bytes);
+                        a.cap = v.size();
+                        cur_ += bytes;
+                        if (cur_ > peak_) peak_ = cur_;
+                    }
+                    a.host.clear();
+                }
+                a.n = v.size();
+                if (a.host != v)
+                {
+                    if (bytes)
+                        cudaMemcpyAsync(vp(a.d), v.data(), bytes, cudaMemcpyHostToDevice, stream_);
+                    a.host.assign(v.begin(), v.end());
                 }
                 if (capturing_) capture_ptrs_[key] = a.d;
                 return a.d;
@@ -1321,6 +1382,7 @@ namespace Tape
             std::unordered_map<uint64_t, LtEntry> lt_cache_;
             std::unordered_map<std::string, DevEntry> devs_;
             std::unordered_map<std::string, AuxI64> idxs_;
+            std::unordered_map<std::string, AuxF32> f32s_;
             std::unordered_map<std::string, uint64_t> wver_;
             std::mutex mu_;
             size_t cur_ = 0, peak_ = 0;
@@ -1396,6 +1458,123 @@ namespace Tape
                 check_launch(tape_launch_gelu_fw(cfp(x), fp(y.d), (long long)n, stream_),
                              "tape_gelu_fw");
                 if (bf16) round_bf16(y.d, n);
+                wrote(key(&tp, "t/", okey), bf16);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::gelu)
+            {
+                shape_out(*o.out[0], o.in[0]->shape());
+                const size_t n = o.in[0]->size();
+                CUdeviceptr x = eff(tp, o, 0, bf16);
+                DevEntry &y = slot(key(&tp, "t/", okey), n * sizeof(float));
+                check_launch(tape_launch_gelu_exact_fw(cfp(x), fp(y.d), (long long)n, stream_),
+                             "tape_gelu_exact_fw");
+                if (bf16) round_bf16(y.d, n);
+                wrote(key(&tp, "t/", okey), bf16);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::layernorm)
+            {
+                const float eps = std::any_cast<float>(o.cache);
+                const int D = (int)o.in[0]->shape().back();
+                const long long rows = (long long)(o.in[0]->size() / (size_t)D);
+                shape_out(*o.out[0], o.in[0]->shape());
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr g = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                const bool has_b = o.in.size() > 2 && o.in[2];
+                CUdeviceptr b = has_b ? upload(key(&tp, "t/", o.in_names[2]), *o.in[2]) : 0;
+                DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_layernorm_fw(cfp(x), cfp(g), has_b ? cfp(b) : nullptr,
+                                                      fp(y.d), rows, D, eps, stream_),
+                             "tape_layernorm_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::mha)
+            {
+                auto st = std::any_cast<attn::mha_state<float>>(o.cache);
+                const int B = st.B, S = st.S, H = st.H, Dh = st.Dh;
+                shape_out(*o.out[0], o.in[0]->shape());
+                CUdeviceptr q = eff(tp, o, 0, bf16);
+                CUdeviceptr k = eff(tp, o, 1, bf16);
+                CUdeviceptr v = eff(tp, o, 2, bf16);
+                DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
+                DevEntry &lse = slot(key(&tp, "mhax/", o.name), (size_t)B * H * S * sizeof(float));
+                check_launch(tape_launch_mha_fw(cfp(q), cfp(k), cfp(v), fp(y.d), fp(lse.d), B, S,
+                                                H, Dh, st.causal ? 1 : 0, st.scale, stream_),
+                             "tape_mha_fw");
+                if (bf16) round_bf16(y.d, o.in[0]->size());
+                wrote(key(&tp, "t/", okey), bf16);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::reshape)
+            {
+                const auto &shape = std::any_cast<const std::vector<size_t> &>(o.cache);
+                shape_out(*o.out[0], shape);
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_copy_f32(cfp(x), fp(y.d), (long long)o.in[0]->size(),
+                                                  stream_),
+                             "tape_copy_f32");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vision_patch_embed)
+            {
+                auto cfg = std::any_cast<vis::patch_embed_cfg>(o.cache);
+                const int P = (int)cfg.order.size();
+                const size_t win = (size_t)cfg.C * (size_t)cfg.T * (size_t)cfg.ph * (size_t)cfg.pw;
+                const int O = cfg.O;
+                shape_out(*o.out[0], {(size_t)P, (size_t)O});
+                CUdeviceptr img = eff(tp, o, 0, bf16);
+                CUdeviceptr w = eff(tp, o, 1, bf16);
+                CUdeviceptr b = eff(tp, o, 2, bf16);
+                CUdeviceptr ord = idx_dev(key(&tp, "idx/", o.name), cfg.order);
+                DevEntry &pb = slot(key(&tp, "vpb/", o.name), (size_t)P * win * sizeof(float));
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)P * (size_t)O * sizeof(float));
+                check_launch(tape_launch_vision_patch_gather(cfp(img), i64p(ord), fp(pb.d), P,
+                                                             cfg.C, cfg.T, cfg.H, cfg.W, cfg.ph,
+                                                             cfg.pw, stream_),
+                             "tape_vision_patch_gather");
+                gemm(1, 0, O, P, (int)win, w, (int)win, pb.d, (int)win, 0.f, y.d, O);
+                check_launch(tape_launch_bias_add(cfp(y.d), cfp(b), fp(y.d), (long long)P * O, O,
+                                                  stream_),
+                             "tape_bias_add");
+                if (bf16) round_bf16(y.d, (size_t)P * (size_t)O);
+                wrote(key(&tp, "t/", okey), bf16);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vision_pos_embed)
+            {
+                auto cfg = std::any_cast<vis::pos_embed_cfg>(o.cache);
+                const size_t D = o.in[0]->shape().back();
+                const int P = (int)(cfg.idx.size() / 4);
+                shape_out(*o.out[0], {(size_t)P, D});
+                CUdeviceptr table = eff(tp, o, 0, bf16);
+                CUdeviceptr idx = idx_dev(key(&tp, "idx/", o.name), cfg.idx);
+                CUdeviceptr wgt = f32_dev(key(&tp, "wgt/", o.name), cfg.wgt);
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)P * D * sizeof(float));
+                check_launch(tape_launch_vision_pos_embed_fw(cfp(table), fp(y.d), i64p(idx),
+                                                             cfp(wgt), P, (int)D,
+                                                             (long long)(o.in[0]->size() / D),
+                                                             stream_),
+                             "tape_vision_pos_embed_fw");
+                if (bf16) round_bf16(y.d, (size_t)P * D);
+                wrote(key(&tp, "t/", okey), bf16);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vision_rope)
+            {
+                auto cfg = std::any_cast<vis::vision_rope_cfg>(o.cache);
+                shape_out(*o.out[0], o.in[0]->shape());
+                CUdeviceptr x = eff(tp, o, 0, bf16);
+                CUdeviceptr pos = idx_dev(key(&tp, "idx/", o.name), cfg.pos);
+                CUdeviceptr fq = f32_dev(key(&tp, "fq/", o.name), cfg.inv_freq);
+                DevEntry &y = slot(key(&tp, "t/", okey), o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_vision_rope_fw(cfp(x), fp(y.d), i64p(pos), cfp(fq),
+                                                        cfg.P, cfg.H, cfg.Dh, stream_),
+                             "tape_vision_rope_fw");
+                if (bf16) round_bf16(y.d, o.in[0]->size());
                 wrote(key(&tp, "t/", okey), bf16);
                 return;
             }
@@ -2040,6 +2219,197 @@ namespace Tape
                 wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
             }
+            if (op_kind_id(o) == (uint16_t)OK::gelu)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const size_t n = o.in[0]->size();
+                CUdeviceptr x = eff(tp, o, 0, bf16);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr dx = slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float)).d;
+                check_launch(tape_launch_gelu_exact_bw(cfp(x), cfp(g), fp(dx), (long long)n,
+                                                       stream_),
+                             "tape_gelu_exact_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::layernorm)
+            {
+                const float eps = std::any_cast<float>(o.cache);
+                const int D = (int)o.in[0]->shape().back();
+                const long long rows = (long long)(o.in[0]->size() / (size_t)D);
+                CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
+                CUdeviceptr g = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
+                CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr dx = (!o.gin.empty() && o.gin[0])
+                                     ? slot(key(&tp, "g/", o.in_names[0]),
+                                            o.in[0]->size() * sizeof(float))
+                                           .d
+                                     : 0;
+                CUdeviceptr dg = (o.gin.size() > 1 && o.gin[1])
+                                     ? slot(key(&tp, "g/", o.in_names[1]),
+                                            o.in[1]->size() * sizeof(float))
+                                           .d
+                                     : 0;
+                CUdeviceptr db = (o.gin.size() > 2 && o.gin[2])
+                                     ? slot(key(&tp, "g/", o.in_names[2]),
+                                            o.in[2]->size() * sizeof(float))
+                                           .d
+                                     : 0;
+                check_launch(tape_launch_layernorm_bw(cfp(x), cfp(g), cfp(dy),
+                                                      dx ? fp(dx) : nullptr,
+                                                      dg ? fp(dg) : nullptr,
+                                                      db ? fp(db) : nullptr, rows, D, eps,
+                                                      stream_),
+                             "tape_layernorm_bw");
+                if (dx) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (dg) wrote(key(&tp, "g/", o.in_names[1]), false);
+                if (db) wrote(key(&tp, "g/", o.in_names[2]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::mha)
+            {
+                auto st = std::any_cast<attn::mha_state<float>>(o.cache);
+                const int B = st.B, S = st.S, H = st.H, Dh = st.Dh;
+                CUdeviceptr q = eff(tp, o, 0, bf16);
+                CUdeviceptr k = eff(tp, o, 1, bf16);
+                CUdeviceptr v = eff(tp, o, 2, bf16);
+                CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
+                const std::string ak = key(&tp, "mhax/", o.name);
+                DevEntry &lse = slot(ak, (size_t)B * H * S * sizeof(float));
+                DevEntry &dsu = slot(ak + "/d", (size_t)B * H * S * sizeof(float));
+                const size_t qsz = o.in[0]->size() * sizeof(float);
+                // Shared input names share one gradient buffer, which is exactly
+                // what accumulate-into behaves like (q/k/v aliasing included).
+                const size_t ksz = o.in[1]->size() * sizeof(float);
+                const size_t vsz = o.in[2]->size() * sizeof(float);
+                CUdeviceptr dq = (!o.gin.empty() && o.gin[0])
+                                     ? slot(key(&tp, "g/", o.in_names[0]), qsz).d
+                                     : 0;
+                CUdeviceptr dk = (o.gin.size() > 1 && o.gin[1])
+                                     ? slot(key(&tp, "g/", o.in_names[1]), ksz).d
+                                     : 0;
+                CUdeviceptr dv = (o.gin.size() > 2 && o.gin[2])
+                                     ? slot(key(&tp, "g/", o.in_names[2]), vsz).d
+                                     : 0;
+                const int causal = st.causal ? 1 : 0;
+                check_launch(tape_launch_mha_bwd_dq(cfp(q), cfp(k), cfp(v), cfp(dy), cfp(lse.d),
+                                                    dq ? fp(dq) : nullptr, fp(dsu.d), B, S, H, Dh,
+                                                    causal, st.scale, stream_),
+                             "tape_mha_bwd_dq");
+                if (dk || dv)
+                    check_launch(tape_launch_mha_bwd_dkv(cfp(q), cfp(k), cfp(v), cfp(dy),
+                                                        cfp(lse.d), cfp(dsu.d),
+                                                        dk ? fp(dk) : nullptr,
+                                                        dv ? fp(dv) : nullptr, B, S, H, Dh,
+                                                        causal, st.scale, stream_),
+                                 "tape_mha_bwd_dkv");
+                if (dq) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (dk) wrote(key(&tp, "g/", o.in_names[1]), false);
+                if (dv) wrote(key(&tp, "g/", o.in_names[2]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::reshape)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const size_t n = o.in[0]->size();
+                CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr dx = slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float)).d;
+                check_launch(tape_launch_add_inplace(fp(dx), cfp(dy), (long long)n, stream_),
+                             "tape_add_inplace");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vision_patch_embed)
+            {
+                auto cfg = std::any_cast<vis::patch_embed_cfg>(o.cache);
+                const int P = (int)cfg.order.size();
+                const size_t win = (size_t)cfg.C * (size_t)cfg.T * (size_t)cfg.ph * (size_t)cfg.pw;
+                const int O = cfg.O;
+                const bool want_img = !o.gin.empty() && o.gin[0];
+                const bool want_w = o.gin.size() > 1 && o.gin[1];
+                const bool want_b = o.gin.size() > 2 && o.gin[2];
+                if (!want_img && !want_w && !want_b) return;
+                CUdeviceptr w = eff(tp, o, 1, bf16);
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr ord = idx_dev(key(&tp, "idx/", o.name), cfg.order);
+                DevEntry &pb = slot(key(&tp, "vpb/", o.name), (size_t)P * win * sizeof(float));
+                if (want_w)
+                {
+                    // dW needs the gathered patch matrix from the forward pass.
+                    CUdeviceptr img = eff(tp, o, 0, bf16);
+                    check_launch(tape_launch_vision_patch_gather(cfp(img), i64p(ord), fp(pb.d), P,
+                                                                 cfg.C, cfg.T, cfg.H, cfg.W,
+                                                                 cfg.ph, cfg.pw, stream_),
+                                 "tape_vision_patch_gather");
+                    CUdeviceptr dw = slot(key(&tp, "g/", o.in_names[1]),
+                                          o.in[1]->size() * sizeof(float))
+                                         .d;
+                    gemm(0, 1, (int)win, O, P, pb.d, (int)win, g, O, 1.f, dw, (int)win);
+                    wrote(key(&tp, "g/", o.in_names[1]), false);
+                }
+                if (want_img)
+                {
+                    DevEntry &dp = slot(key(&tp, "vpd/", o.name), (size_t)P * win * sizeof(float));
+                    gemm(0, 0, (int)win, P, O, w, (int)win, g, O, 0.f, dp.d, (int)win);
+                    std::vector<int64_t> inv((size_t)P, 0);
+                    for (int i = 0; i < P; ++i) inv[(size_t)cfg.order[(size_t)i]] = i;
+                    CUdeviceptr invd = idx_dev(key(&tp, "invidx/", o.name), inv);
+                    CUdeviceptr dimg = slot(key(&tp, "g/", o.in_names[0]),
+                                            o.in[0]->size() * sizeof(float))
+                                           .d;
+                    check_launch(tape_launch_vision_patch_scatter(cfp(dp.d), i64p(invd), fp(dimg),
+                                                                 P, cfg.C, cfg.T, cfg.H, cfg.W,
+                                                                 cfg.ph, cfg.pw, stream_),
+                                 "tape_vision_patch_scatter");
+                    wrote(key(&tp, "g/", o.in_names[0]), false);
+                }
+                if (want_b)
+                {
+                    CUdeviceptr db = slot(key(&tp, "g/", o.in_names[2]),
+                                          o.in[2]->size() * sizeof(float))
+                                         .d;
+                    check_launch(tape_launch_bias_db(cfp(g), fp(db), P, O, stream_),
+                                 "tape_bias_db");
+                    wrote(key(&tp, "g/", o.in_names[2]), false);
+                }
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vision_pos_embed)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                auto cfg = std::any_cast<vis::pos_embed_cfg>(o.cache);
+                const size_t D = o.in[0]->shape().back();
+                const int P = (int)(cfg.idx.size() / 4);
+                CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr idx = idx_dev(key(&tp, "idx/", o.name), cfg.idx);
+                CUdeviceptr wgt = f32_dev(key(&tp, "wgt/", o.name), cfg.wgt);
+                CUdeviceptr dt = slot(key(&tp, "g/", o.in_names[0]),
+                                      o.in[0]->size() * sizeof(float))
+                                     .d;
+                check_launch(tape_launch_vision_pos_embed_bw(cfp(dy), fp(dt), i64p(idx), cfp(wgt),
+                                                             P, (int)D,
+                                                             (long long)(o.in[0]->size() / D),
+                                                             stream_),
+                             "tape_vision_pos_embed_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vision_rope)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                auto cfg = std::any_cast<vis::vision_rope_cfg>(o.cache);
+                CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr pos = idx_dev(key(&tp, "idx/", o.name), cfg.pos);
+                CUdeviceptr fq = f32_dev(key(&tp, "fq/", o.name), cfg.inv_freq);
+                CUdeviceptr dx = slot(key(&tp, "g/", o.in_names[0]),
+                                      o.in[0]->size() * sizeof(float))
+                                     .d;
+                check_launch(tape_launch_vision_rope_bw(cfp(dy), fp(dx), i64p(pos), cfp(fq),
+                                                        cfg.P, cfg.H, cfg.Dh, stream_),
+                             "tape_vision_rope_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
             if (op_kind_id(o) == (uint16_t)OK::embedding)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
@@ -2048,7 +2418,9 @@ namespace Tape
                 const long long n = (long long)ids.size();
                 CUdeviceptr dy = grad_ptr(tp, o.out_names[0]);
                 CUdeviceptr idp = idx_dev(key(&tp, "idx/", o.name), ids);
-                CUdeviceptr dw = slot(key(&tp, "g/", o.in_names[0]), (size_t)o.in[0]->size() * sizeof(float)).d;
+                CUdeviceptr dw = slot(key(&tp, "g/", o.in_names[0]),
+                                      (size_t)o.in[0]->size() * sizeof(float))
+                                     .d;
                 check_launch(tape_launch_emb_bw(cfp(dy), i64p(idp), fp(dw), D, n, stream_),
                              "tape_emb_bw");
                 wrote(key(&tp, "g/", o.in_names[0]), false);

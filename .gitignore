@@ -1,10 +1,12 @@
 # build trees
 build/
+build_*/
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
 out/
 bin/
+*.log
 
 # artifacts
 *.exe

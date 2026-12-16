@@ -55,6 +55,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+// windows.h (MinGW's windef.h) defines `near` / `far` as empty macros.  They
+// swallow ordinary identifiers in any translation unit that includes Tape.hpp
+// (a `near()` helper in a test or model file stops compiling), so drop them
+// again right here — windows.h itself has already been parsed.
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #else
 #include <unistd.h>
 #endif
@@ -3350,6 +3360,40 @@ namespace Tape
         };
         inline permute_a permute(std::vector<size_t> axes) { return {std::move(axes)}; }
 
+        struct reshape_a
+        {
+            using is_flow_adaptor = void;
+            std::vector<size_t> shape;
+            template <typename T>
+            Var<T> operator()(Var<T> x) const
+            {
+                auto &tp = x.tape();
+                auto out = tp.fresh_name("reshape");
+                return tp.run(make_reshape<T>(out + "/op", x.key(), out, shape));
+            }
+        };
+        inline reshape_a reshape(std::vector<size_t> shape) { return {std::move(shape)}; }
+
+        struct vision_rope_a
+        {
+            using is_flow_adaptor = void;
+            int P, H, Dh;
+            std::vector<int64_t> pos;
+            float base;
+            template <typename T>
+            Var<T> operator()(Var<T> x) const
+            {
+                auto &tp = x.tape();
+                auto out = tp.fresh_name("vrope");
+                return tp.run(make_vision_rope<T>(out + "/op", x.key(), out, P, H, Dh, pos, base));
+            }
+        };
+        inline vision_rope_a vision_rope(int P, int H, int Dh, std::vector<int64_t> pos,
+                                         float base = 10000.f)
+        {
+            return {P, H, Dh, std::move(pos), base};
+        }
+
         // ---- normalization / softmax -------------------------------------
         struct rmsnorm_a
         {
@@ -4621,5 +4665,14 @@ namespace Tape
 #include "parallel/data_parallel.hpp"
 #include "parallel/shm_comm.hpp"
 #include "parallel/p2p_device_comm.hpp"
+
+// Text / multimodal engine services: native BPE tokenizer, chat template,
+// image loading & preprocessing, vision encoder graph builder, mRoPE layout.
+// Each header includes ../Tape.hpp itself, so it also works standalone.
+#include "text/tokenizer.hpp"
+#include "text/chat.hpp"
+#include "multimodal/image.hpp"
+#include "multimodal/vision.hpp"
+#include "multimodal/mrope.hpp"
 
 #endif // __TAPE__H__

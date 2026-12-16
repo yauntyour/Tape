@@ -12,6 +12,7 @@
 // automatically inside dataflow workers where nesting into a foreign OpenMP
 // pool is unsafe.
 #include "ops.hpp"
+#include <cstdlib>
 #include <mutex>
 
 #ifndef TAPE_HAS_OPENBLAS
@@ -28,20 +29,83 @@
 
 #if TAPE_HAS_OPENBLAS
 extern "C" void openblas_set_num_threads(int);
+extern "C" int openblas_get_num_threads(void);
 #endif
 
 namespace Tape
 {
     namespace mm
     {
+        // Process-wide BLAS thread count.
+        //
+        // OpenBLAS keeps one global thread pool; resizing it (set_num_threads)
+        // while another thread is inside a GEMM frees pool buffers that the
+        // in-flight GEMM is still using, which shows up as silently wrong
+        // results.  Data-parallel ranks each call this with the same number, so
+        // the fix is to serialise the call and only touch OpenBLAS when the
+        // requested value is not already in effect — then a rank-threaded run
+        // never resizes the pool underneath a peer.
         inline void blas_threads(int n)
         {
 #if TAPE_HAS_OPENBLAS
-            openblas_set_num_threads(n);
+            static std::mutex mu;
+            std::lock_guard<std::mutex> lk(mu);
+            if (openblas_get_num_threads() != n)
+            {
+                openblas_set_num_threads(n);
+                // Re-read: OpenBLAS may clamp n to the number of cores.
+                (void)openblas_get_num_threads();
+            }
 #else
             (void)n;
 #endif
         }
+        // ------------------------------------------------------------------
+        // Serialised BLAS GEMM.
+        //
+        // OpenBLAS built with USE_THREAD=OFF and USE_LOCKING=OFF (vcpkg's
+        // default Windows port does exactly that) hands out an internal memory
+        // pool without any locking: two threads inside cblas_sgemm at the same
+        // time overwrite each other's buffers and silently return wrong
+        // numbers.  Tape's data-parallel driver runs one Tape per thread, so
+        // those calls really do overlap.
+        //
+        // Every FP32 GEMM therefore goes through sgemm_serialized(), which
+        // takes a process-wide lock.  Sequential training (all GEMMs from one
+        // thread, or from OpenMP regions) pays nothing.  A BLAS that is safe
+        // for concurrent use — OpenBLAS with locking, MKL, BLIS — can opt out
+        // with TAPE_BLAS_LOCK=0.
+        // ------------------------------------------------------------------
+        inline std::mutex &blas_mutex()
+        {
+            static std::mutex m;
+            return m;
+        }
+        inline bool blas_lock_enabled()
+        {
+            static const bool on = [] {
+                const char *e = std::getenv("TAPE_BLAS_LOCK");
+                return !(e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N'));
+            }();
+            return on;
+        }
+        struct blas_guard
+        {
+            std::unique_lock<std::mutex> lk;
+            blas_guard() : lk(blas_mutex(), std::defer_lock)
+            {
+                if (blas_lock_enabled()) lk.lock();
+            }
+        };
+#if TAPE_HAS_OPENBLAS
+        template <typename... Args>
+        inline void sgemm_serialized(Args &&...a)
+        {
+            blas_guard g;
+            cblas_sgemm(std::forward<Args>(a)...);
+        }
+#endif
+
         // ------------------------------------------------------------------
         // Cache-blocked FP32 GEMM kernels.
         //
@@ -84,7 +148,14 @@ namespace Tape
                                       size_t M, size_t N, size_t K)
             {
                 constexpr size_t KB = 64;
+                // MSVC's classic OpenMP runtime (2.0) has no `collapse`: the
+                // clause is dropped with warning C4849 and only the outer loop
+                // is parallelised, which is still correct here.
+#if defined(_MSC_VER)
+#pragma omp parallel for if (omp_ok()) schedule(static)
+#else
 #pragma omp parallel for if (omp_ok()) schedule(static) collapse(2)
+#endif
                 for (long long m = 0; m < (long long)M; ++m)
                     for (long long kb = 0; kb < (long long)K; kb += (long long)KB)
                     {
@@ -211,7 +282,7 @@ namespace Tape
 #if TAPE_HAS_OPENBLAS
                 if (omp_ok())
                 {
-                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                    ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                                 (int)M, (int)N, (int)K, 1.f, a, (int)K, b, (int)N, 0.f, out, (int)N);
                     return;
                 }
@@ -247,7 +318,7 @@ namespace Tape
                 {
 #if TAPE_HAS_OPENBLAS
                     if (omp_ok())
-                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                        ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasTrans,
                                     (int)M, (int)K, (int)N, 1.f, g, (int)N, b, (int)N,
                                     1.f, c.gin[0]->raw_data(), (int)K);
                     else
@@ -258,7 +329,7 @@ namespace Tape
                 {
 #if TAPE_HAS_OPENBLAS
                     if (omp_ok())
-                        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                        ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasTrans, CblasNoTrans,
                                     (int)K, (int)N, (int)M, 1.f, a, (int)K, g, (int)N,
                                     1.f, c.gin[1]->raw_data(), (int)N);
                     else
@@ -319,7 +390,7 @@ namespace Tape
 #if TAPE_HAS_OPENBLAS
                 if (omp_ok())
                 {
-                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasTrans,
                                 (int)M, (int)N, (int)K, 1.f, px, (int)K, pw, (int)K,
                                 0.f, py, (int)N);
                     if (pb)
@@ -361,7 +432,7 @@ namespace Tape
                 if (c.gin.size() > 0 && c.gin[0])
                 {
                     if (blas)
-                        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                        ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                                     (int)M, (int)K, (int)N, 1.f, g, (int)N, pw, (int)K,
                                     1.f, c.gin[0]->raw_data(), (int)K);
                     else
@@ -370,7 +441,7 @@ namespace Tape
                 if (c.gin.size() > 1 && c.gin[1])
                 {
                     if (blas)
-                        cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                        ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasTrans, CblasNoTrans,
                                     (int)N, (int)K, (int)M, 1.f, g, (int)N, px, (int)K,
                                     1.f, c.gin[1]->raw_data(), (int)K);
                     else

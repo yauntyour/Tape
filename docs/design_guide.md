@@ -530,6 +530,14 @@ TAPE_CUDA_DIR              （可选）指向 CUDA 根目录
   向量化；全局 clip 仍未走设备归约。
 - **线程策略**：`Tape::set_cpu_threads(n)` 同时设置 OpenMP 与 OpenBLAS；顺序模型下
   8 线程是当前硬件的最佳点（OpenBLAS 对非常小的 GEMM 在 12/24 线程会出现调度反效果）。
+  这个设置是进程级的，且**只在数值真的变化时**才调 `openblas_set_num_threads`
+  （`openblas_get_num_threads()` 先查后设，外面加锁）：在别的线程还在 GEMM 里时改线程数
+  会让 OpenBLAS 释放它正在用的池缓冲。
+- **BLAS 并发**：OpenBLAS 若按 `USE_THREAD=OFF` / `USE_LOCKING=OFF` 构建（vcpkg 的
+  Windows 端口就是这样），库内部没有任何锁，多个线程同时进 `cblas_sgemm` 会互相覆盖
+  内存池，表现为「偶尔某一个 rank 的 loss 突然不对」。所以所有 FP32 GEMM 都走
+  `mm::sgemm_serialized`（进程级 mutex）；单线程训练不受影响，数据并行的 rank 线程之间
+  会串行调用 BLAS。换成带锁的 OpenBLAS/MKL 时用 `TAPE_BLAS_LOCK=0` 关掉锁。
 
 ---
 

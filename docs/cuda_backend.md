@@ -1,8 +1,41 @@
 # Tape 原生 CUDA 后端设计
 
-实现文件：[`ops/cuda.hpp`](../ops/cuda.hpp)。该文件**不包含任何 CUDA 头文件**，
-宿主代码也不需要 nvcc 或 MSVC 即可编译。本文说明它如何在运行时加载 CUDA、
-维护设备镜像、保证流序与 BF16 语义，以及当前覆盖范围。
+> **现状说明（先看这段）**：本文多数章节描述的是「运行时加载 `nvcuda`/NVRTC/cuBLAS」的
+> 旧实现。当前代码已改为 **静态链接**：内核在 `ops/cuda_kernels.cu` / `cuda_ops.cu` /
+> `cuda_ops2.cu` / `cuda_vision.cu` 中由 nvcc 编译，宿主侧 `ops/cuda.hpp` 直接链接
+> `cudart` 与 `cuBLAS/cuBLASLt`（`-DTAPE_ENABLE_CUDA=ON` / `-DTAPE_HAS_CUDA=1`）。
+> 设备镜像、流序、BF16 语义、CUDA Graph/PDL、Hybrid 调度等**设计**部分仍然适用；
+> 第 1 节「为什么不用 nvcc」与第 2.3 节「NVRTC 编译」已过时。
+>
+> 没有 CUDA 工具链时，`ops/ops.hpp` 会改用惰性的 `ops/cuda_stub.hpp`：同一套
+> `Tape::cuda_be::Backend` 接口、`ok()==false`、全部算子走 CPU，构建不需要 CUDA SDK。
+> 新增的视觉/文本算子（`gelu`/`layernorm`/`mha`/`reshape`/`vision_*`）的内核与分发见
+> [文本与多模态](text_multimodal.md)。
+>
+> **数值开关**：`TAPE_TF32=1` 才让 `cublasGemmEx` 走 `CUBLAS_COMPUTE_32F_FAST_TF32`
+> （默认 `CUBLAS_COMPUTE_32F`）。TF32 只有 10 位尾数，与 CPU 的差距会从 ~1e-7 变成
+> ~1e-3，而 `tests/cuda_parity.cpp` / `tests/linear_ce.cpp` 的阈值是按 FP32 GEMM 定的；
+> 更重要的是 TF32 用不用取决于 cuBLAS 对形状/架构的启发式，同一份代码在不同显卡上
+> 结果会不一样。`TAPE_CUDA_GRAPH=0` 关闭 CUDA Graph 捕获。
+>
+> 误差来源（`tools/tf32_probe.cpp`，`y = x·Wᵀ`，M=8/K=24/N=32）：
+>
+> ```text
+> TF32 关 : GPU vs CPU fp32        maxrel = 1.19e-07      # 只剩累加顺序差
+> TF32 开 : GPU vs CPU fp32        maxrel = 3.17e-04
+> TF32 开 : GPU vs CPU tf32-round  maxrel = 1.03e-07      # 软件模拟「操作数舍入到 10 位尾数」
+> ```
+>
+> 误差**全部来自操作数的尾数截断**：TF32 把每个 FP32 输入舍入到 10 位尾数（单个操作数
+> 相对误差 ≤ 2^-11 = 4.88e-4），乘积和累加仍是 FP32。K 项点积的舍入误差近似独立抵消，
+> 实测 ~3e-4；到整图（`linear → silu → ce_head`）上，logits 的 3e-4 经 log-sum-exp
+> 传到 loss 约 1e-5 相对（3.55 的 loss 上绝对 3.5e-5），梯度约 1e-4 相对 —— 这就是
+> `tests/cuda_parity.cpp`（loss < 2e-5）与 `tests/linear_ce.cpp`（|dloss| < 2e-5）在
+> TF32 打开时超阈值的原因。开 `TAPE_TF32=1` 请按这个量级重定阈值。
+
+实现文件：[`ops/cuda.hpp`](../ops/cuda.hpp)。
+
+本文说明它如何维护设备镜像、保证流序与 BF16 语义，以及当前覆盖范围。
 
 ---
 
@@ -10,6 +43,11 @@
 
 Windows 上 nvcc 只支持 MSVC 作为宿主编译器；Tape 使用 C++26（`consteval`、
 固定字符串模板参数等），当前工具链是 MinGW g++ 16.2。二者 ABI 不兼容，混编不可行。
+
+> **更新**：仓库现在有两条构建路线——MinGW/g++ 的 CPU-only 构建，和
+> `cmake + MSVC + nvcc` 的完整构建（`-DTAPE_ENABLE_CUDA=ON`，`ops/*.cu` 由 nvcc 编译后
+> 与 cudart/cuBLAS 静态链接，`ctest` 会跑 `cuda_parity`/`linear_ce` 的真实 GPU 对齐）。
+> 下面「运行时加载 + NVRTC」的描述保留作历史设计记录。
 
 因此后端选择：
 

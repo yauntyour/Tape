@@ -146,7 +146,7 @@ namespace Tape
     // Semantic operator kinds generated from one X-macro table: the enum,
     // string -> id resolver, id -> name and dispatch validators stay in sync
     // without reflection (MSVC 19.52 has no P2996 <meta> yet).
-#define TAPE_OP_KIND_LIST(X)     X(add) X(bias_add) X(ce_head) X(embedding) X(expand_heads) X(fcda) X(fcda_erase)     X(gather) X(gelu_tanh) X(heads_merge) X(heads_split) X(linear) X(linear_ce)     X(matmul) X(moa) X(mul) X(rmsnorm) X(router_balance) X(row_scale) X(scalar_scale)     X(scale) X(scatter) X(sigmoid) X(silu) X(softmax) X(split_qkv) X(summary)     X(swiglu) X(take_col) X(tanh) X(unit_norm_heads)
+#define TAPE_OP_KIND_LIST(X)     X(add) X(bias_add) X(ce_head) X(embedding) X(expand_heads) X(fcda) X(fcda_erase)     X(gather) X(gelu) X(gelu_tanh) X(heads_merge) X(heads_split) X(layernorm) X(linear)     X(linear_ce) X(matmul) X(mha) X(moa) X(mul) X(rmsnorm) X(router_balance) X(row_scale)     X(scalar_scale) X(scale) X(scatter) X(sigmoid) X(silu) X(softmax) X(split_qkv) X(summary)     X(swiglu) X(take_col) X(tanh) X(unit_norm_heads) X(reshape) X(vision_patch_embed)     X(vision_pos_embed) X(vision_rope)
 
     enum class OK : uint16_t
     {
@@ -345,8 +345,25 @@ namespace Tape
 #include "moa.hpp"
 #include "reduction.hpp"
 #include "route.hpp"
+#include "vision.hpp"
 
-// Native CUDA backend (dynamic driver/NVRTC/cuBLAS; no CUDA headers needed).
+// Native CUDA backend.  ops/cuda.hpp is the real backend: it links
+// cuda_runtime.h + cuBLAS and the kernels compiled from ops/*.cu.  When the
+// CUDA headers are unavailable (or TAPE_NO_CUDA is defined) the inert
+// ops/cuda_stub.hpp takes its place so that Tape stays buildable as a plain
+// CPU-only header library: `cuda_be::backend().ok()` is then false and every
+// operator runs on the CPU path.
+#if defined(TAPE_NO_CUDA)
+#include "cuda_stub.hpp"
+#elif defined(__has_include)
+#if __has_include(<cuda_runtime.h>)
+#define TAPE_HAS_CUDA 1
 #include "cuda.hpp"
+#else
+#include "cuda_stub.hpp"
+#endif
+#else
+#include "cuda_stub.hpp"
+#endif
 
 #endif // __TAPE_OPS_H__

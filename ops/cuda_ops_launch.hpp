@@ -170,6 +170,47 @@ extern "C"
                                             const float *hrows, const float *wts,
                                             const float *cnt_e, float *dst, float *dwr,
                                             int stride, int col, int N, int H, cudaStream_t s);
+
+    // ---- vision / multimodal + exact GELU / LayerNorm / dense MHA ----------
+    // Implemented in ops/cuda_vision.cu.
+    int tape_launch_gelu_exact_fw(const float *x, float *y, long long n, cudaStream_t s);
+    int tape_launch_gelu_exact_bw(const float *x, const float *g, float *dx, long long n,
+                                  cudaStream_t s);
+    int tape_launch_copy_f32(const float *x, float *y, long long n, cudaStream_t s);
+    int tape_launch_layernorm_fw(const float *x, const float *g, const float *b, float *y,
+                                 long long rows, int D, float eps, cudaStream_t s);
+    int tape_launch_layernorm_bw(const float *x, const float *g, const float *dy, float *dx,
+                                 float *dg, float *db, long long rows, int D, float eps,
+                                 cudaStream_t s);
+    // lse/dsum are [B*H*S] scratch buffers owned by the backend (see the MHA
+    // dispatch in ops/cuda.hpp); bwd_dq must run before bwd_dkv.
+    int tape_launch_mha_fw(const float *q, const float *k, const float *v, float *o, float *lse,
+                           int B, int S, int H, int Dh, int causal, float scale, cudaStream_t s);
+    int tape_launch_mha_bwd_dq(const float *q, const float *k, const float *v, const float *dy,
+                               const float *lse, float *dq, float *dsum, int B, int S, int H,
+                               int Dh, int causal, float scale, cudaStream_t s);
+    int tape_launch_mha_bwd_dkv(const float *q, const float *k, const float *v, const float *dy,
+                                const float *lse, const float *dsum, float *dk, float *dv, int B,
+                                int S, int H, int Dh, int causal, float scale, cudaStream_t s);
+    // order[p]: block-major row of raster patch p; inv[row]: raster patch of a row.
+    int tape_launch_vision_patch_gather(const float *img, const long long *order,
+                                        float *patchbuf, int P, int C, int T, int H, int W,
+                                        int ph, int pw, cudaStream_t s);
+    int tape_launch_vision_patch_scatter(const float *patchgrad, const long long *inv,
+                                         float *dimg, int P, int C, int T, int H, int W, int ph,
+                                         int pw, cudaStream_t s);
+    int tape_launch_vision_pos_embed_fw(const float *table, float *y, const long long *idx,
+                                        const float *wgt, int P, int D, long long npos,
+                                        cudaStream_t s);
+    int tape_launch_vision_pos_embed_bw(const float *dy, float *dtable, const long long *idx,
+                                        const float *wgt, int P, int D, long long npos,
+                                        cudaStream_t s);
+    int tape_launch_vision_rope_fw(const float *x, float *y, const long long *pos,
+                                   const float *inv_freq, int P, int H, int Dh, cudaStream_t s);
+    int tape_launch_vision_rope_bw(const float *dy, float *dx, const long long *pos,
+                                   const float *inv_freq, int P, int H, int Dh, cudaStream_t s);
+
+
 }
 
 #endif // __TAPE_OPS_CUDA_OPS_LAUNCH_H__
