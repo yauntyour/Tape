@@ -1,3 +1,4 @@
 [submodule "TensorN"]
 	path = TensorN
 	url = https://github.com/yauntyour/TensorN.git
+	branch = main
