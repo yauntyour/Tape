@@ -13,6 +13,10 @@
 //   * 并行批处理 encode_batch / encode_batch_fast (扁平结果, 无逐样本 malloc)
 // 依赖: 本目录 unicode.hpp / nfc.hpp, 以及 TensorN/core/HF/json.hpp (nlohmann json)
 //
+
+// ============================================================
+
+// ============================================================
 // BPE Tokenizer (ByteLevel / Qwen / SentencePiece 全支持, C++20, 单头文件)
 //
 // - 加载 HuggingFace tokenizer.json, 提供 encode / decode / encode_batch /
@@ -41,8 +45,14 @@
 //       (rank,left) 全局堆序完全等价; 长文本按 2048 字符分块并留足上下文
 //     * 特殊 token / added_tokens 使用字节 trie 左到右匹配, 不破坏预分词
 //     * decode 每 token 预计算 {偏移, 长度}, 8 字节定长拷贝拼接 (越界安全)
-//     * encode_batch 使用持久 std::jthread 线程池: 固定参与人数, 分块领取任务,
-//       自旋+阻塞混合等待 (无死锁, 微秒级调度开销)
+//     * 线程池: 持久 std::jthread + 全无锁调度 (无 std::mutex / condition_variable)
+//       - 任务发布 = 原子指针 + epoch (release/acquire)
+//       - 参与权 = enlisted_.fetch_add; 完成等待 = atomic::wait/notify
+//       - 空闲等待 = 短自旋后原子等待; 并发调用用 atomic_flag 自旋串行化
+//       - 分块窃取领取任务, 参与线程数 = min(threads, concurrency)
+//       - 工作线程内嵌套调用自动降级为串行 (防重入死锁)
+//     * 单串 encode 并行: 按"安全分句点"切块 (类变 / 非收缩词处), 静态划分使
+//       每线程词缓存只装 1/P 的词; 归一化与特殊 token 扫描仍串行 (<10%)
 //     * encode_batch_fast 单次大分配 + 每块一次原子预留, 消除逐样本 malloc
 // ============================================================
 
@@ -50,16 +60,15 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <span>
@@ -344,8 +353,6 @@ inline uint8_t char_class(const char *p, const char *end, const uint8_t *utbl) n
 // ---------------------------------------------------------------------------
 // SIMD ASCII 类别掩码 (位 i=1 表示第 i 字节属于 CL)
 // ---------------------------------------------------------------------------
-// MSVC 不定义 __AVX2__ / __SSE2__ (它用 _M_AVX2 / _M_X64), 这里补上,
-// 让 x64 构建默认走 SSE2 向量化路径。
 #if defined(__AVX2__) || defined(_M_AVX2)
 template <uint8_t CL>
 inline uint32_t class_mask32(const char *p) noexcept
@@ -964,10 +971,47 @@ inline void cpu_relax() noexcept
 }
 
 // ---------------------------------------------------------------------------
-// 持久 std::jthread 线程池 (C++20/26)
-//   * 分块窃取调度, 避免每项一次的原子竞争
-//   * 短自旋 + 条件变量二级等待, 批处理唤醒延迟低
-//   * 参与线程数严格等于 min(threads, concurrency), 无超额订阅
+// 原子等待兼容层
+//   C++20 起 std::atomic::wait/notify 可用 (libstdc++ 11+, MSVC 19.28+);
+//   更老的标准库没有该设施时退化为自旋 (仍然无锁, 只是空转等待)。
+// ---------------------------------------------------------------------------
+#if defined(__cpp_lib_atomic_wait) && __cpp_lib_atomic_wait >= 201907L
+inline void atomic_wait(std::atomic<uint32_t> &a, uint32_t old) noexcept
+{
+    a.wait(old, std::memory_order_acquire);
+}
+inline void atomic_wait(std::atomic<uint64_t> &a, uint64_t old) noexcept
+{
+    a.wait(old, std::memory_order_acquire);
+}
+inline void atomic_notify_all(std::atomic<uint32_t> &a) noexcept { a.notify_all(); }
+inline void atomic_notify_all(std::atomic<uint64_t> &a) noexcept { a.notify_all(); }
+#else
+inline void atomic_wait(std::atomic<uint32_t> &a, uint32_t old) noexcept
+{
+    while (a.load(std::memory_order_acquire) == old)
+        cpu_relax();
+}
+inline void atomic_wait(std::atomic<uint64_t> &a, uint64_t old) noexcept
+{
+    while (a.load(std::memory_order_acquire) == old)
+        cpu_relax();
+}
+inline void atomic_notify_all(std::atomic<uint32_t> &) noexcept {}
+inline void atomic_notify_all(std::atomic<uint64_t> &) noexcept {}
+#endif
+
+// 工作线程标记: 工作线程内不允许再发起并行任务 (会重入 run_m_ 死锁)
+inline thread_local bool t_is_pool_worker = false;
+
+// ---------------------------------------------------------------------------
+// 持久 std::jthread 线程池 — 全无锁 (无 std::mutex / condition_variable)
+//   * 任务发布: 原子指针 + epoch (release/acquire)
+//   * 参与权争夺: enlisted_.fetch_add (无锁 CAS 语义)
+//   * 完成等待: finished_ + std::atomic::wait/notify (futex 语义)
+//   * 空闲等待: 短自旋后退避到 atomic::wait
+//   * 并发调用串行化: atomic_flag 自旋 (不阻塞 OS 线程)
+//   * 工作线程内嵌套调用自动降级为串行 (防重入)
 // ---------------------------------------------------------------------------
 class ThreadPool
 {
@@ -986,16 +1030,16 @@ public:
         workers_.reserve(workers);
         for (size_t i = 0; i < workers; ++i)
             workers_.emplace_back([this](std::stop_token) { worker_loop(); });
+        // 等所有工作线程就绪 (各自已采样初始 epoch), 避免漏掉第一个任务
+        while (started_.load(std::memory_order_acquire) < workers)
+            cpu_relax();
     }
 
     ~ThreadPool()
     {
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            stop_.store(true, std::memory_order_relaxed);
-            epoch_.fetch_add(1, std::memory_order_release);
-        }
-        cv_.notify_all();
+        stop_.store(true, std::memory_order_relaxed);
+        epoch_.fetch_add(1, std::memory_order_release);
+        atomic_notify_all(epoch_);
     }
 
     ThreadPool(const ThreadPool &) = delete;
@@ -1005,20 +1049,35 @@ public:
 
     static void drain(Job &job) noexcept
     {
+        // 标记"当前线程正在执行池任务": 期间再调用 parallel_for 会退化为串行
+        const bool prev = t_is_pool_worker;
+        t_is_pool_worker = true;
         for (;;)
         {
             const uint32_t base = job.next.fetch_add(job.chunk, std::memory_order_relaxed);
             if (base >= job.n)
-                return;
+                break;
             const uint32_t end = std::min(base + job.chunk, job.n);
             for (uint32_t i = base; i < end; ++i)
                 job.call(job.ctx, i);
         }
+        t_is_pool_worker = prev;
     }
 
     void run(Job &job, size_t threads)
     {
-        const std::lock_guard<std::mutex> run_lk(run_m_);
+        // 并发调用串行化 (原子标志自旋, 不进入内核)
+        while (run_flag_.test_and_set(std::memory_order_acquire))
+        {
+            while (run_flag_.test(std::memory_order_relaxed))
+                cpu_relax();
+        }
+        struct Guard
+        {
+            std::atomic_flag &f;
+            ~Guard() { f.clear(std::memory_order_release); }
+        } guard{run_flag_};
+
         const size_t P = std::min<size_t>(threads, concurrency());
         if (P <= 1 || job.n <= 1)
         {
@@ -1027,33 +1086,31 @@ public:
             return;
         }
         job.chunk = (uint32_t)std::clamp<size_t>(job.n / (P * 8u), 1u, 64u);
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            cur_ = &job;
-            want_ = (uint32_t)(P - 1u);
-            enlisted_ = 0;
-            finished_ = 0;
-            epoch_.fetch_add(1, std::memory_order_release);
-        }
-        cv_.notify_all();
+        cur_.store(&job, std::memory_order_relaxed);
+        want_ = (uint32_t)(P - 1u);
+        enlisted_.store(0, std::memory_order_relaxed);
+        finished_.store(0, std::memory_order_relaxed);
+        epoch_.fetch_add(1, std::memory_order_release);
+        atomic_notify_all(epoch_);
         drain(job);
-        {
-            std::unique_lock<std::mutex> lk(m_);
-            done_cv_.wait(lk, [this] { return finished_ == enlisted_; });
-            cur_ = nullptr;
-        }
+        uint32_t f;
+        while ((f = finished_.load(std::memory_order_acquire)) < want_)
+            atomic_wait(finished_, f);
+        cur_.store(nullptr, std::memory_order_release);
     }
 
 private:
     void worker_loop() noexcept
     {
+        t_is_pool_worker = true;
         uint64_t seen = epoch_.load(std::memory_order_acquire);
+        started_.fetch_add(1, std::memory_order_release);
         for (;;)
         {
             uint64_t e = epoch_.load(std::memory_order_acquire);
             if (e == seen)
             {
-                for (int i = 0; i < 4096; ++i)
+                for (int i = 0; i < 2048; ++i)
                 {
                     if (stop_.load(std::memory_order_relaxed))
                         return;
@@ -1064,11 +1121,7 @@ private:
                 }
                 if (e == seen)
                 {
-                    std::unique_lock<std::mutex> lk(m_);
-                    cv_.wait(lk, [this, seen] {
-                        return stop_.load(std::memory_order_relaxed) ||
-                               epoch_.load(std::memory_order_acquire) != seen;
-                    });
+                    atomic_wait(epoch_, seen);
                     if (stop_.load(std::memory_order_relaxed))
                         return;
                     e = epoch_.load(std::memory_order_acquire);
@@ -1077,37 +1130,27 @@ private:
             seen = e;
             if (stop_.load(std::memory_order_relaxed))
                 return;
-            Job *j = nullptr;
+            // 无锁抢夺参与名额; 前 want_ 个线程参与本次任务
+            if (enlisted_.fetch_add(1, std::memory_order_acq_rel) < want_)
             {
-                std::lock_guard<std::mutex> lk(m_);
-                if (cur_ != nullptr && enlisted_ < want_)
-                {
-                    ++enlisted_;
-                    j = cur_;
-                }
-            }
-            if (j == nullptr)
-                continue;
-            drain(*j);
-            {
-                std::lock_guard<std::mutex> lk(m_);
-                ++finished_;
-                done_cv_.notify_all();
+                Job *j = cur_.load(std::memory_order_acquire);
+                if (j != nullptr)
+                    drain(*j);
+                if (finished_.fetch_add(1, std::memory_order_release) + 1 == want_)
+                    atomic_notify_all(finished_);
             }
         }
     }
 
     std::vector<std::jthread> workers_;
-    std::mutex m_;
-    std::mutex run_m_;
-    std::condition_variable cv_;
-    std::condition_variable done_cv_;
+    std::atomic_flag run_flag_ = ATOMIC_FLAG_INIT;
+    std::atomic<Job *> cur_{nullptr};
     std::atomic<uint64_t> epoch_{0};
+    std::atomic<uint32_t> started_{0};
+    std::atomic<uint32_t> enlisted_{0};
+    std::atomic<uint32_t> finished_{0};
     std::atomic<bool> stop_{false};
-    Job *cur_ = nullptr;
     uint32_t want_ = 0;
-    uint32_t enlisted_ = 0;
-    uint32_t finished_ = 0;
 };
 
 inline ThreadPool &thread_pool()
@@ -1124,7 +1167,8 @@ inline void parallel_for(size_t n, size_t nthreads, Fn &fn)
 {
     if (n == 0)
         return;
-    if (nthreads <= 1 || n == 1)
+    // 工作线程内不允许嵌套并行 (会重入 run_m_), 直接串行执行保证正确
+    if (nthreads <= 1 || n == 1 || t_is_pool_worker)
     {
         for (size_t i = 0; i < n; ++i)
             fn(i);
@@ -1181,6 +1225,7 @@ struct TlsCache
     uint64_t p_hits = 0, p_misses = 0, p_miss_cycles = 0, p_miss_bytes = 0, p_miss_out = 0;
     uint64_t p_put_cycles = 0;
     uint64_t p_sp_scan = 0, p_sp_bpe = 0, p_sp_emit = 0;
+    uint64_t p_par_build = 0, p_par_run = 0, p_par_cat = 0;
 #endif
 };
 
@@ -1230,6 +1275,7 @@ class BPETokenizer
     bool fast_bpe_ = false;
     bool merge_ok_ = false;
     uint64_t instance_gen_ = 0;
+    static constexpr size_t kParallelMinBytes = 262144; // 单串并行的最小字节阈值
 
     // 预分词 / 归一化模式 (由 tokenizer.json 判定)
     enum PreTokMode : uint8_t
@@ -1962,7 +2008,7 @@ class BPETokenizer
     }
 
     void encode_segment(const char *b, const char *e, std::vector<int> &out,
-                        bpe_detail::TlsCache *tc) const
+                        bpe_detail::TlsCache *tc, size_t threads = 1) const
     {
         // 归一化 (HF: normalizer 在预分词之前, 且对每个非特殊段独立施加)
         if (norm_mode_ != NORM_NONE && b < e)
@@ -1996,6 +2042,13 @@ class BPETokenizer
                 }
             }
         }
+        encode_segment_body(b, e, out, tc, threads);
+    }
+
+    // 已完成归一化的正文编码
+    void encode_segment_body(const char *b, const char *e, std::vector<int> &out,
+                             bpe_detail::TlsCache *tc, size_t threads = 1) const
+    {
         switch (pt_mode_)
         {
         case PT_GPT2:
@@ -2017,7 +2070,7 @@ class BPETokenizer
                 });
             return;
         case PT_NONE:
-            encode_sentencepiece(b, e, out);
+            encode_sentencepiece(b, e, out, threads);
             return;
         default:
             break;
@@ -2237,7 +2290,8 @@ class BPETokenizer
         starts.resize(w);
     }
 
-    void encode_sentencepiece(const char *b, const char *e, std::vector<int> &out) const
+    void encode_sentencepiece(const char *b, const char *e, std::vector<int> &out,
+                              size_t threads = 1) const
     {
         auto &tc = bpe_detail::tls_cache();
         auto &all = tc.sp_sym;
@@ -2283,8 +2337,9 @@ class BPETokenizer
         const size_t ov = std::min<size_t>(
             std::max<size_t>(2u * (size_t)max_tok_chars_, 64u), kChunk / 2);
 
-        auto emit_range = [&](const std::vector<int32_t> &s, const std::vector<int32_t> &st,
-                              size_t wbase, size_t core_lo, size_t core_hi, size_t ui_base) {
+        auto emit_range_to = [&](std::vector<int> &dst, const std::vector<int32_t> &s,
+                                 const std::vector<int32_t> &st, size_t wbase, size_t core_lo,
+                                 size_t core_hi, size_t ui_base) {
             size_t ui = ui_base;
             for (size_t k = 0; k < s.size(); ++k)
             {
@@ -2297,7 +2352,7 @@ class BPETokenizer
                     continue;
                 if (!is_unk)
                 {
-                    out.push_back(s[k]);
+                    dst.push_back(s[k]);
                     continue;
                 }
                 const uint32_t off = (uint32_t)unk_off[ui_cur];
@@ -2305,9 +2360,13 @@ class BPETokenizer
                 for (uint32_t q = 0; q < len; ++q)
                 {
                     const int32_t tid = byte_tok_id_[(size_t)(uint8_t)b[off + q]];
-                    out.push_back(tid >= 0 ? tid : unk_id_);
+                    dst.push_back(tid >= 0 ? tid : unk_id_);
                 }
             }
+        };
+        auto emit_range = [&](const std::vector<int32_t> &s, const std::vector<int32_t> &st,
+                              size_t wbase, size_t core_lo, size_t core_hi, size_t ui_base) {
+            emit_range_to(out, s, st, wbase, core_lo, core_hi, ui_base);
         };
 
         if (n <= kChunk)
@@ -2321,28 +2380,41 @@ class BPETokenizer
             return;
         }
 
-        for (size_t cs = 0; cs < n; cs += kChunk)
-        {
+        const size_t nchunks = (n + kChunk - 1u) / kChunk;
+        auto run_chunk = [&](size_t ci, std::vector<int> &dst) {
+            auto &ltc = bpe_detail::tls_cache();
+            const size_t cs = ci * kChunk;
             const size_t ce = std::min(cs + kChunk, n);
             const size_t ws = (cs > ov) ? cs - ov : 0;
             const size_t we = std::min(ce + ov, n);
             const size_t wn = we - ws;
-            tc.sym.assign(all.begin() + (std::ptrdiff_t)ws, all.begin() + (std::ptrdiff_t)we);
-            tc.sym_start.resize(wn);
+            ltc.sym.assign(all.begin() + (std::ptrdiff_t)ws, all.begin() + (std::ptrdiff_t)we);
+            ltc.sym_start.resize(wn);
             for (size_t i = 0; i < wn; ++i)
-                tc.sym_start[i] = (int32_t)i;
-#ifdef TT_PROFILE
-            const uint64_t tb = __rdtsc();
-#endif
-            bpe_sequence(tc.sym, tc.sym_start);
+                ltc.sym_start[i] = (int32_t)i;
+            bpe_sequence(ltc.sym, ltc.sym_start);
             const int32_t byte_at_ws = coff[ws];
             const size_t ui_base = (size_t)(
                 std::lower_bound(unk_off.begin(), unk_off.end(), byte_at_ws) - unk_off.begin());
-            emit_range(tc.sym, tc.sym_start, ws, cs, ce, ui_base);
-#ifdef TT_PROFILE
-            tc.p_sp_bpe += __rdtsc() - tb;
-#endif
+            emit_range_to(dst, ltc.sym, ltc.sym_start, ws, cs, ce, ui_base);
+        };
+
+        if (threads <= 1 || nchunks <= 1)
+        {
+            for (size_t ci = 0; ci < nchunks; ++ci)
+                run_chunk(ci, out);
+            return;
         }
+        // 块之间互不影响 (每块带足上下文), 可完全并行
+        std::vector<std::vector<int>> res(nchunks);
+        auto fn = [&](size_t ci) { run_chunk(ci, res[ci]); };
+        bpe_detail::parallel_for(nchunks, threads, fn);
+        size_t total = 0;
+        for (const auto &r : res)
+            total += r.size();
+        out.reserve(out.size() + total);
+        for (const auto &r : res)
+            out.insert(out.end(), r.begin(), r.end());
     }
 
     int match_special(const char *p, const char *end, uint32_t &out_len) const noexcept
@@ -2372,15 +2444,215 @@ class BPETokenizer
         return -1;
     }
 
+    // ------------------------------------------------------------------
+    // 单串并行编码: 按"安全分句点"切块 -> 各块独立编码 -> 按序拼接
+    // 安全点保证 [.., q) 与 [q, ..) 分别预分词后拼接 == 整段预分词结果
+    // ------------------------------------------------------------------
+    void encode_parallel(std::string_view text, std::vector<int> &out, size_t threads) const
+    {
+        // SentencePiece 模式: 整段必须作为一个 word, 不能按预分词点切;
+        // 其内部已按 2048 字符分块 (带足上下文), 直接交给它并行
+        if (pt_mode_ == PT_NONE)
+        {
+            encode_impl(text, out, fast_bpe_ ? &acquire_cache() : nullptr, threads);
+            return;
+        }
+#ifdef TT_PROFILE
+        const uint64_t pp0 = __rdtsc();
+#endif
+        const char *base = text.data();
+        const size_t n = text.size();
+
+        std::deque<std::string> store; // 归一化后的文本 (deque 保证元素地址稳定)
+        std::vector<PTask> tasks;
+        std::vector<PItem> items;
+        tasks.reserve(threads * 4 + 8);
+        items.reserve(threads * 4 + 16);
+
+        const size_t target =
+            std::clamp<size_t>(n / (threads * 8u), (size_t)8192, (size_t)1 << 22);
+
+        auto add_text = [&](const char *b, const char *e) {
+            if (b >= e)
+                return;
+            std::string_view v(b, (size_t)(e - b));
+            if (norm_mode_ == NORM_NFC)
+            {
+                if (!nfc_tbl::is_nfc(v))
+                {
+                    store.emplace_back();
+                    nfc_tbl::normalize_nfc(v, store.back());
+                    v = store.back();
+                }
+            }
+            else if (norm_mode_ == NORM_SPACE_META)
+            {
+                if (v.find(' ') != std::string_view::npos)
+                {
+                    store.emplace_back();
+                    std::string &s = store.back();
+                    s.reserve(v.size() + 16u);
+                    for (char c : v)
+                    {
+                        if (c == ' ')
+                            s.append("\xE2\x96\x81");
+                        else
+                            s.push_back(c);
+                    }
+                    v = s;
+                }
+            }
+            const char *cur = v.data();
+            const char *pend = cur + v.size();
+            while (cur < pend)
+            {
+                if ((size_t)(pend - cur) <= target + 65536u)
+                {
+                    tasks.push_back(PTask{cur, pend});
+                    items.push_back(PItem{-1, (uint32_t)(tasks.size() - 1u)});
+                    return;
+                }
+                const char *sp = find_safe_split(cur + target, pend);
+                if (sp == nullptr)
+                {
+                    tasks.push_back(PTask{cur, pend});
+                    items.push_back(PItem{-1, (uint32_t)(tasks.size() - 1u)});
+                    return;
+                }
+                tasks.push_back(PTask{cur, sp});
+                items.push_back(PItem{-1, (uint32_t)(tasks.size() - 1u)});
+                cur = sp;
+            }
+        };
+
+        // 与 encode_impl 相同的特殊 token 扫描, 只是把文本段交给 add_text
+        if (!has_specials_)
+        {
+            add_text(base, base + n);
+        }
+        else
+        {
+            size_t seg = 0, search = 0;
+            while (true)
+            {
+                size_t pos = n;
+                if (sp_single_first_ >= 0)
+                {
+                    if (search < n)
+                    {
+                        const char *f = (const char *)std::memchr(base + search, sp_single_first_,
+                                                                  n - search);
+                        if (f)
+                            pos = (size_t)(f - base);
+                    }
+                }
+                else
+                {
+                    size_t q = search;
+                    while (q < n && !sp_first_[(unsigned char)base[q]])
+                        ++q;
+                    pos = q;
+                }
+                if (pos >= n)
+                {
+                    if (seg < n)
+                        add_text(base + seg, base + n);
+                    break;
+                }
+                uint32_t mlen = 0;
+                const int sid = match_special(base + pos, base + n, mlen);
+                if (sid >= 0)
+                {
+                    if (pos > seg)
+                        add_text(base + seg, base + pos);
+                    items.push_back(PItem{sid, 0u});
+                    seg = pos + mlen;
+                    search = seg;
+                    if (seg >= n)
+                        break;
+                }
+                else
+                {
+                    search = pos + 1;
+                }
+            }
+        }
+
+        if (tasks.size() <= 1)
+        {
+            for (const PItem &it : items)
+            {
+                if (it.special >= 0)
+                    out.push_back(it.special);
+                else
+                    encode_segment_body(tasks[it.task].b, tasks[it.task].e, out,
+                                        fast_bpe_ ? &acquire_cache() : nullptr);
+            }
+            return;
+        }
+
+#ifdef TT_PROFILE
+        const uint64_t pp1 = __rdtsc();
+#endif
+        std::vector<std::vector<int>> results(tasks.size());
+        const PTask *tp = tasks.data();
+        std::vector<std::vector<int>> *rp = &results;
+        auto run_task = [this, tp, rp](size_t i) {
+            std::vector<int> &dst = (*rp)[i];
+            if (dst.capacity() == 0)
+                dst.reserve((size_t)(tp[i].e - tp[i].b) * 3u / 8u + 16u);
+            encode_segment_body(tp[i].b, tp[i].e, dst,
+                                fast_bpe_ ? &acquire_cache() : nullptr);
+        };
+        // 静态划分: 每个线程固定处理一段连续 task, 使线程局部词缓存只需容纳 ~1/P 的词,
+        // 避免 P 份全量词表把 L3 冲垮 (实测显著优于动态领取)
+        const size_t T = tasks.size();
+        const size_t P = std::min(threads, T);
+        auto fn = [&run_task, T, P](size_t k) {
+            const size_t b = (k * T) / P;
+            const size_t e = ((k + 1) * T) / P;
+            for (size_t i = b; i < e; ++i)
+                run_task(i);
+        };
+        bpe_detail::parallel_for(P, P, fn);
+#ifdef TT_PROFILE
+        const uint64_t pp2 = __rdtsc();
+#endif
+
+        size_t total = 0;
+        for (const auto &r : results)
+            total += r.size();
+        out.reserve(out.size() + total);
+        for (const PItem &it : items)
+        {
+            if (it.special >= 0)
+                out.push_back(it.special);
+            else
+            {
+                const std::vector<int> &r = results[it.task];
+                out.insert(out.end(), r.begin(), r.end());
+            }
+        }
+#ifdef TT_PROFILE
+        {
+            const uint64_t pp3 = __rdtsc();
+            auto &ltc = bpe_detail::tls_cache();
+            ltc.p_par_build += pp1 - pp0;
+            ltc.p_par_run += pp2 - pp1;
+            ltc.p_par_cat += pp3 - pp2;
+        }
+#endif
+    }
+
     void encode_impl(std::string_view text, std::vector<int> &out,
-                     bpe_detail::TlsCache *tc) const
+                     bpe_detail::TlsCache *tc, size_t threads = 1) const
     {
         const char *base = text.data();
         const size_t n = text.size();
         if (!has_specials_)
         {
             if (n)
-                encode_segment(base, base + n, out, tc);
+                encode_segment(base, base + n, out, tc, threads);
             return;
         }
         size_t seg = 0, search = 0;
@@ -2407,7 +2679,7 @@ class BPETokenizer
             if (pos >= n)
             {
                 if (seg < n)
-                    encode_segment(base + seg, base + n, out, tc);
+                    encode_segment(base + seg, base + n, out, tc, threads);
                 break;
             }
             uint32_t mlen = 0;
@@ -2415,7 +2687,7 @@ class BPETokenizer
             if (sid >= 0)
             {
                 if (pos > seg)
-                    encode_segment(base + seg, base + pos, out, tc);
+                    encode_segment(base + seg, base + pos, out, tc, threads);
                 out.push_back(sid);
                 seg = pos + mlen;
                 search = seg;
@@ -2427,6 +2699,110 @@ class BPETokenizer
                 search = pos + 1;
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 单串并行编码: 在"安全分句点"切块, 各块独立编码后按序拼接
+    // ------------------------------------------------------------------
+    struct PTask
+    {
+        const char *b;
+        const char *e;
+    };
+    struct PItem
+    {
+        int32_t special; // >=0: 特殊 token; 否则为 task 下标
+        uint32_t task;
+    };
+
+    static const char *utf8_prev(const char *q, const char *begin) noexcept
+    {
+        const char *r = q - 1;
+        int steps = 0;
+        while (r > begin && steps < 3 && ((unsigned char)*r & 0xC0) == 0x80)
+        {
+            --r;
+            ++steps;
+        }
+        return r;
+    }
+
+    inline uint8_t split_class(const char *p, const char *end) const noexcept
+    {
+        const unsigned char c = (unsigned char)*p;
+        if (c < 0x80)
+            return bpe_detail::ascii_class_table()[c];
+        const uint8_t *tbl = (pt_mode_ == PT_QWEN) ? bpe_detail::class_table_lm().cls.data()
+                                                   : bpe_detail::class_table().cls.data();
+        uint8_t cl;
+        char32_t cp;
+        bpe_detail::decode_step(p, end, tbl, cl, cp);
+        return cl;
+    }
+
+    // q 处是否为安全分句点 (两侧分词互不影响)
+    inline bool is_safe_split(const char *begin, const char *q, const char *end) const noexcept
+    {
+        if (q <= begin)
+            return false;
+        const char *pb = utf8_prev(q, begin);
+        const uint8_t ca = split_class(pb, q);
+        const uint8_t cb = split_class(q, end);
+        if (ca == bpe_detail::C_SPACE)
+            return false; // 空白段可能跨接
+        if (ca == cb)
+            return false; // 同类 run 可能延续
+        const char a0 = *pb, b0 = *q;
+        if (pt_mode_ == PT_QWEN)
+        {
+            // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ : 可选前导字符 + 字母
+            if (ca == bpe_detail::C_OTHER && cb == bpe_detail::C_LETTER)
+                return false;
+            // [^\s...]+[\r\n]* : 非空白 run 后吞换行
+            if (ca == bpe_detail::C_OTHER && (b0 == '\r' || b0 == '\n'))
+                return false;
+            if (a0 == '\'')
+            {
+                const char l = (b0 >= 'A' && b0 <= 'Z') ? (char)(b0 | 0x20) : b0;
+                if (l == 's' || l == 't' || l == 'm' || l == 'd' || l == 'r' || l == 'v' ||
+                    l == 'l')
+                    return false; // 大小写不敏感收缩词
+            }
+        }
+        else if (a0 == '\'')
+        {
+            if (b0 == 's' || b0 == 't' || b0 == 'm' || b0 == 'd' || b0 == 'r' || b0 == 'v' ||
+                b0 == 'l')
+                return false; // 收缩词
+        }
+        return true;
+    }
+
+    // 从 p 起向后寻找安全分句点; 找不到返回 nullptr
+    const char *find_safe_split(const char *p, const char *e) const noexcept
+    {
+        const char *lim = p + 16384 < e ? p + 16384 : e;
+        const uint8_t *tbl = (pt_mode_ == PT_QWEN) ? bpe_detail::class_table_lm().cls.data()
+                                                   : bpe_detail::class_table().cls.data();
+        // 起点必须先对齐到 UTF-8 字符边界, 否则会把续字节误当成独立字符
+        const char *q = p;
+        while (q < e && ((unsigned char)*q & 0xC0) == 0x80)
+            ++q;
+        const char *base = q;
+        while (q < lim)
+        {
+            const char *nq = q + 1;
+            if ((unsigned char)*q >= 0x80)
+            {
+                uint8_t cl;
+                char32_t cp;
+                nq = bpe_detail::decode_step(q, e, tbl, cl, cp);
+            }
+            if (nq < e && is_safe_split(base, nq, e))
+                return nq;
+            q = nq;
+        }
+        return nullptr;
     }
 
     // ------------------------------------------------------------------
@@ -2905,35 +3281,48 @@ public:
 
     // Encode text. with_special wraps BOS/EOS as before.
     // 字符串字面量: 直接走 string_view 重载, 避免 std::string / std::string_view 二义
-    std::vector<int> encode(const char *text, bool with_special = true) const
+    std::vector<int> encode(const char *text, bool with_special = true,
+                            int num_threads = 0) const
     {
-        return encode(std::string_view(text != nullptr ? text : ""), with_special);
+        return encode(std::string_view(text != nullptr ? text : ""), with_special, num_threads);
     }
 
-    std::vector<int> encode(const std::string &text, bool with_special = true) const
+    std::vector<int> encode(const std::string &text, bool with_special = true,
+                            int num_threads = 0) const
     {
-        return encode(std::string_view(text), with_special);
+        return encode(std::string_view(text), with_special, num_threads);
     }
 
-    std::vector<int> encode(std::string_view text, bool with_special = true) const
+    std::vector<int> encode(std::string_view text, bool with_special = true,
+                            int num_threads = 0) const
     {
         std::vector<int> out;
         out.reserve(text.size() / 2u + 16u);
-        if (with_special && bos_id >= 0)
-            out.push_back(bos_id);
-        bpe_detail::TlsCache *tc = fast_bpe_ ? &acquire_cache() : nullptr;
-        encode_impl(text, out, tc);
-        if (with_special && eos_id >= 0)
-            out.push_back(eos_id);
+        encode_append(text, out, with_special, num_threads);
         return out;
     }
 
     // 追加模式: 不清空 out (供批处理拼接使用)
-    void encode_append(std::string_view text, std::vector<int> &out,
-                       bool with_special) const
+    void encode_append(std::string_view text, std::vector<int> &out, bool with_special,
+                       int num_threads = 0) const
     {
         if (with_special && bos_id >= 0)
             out.push_back(bos_id);
+        size_t threads = 0;
+        if (num_threads >= 0 && !bpe_detail::t_is_pool_worker &&
+            text.size() >= kParallelMinBytes)
+        {
+            threads = num_threads > 0 ? (size_t)num_threads
+                                      : (size_t)std::thread::hardware_concurrency();
+            if (threads > 1)
+            {
+                // 单串并行: 预分词模式下按安全分句点切块; SentencePiece 在内部按块并行
+                encode_parallel(text, out, threads);
+                if (with_special && eos_id >= 0)
+                    out.push_back(eos_id);
+                return;
+            }
+        }
         bpe_detail::TlsCache *tc = fast_bpe_ ? &acquire_cache() : nullptr;
         encode_impl(text, out, tc);
         if (with_special && eos_id >= 0)
@@ -2941,13 +3330,13 @@ public:
     }
 
     void encode_into(std::string_view text, std::vector<int> &out,
-                     bool with_special = false) const
+                     bool with_special = false, int num_threads = 0) const
     {
         out.clear();
         const size_t want = (text.size() * 3u) / 8u + 8u;
         if (out.capacity() < want)
             out.reserve(want);
-        encode_append(text, out, with_special);
+        encode_append(text, out, with_special, num_threads);
     }
 
     // 扁平批处理结果: 单次大分配, 按需惰性触页, 无逐样本 malloc

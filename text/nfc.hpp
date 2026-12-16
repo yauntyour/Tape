@@ -5,6 +5,10 @@
 
 #include <cstdint>
 #include <cstddef>
+
+#if defined(__AVX2__) || defined(_M_AVX2) || defined(__SSE2__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <string>
 #include <string_view>
 #include <vector>
@@ -3324,6 +3328,8 @@ inline constexpr uint8_t kSuspBlock[4352] = {
 
 inline uint8_t ccc_of(uint32_t cp) noexcept
 {
+    if (cp < 0x300) [[likely]]
+        return 0; // U+0300 之前没有非零组合类
     size_t lo = 0, hi = kCccN;
     while (lo < hi)
     {
@@ -3350,6 +3356,8 @@ inline const Dec *find_dec(uint32_t cp) noexcept
 
 inline uint32_t find_comp(uint32_t a, uint32_t b) noexcept
 {
+    if (a < 0x80 && b < 0x80) [[likely]]
+        return 0; // 主合成分解不会产生 ASCII 码位
     size_t lo = 0, hi = kCompN;
     while (lo < hi)
     {
@@ -3428,6 +3436,25 @@ inline bool is_nfc(std::string_view s) noexcept
     bool have_prev = false;
     while (p < end)
     {
+#if defined(__AVX2__) || defined(_M_AVX2) || defined(__SSE2__) || defined(_M_X64)
+        // 纯 ASCII 段 32/16 字节一次跳过 (ASCII 永远不会受 NFC 影响)
+        while (p + 32 <= end)
+        {
+#if defined(__AVX2__) || defined(_M_AVX2)
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
+            if (_mm256_movemask_epi8(v) != 0)
+                break;
+            p += 32;
+#else
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+            if (_mm_movemask_epi8(v) != 0)
+                break;
+            p += 16;
+#endif
+            prev = (uint32_t)(unsigned char)p[-1];
+            have_prev = true;
+        }
+#endif
         const unsigned char c = (unsigned char)*p;
         if (c < 0x80)
         {
@@ -3465,11 +3492,24 @@ inline void normalize_nfc(std::string_view in, std::string &out)
     std::vector<uint32_t> buf;
     buf.reserve(in.size());
 
-    // 1) 规范分解 (递归展开)
+    // 1) 规范分解 (递归展开); ASCII 无分解/无组合类, 直接按段拷贝
     const char *p = in.data(), *end = p + in.size();
     uint32_t stack[8];
     while (p < end)
     {
+        if ((unsigned char)*p < 0x80)
+        {
+            const char *q = p;
+            while (q < end && (unsigned char)*q < 0x80)
+                ++q;
+            const size_t n0 = buf.size();
+            const size_t cnt = (size_t)(q - p);
+            buf.resize(n0 + cnt);
+            for (size_t i = 0; i < cnt; ++i)
+                buf[n0 + i] = (uint32_t)(unsigned char)p[i];
+            p = q;
+            continue;
+        }
         uint32_t cp;
         p = utf8_decode1(p, end, cp);
         int sp = 0;
@@ -3539,6 +3579,13 @@ inline void normalize_nfc(std::string_view in, std::string &out)
     for (size_t k = 0; k < n; ++k)
     {
         const uint32_t cp = buf[k];
+        if (cp < 0x80) [[likely]]
+        {
+            // ASCII: ccc=0, 不可能是合成目标 -> 直接成为新的 starter
+            buf[out_n++] = cp;
+            last_starter = (long)out_n - 1;
+            continue;
+        }
         const uint8_t cc = ccc_of(cp);
         if (last_starter >= 0)
         {
