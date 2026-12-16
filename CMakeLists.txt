@@ -1,5 +1,124 @@
 cmake_minimum_required(VERSION 3.27 FATAL_ERROR)
 
+# ----------------------------------------------------------------------------
+# C++20 probe source + compiler auto-fallback.
+#
+# This block runs *before* project() on purpose: the C++ compiler is baked into
+# the cache by the detection that project() triggers, so a compiler chosen later
+# would never be used.
+#
+# Behaviour: run the probe below with the compiler CMake would pick anyway
+# (`c++` / `g++` / `clang++`).  If it cannot build Tape's language subset, look
+# for another compiler installed on the machine (g++-12 ... g++-16,
+# clang++-14 ... clang++-20, and plain g++/clang++), take the first one that
+# can, and tell the user.  An explicit -DCMAKE_CXX_COMPILER=... or a CXX
+# environment variable always wins; -DTAPE_AUTO_COMPILER=OFF disables the
+# fallback entirely.
+# ----------------------------------------------------------------------------
+
+# What the probe compiles: the language subset Tape.hpp and ops/*.hpp rely on.
+# Deliberately no constexpr std::vector: Tape does not use one (the
+# compile-time graph check in Tape.hpp is allocation-free), and GCC 11/12
+# cannot evaluate it anyway.
+set(TAPE_CXX_PROBE_SOURCE [=[
+#include <concepts>
+#include <cstddef>
+#include <span>
+#include <string_view>
+#include <vector>
+
+static consteval int tape_add(int a, int b) { return a + b; }
+static_assert(tape_add(1, 2) == 3, "consteval");
+
+// class-type NTTP with a consteval constructor (Tape's cstr)
+struct tape_cstr
+{
+    char v[4]{};
+    consteval tape_cstr(const char (&s)[4]) noexcept
+    {
+        for (int i = 0; i < 4; ++i) v[i] = s[i];
+    }
+};
+template <tape_cstr> struct tape_sink {};
+
+template <typename T> concept tape_num = std::integral<T>;
+template <tape_num T> constexpr T tape_twice(T x) { return x + x; }
+
+int main()
+{
+    constexpr int a[4] = {1, 2, 3, 4};
+    std::span<const int> s{a};
+    tape_sink<"abc"> sink;
+    std::string_view sv = "xyz";
+    (void)sink;
+    (void)sv;
+    return static_cast<int>(s.size()) + tape_twice(1) - 6;
+}
+]=])
+
+option(TAPE_AUTO_COMPILER
+    "Switch to another installed C++ compiler when the default one cannot build Tape" ON)
+
+if(TAPE_AUTO_COMPILER AND UNIX
+   AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
+    set(_tape_probe_file "${CMAKE_BINARY_DIR}/tape_cxx_probe.cpp")
+    file(WRITE "${_tape_probe_file}" "${TAPE_CXX_PROBE_SOURCE}")
+
+    # true when <compiler> can build the probe (no CMake compiler detection
+    # involved: this runs before project(), so the compiler is just an exe)
+    function(_tape_compiler_builds_probe compiler out_var)
+        execute_process(COMMAND "${compiler}" -std=c++20 -fsyntax-only "${_tape_probe_file}"
+                        RESULT_VARIABLE _rc OUTPUT_QUIET ERROR_QUIET)
+        if(_rc EQUAL 0)
+            set(${out_var} TRUE PARENT_SCOPE)
+        else()
+            set(${out_var} FALSE PARENT_SCOPE)
+        endif()
+    endfunction()
+
+    find_program(TAPE_DEFAULT_CXX NAMES c++ g++ clang++)
+    mark_as_advanced(TAPE_DEFAULT_CXX)
+    set(_tape_default_ok FALSE)
+    if(TAPE_DEFAULT_CXX)
+        _tape_compiler_builds_probe("${TAPE_DEFAULT_CXX}" _tape_default_ok)
+    endif()
+
+    if(NOT _tape_default_ok)
+        # Ascending versions: the oldest compiler that works is the closest to
+        # what the machine ships, so prefer g++-12 over g++-16 when both exist.
+        set(_tape_pick "")
+        foreach(_cand g++-12 g++-13 g++-14 g++-15 g++-16
+                      clang++-14 clang++-15 clang++-16 clang++-17
+                      clang++-18 clang++-19 clang++-20
+                      g++ clang++)
+            if(NOT _tape_pick)
+                string(MAKE_C_IDENTIFIER "${_cand}" _cid)
+                find_program(TAPE_AUTO_${_cid} NAMES "${_cand}")
+                mark_as_advanced(TAPE_AUTO_${_cid})
+                if(TAPE_AUTO_${_cid})
+                    set(_ok FALSE)
+                    _tape_compiler_builds_probe("${TAPE_AUTO_${_cid}}" _ok)
+                    if(_ok)
+                        set(_tape_pick "${TAPE_AUTO_${_cid}}")
+                    endif()
+                endif()
+            endif()
+        endforeach()
+        if(_tape_pick)
+            message(STATUS
+                "Tape: default C++ compiler '${TAPE_DEFAULT_CXX}' cannot build Tape's "
+                "C++20 subset; using '${_tape_pick}' instead "
+                "(-DTAPE_AUTO_COMPILER=OFF disables this, "
+                "-DCMAKE_CXX_COMPILER=<path> overrides)")
+            set(CMAKE_CXX_COMPILER "${_tape_pick}" CACHE FILEPATH "C++ compiler" FORCE)
+        else()
+            message(STATUS
+                "Tape: default C++ compiler '${TAPE_DEFAULT_CXX}' cannot build Tape's "
+                "C++20 subset and no alternative compiler was found on PATH")
+        endif()
+    endif()
+endif()
+
 project(Tape
     VERSION 0.1.0
     DESCRIPTION "A TensorN-based operator/dataflow engine with compile-time and asynchronous dynamic graphs"
@@ -49,45 +168,8 @@ include(CheckCXXSourceCompiles)
 set(TAPE_CXX_FLAG "" CACHE STRING
     "C++ standard flag for Tape (empty = probe -std=c++20 / -std=c++2a, MSVC /std:c++20)")
 
-# What the probe compiles: the language subset Tape.hpp and ops/*.hpp rely on.
-# Deliberately no constexpr std::vector: Tape does not use one (the
-# compile-time graph check in Tape.hpp is allocation-free), and GCC 11/12
-# cannot evaluate it anyway.
-set(_tape_cxx_probe [=[
-#include <concepts>
-#include <cstddef>
-#include <span>
-#include <string_view>
-#include <vector>
-
-static consteval int tape_add(int a, int b) { return a + b; }
-static_assert(tape_add(1, 2) == 3, "consteval");
-
-// class-type NTTP with a consteval constructor (Tape's cstr)
-struct tape_cstr
-{
-    char v[4]{};
-    consteval tape_cstr(const char (&s)[4]) noexcept
-    {
-        for (int i = 0; i < 4; ++i) v[i] = s[i];
-    }
-};
-template <tape_cstr> struct tape_sink {};
-
-template <typename T> concept tape_num = std::integral<T>;
-template <tape_num T> constexpr T tape_twice(T x) { return x + x; }
-
-int main()
-{
-    constexpr int a[4] = {1, 2, 3, 4};
-    std::span<const int> s{a};
-    tape_sink<"abc"> sink;
-    std::string_view sv = "xyz";
-    (void)sink;
-    (void)sv;
-    return static_cast<int>(s.size()) + tape_twice(1) - 6;
-}
-]=])
+# The probe source itself is TAPE_CXX_PROBE_SOURCE at the top of this file,
+# because the compiler auto-fallback needs it before project().
 
 set(_tape_cxx_flag "")
 if(TAPE_CXX_FLAG)
@@ -107,7 +189,7 @@ else()
         if(NOT _tape_cxx_flag)
             string(MAKE_C_IDENTIFIER "${_cand}" _id)
             set(CMAKE_REQUIRED_FLAGS "${_cand}")
-            check_cxx_source_compiles("${_tape_cxx_probe}" TAPE_CXX_OK_${_id})
+            check_cxx_source_compiles("${TAPE_CXX_PROBE_SOURCE}" TAPE_CXX_OK_${_id})
             if(TAPE_CXX_OK_${_id})
                 set(_tape_cxx_flag "${_cand}")
             endif()
@@ -119,7 +201,7 @@ endif()
 if(NOT _tape_cxx_flag)
     # No usable flag at all: look for a newer compiler on PATH so the error can
     # name the exact command instead of just "not supported".
-    file(WRITE "${CMAKE_BINARY_DIR}/tape_cxx_probe.cpp" "${_tape_cxx_probe}")
+    file(WRITE "${CMAKE_BINARY_DIR}/tape_cxx_probe.cpp" "${TAPE_CXX_PROBE_SOURCE}")
     set(_tape_alt "")
     foreach(_cand g++-16 g++-15 g++-14 g++-13 g++-12 g++-10
                   clang++-20 clang++-19 clang++-18 clang++-16 clang++-15 clang++-14)
@@ -151,7 +233,10 @@ if(NOT _tape_cxx_flag)
         "Tape requires C++20, but ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\n"
         "(${CMAKE_CXX_COMPILER}) cannot compile it: none of\n"
         "  ${_tape_cxx_candidates}\n"
-        "built the configure-time probe (concepts / std::span / consteval container).\n"
+        "built the configure-time probe (concepts / std::span / consteval).\n"
+        "  The automatic compiler fallback (TAPE_AUTO_COMPILER=ON, default on Unix)\n"
+        "  runs before project(), so it either found nothing on PATH or was turned\n"
+        "  off / overridden by -DCMAKE_CXX_COMPILER.\n"
         "  Minimum toolchains: GCC 11+, Clang 14+, MSVC 19.29+ (VS2019 16.11+).\n"
         "  CMake 3.27+ is enough: the flag is probed by this project, it is not\n"
         "  taken from CMake's feature table.\n"

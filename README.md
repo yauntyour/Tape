@@ -65,7 +65,11 @@ git submodule update --init --recursive
   而 `-std=c++17` 直接崩在 `std::span` / `consteval` / requires 子句 / `std::ranges` /
   类类型 NTTP / `std::rotl` / `std::countr_zero` / `std::jthread` 上。
   默认就按最低标准 `-std=c++20` 传（老工具链也能编，云端 GCC 11 镜像很常见）；
-  想用更新的模式加 `-DTAPE_CXX_FLAG=-std=c++23`（或 `-std=c++26`）
+  想用更新的模式加 `-DTAPE_CXX_FLAG=-std=c++23`（或 `-std=c++26`）。
+  **编译器自动回退**（Unix 默认开，`-DTAPE_AUTO_COMPILER=OFF` 关闭）：`project()` 之前先用
+  同一段探测源码试默认的 `c++`/`g++`/`clang++`，若它编不过，就按 `g++-12 … g++-16`、
+  `clang++-14 … clang++-20`、`g++`/`clang++` 的顺序找机器上第一个能编过的并自动选用
+  （显式 `-DCMAKE_CXX_COMPILER=…` 或 `CXX` 环境变量优先，不会被覆盖）
 - CMake 3.27+（`cmake_minimum_required(VERSION 3.27)`；在 3.27 与 4.5.1 上验证）
 - OpenMP（可选但推荐）
 - OpenBLAS（可选；检测到 `cblas.h` **且**找得到库时自动启用，否则使用内置分块 SIMD GEMM；`-DTAPE_REQUIRE_BLAS=ON` 可把"没找到"从静默降级变成配置期报错）
@@ -139,13 +143,19 @@ cmake --build build --target tape_example1 -j
 构建要点：
 
 * **C++ 标准怎么选**：默认就是实测的最低标准 `-std=c++20`（MSVC `/std:c++20`）。
-  `CMakeLists.txt` 不写 `target_compile_features(...)`，而是用 `check_cxx_source_compiles`
-  现场探测 `-std=c++20` / `-std=c++2a`，再用 `target_compile_options` 传给每个 target：
-  探测会真的编译一段 Tape 用到的语言子集（concepts / `std::span` / `consteval` 里的
-  constexpr 容器），所以「编译器认这个开关但标准库太老」会在配置期被抓住；编译器太老
-  （GCC < 10、Clang < 12）时配置期直接给出可操作的报错，并提示机器上可用的新编译器
-  （`g++-10/12/13/14...`、`clang++-14...`）。这样 CMake 3.27（Ubuntu 22.04 自带）也不会
-  卡在 `cxx_std_26 is not known to CXX compiler`。想升到更新的模式：
+  `CMakeLists.txt` 不写 `target_compile_features(...)`，而是现场编译一段 Tape 用到的语言子集
+  （concepts / `std::span` / `consteval` 函数 / consteval 构造的类类型 NTTP）来探测
+  `-std=c++20` / `-std=c++2a`，再用 `target_compile_options` 传给每个 target，所以
+  「编译器认这个开关但标准库太老」会在配置期被抓住。
+  **版本自动回退**：这段探测在 `project()` **之前**先跑一次（编译器一旦被 CMake 探测写进
+  cache 就改不动了）：默认的 `c++`/`g++`/`clang++` 编不过时，按
+  `g++-12 g++-13 g++-14 g++-15 g++-16` → `clang++-14 … clang++-20` → `g++`/`clang++`
+  的顺序挑第一个能编过的，打印
+  `Tape: default C++ compiler '…' cannot build Tape's C++20 subset; using '…' instead`，
+  并用它继续配置；显式 `-DCMAKE_CXX_COMPILER=…` 或 `CXX` 环境变量优先，
+  `-DTAPE_AUTO_COMPILER=OFF` 可关掉回退。都找不到时才报错并列出可用编译器与重配命令。
+  这样 CMake 3.27（Ubuntu 22.04 自带）不会卡在 `cxx_std_26 is not known to CXX compiler`，
+  老机器上装了新编译器也不必手工指定。想升到更新的语言模式：
   `-DTAPE_CXX_FLAG=-std=c++23` 或 `-std=c++26`（都能编过，实测 15/15）。
 * **nvcc 的宿主编译器**：Windows 上 nvcc 只能驱动 MSVC 的 `cl.exe`。用 MinGW/g++ 时
   `-DTAPE_ENABLE_CUDA=ON` 会在配置期直接给出可操作的报错；没有 nvcc 的机器仍可用
