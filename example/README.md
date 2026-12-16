@@ -18,7 +18,7 @@
 ```bash
 mkdir -p example/build
 for i in 1 2 3 4 5; do
-  g++ -O3 -march=native -fno-math-errno -std=c++26 -fopenmp -I. \
+  g++ -O3 -march=native -fno-math-errno -std=c++20 -fopenmp -I. \
       example/example$i.cpp -lopenblas -o example/build/example$i.exe
 done
 ```

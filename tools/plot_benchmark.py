@@ -262,7 +262,7 @@ def main():
              "medians over repeated runs",
              ha="center", fontsize=9, color="#444444")
     fig.text(0.5, 0.012,
-             "Tape: header-only C++26 engine; CPU GEMM via OpenBLAS, elementwise/CE via OpenMP; "
+             "Tape: header-only C++20 engine; CPU GEMM via OpenBLAS, elementwise/CE via OpenMP; "
              "CUDA backend compiles kernels with NVRTC and dispatches GEMMs to cuBLAS. "
              "PyTorch host RSS includes its runtime; GPU memory is the peak allocated by each framework.",
              ha="center", fontsize=7.5, color="#666666")

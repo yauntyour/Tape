@@ -56,6 +56,6 @@ cmake --build build_gpu -j && ctest --test-dir build_gpu --output-on-failure
 tests/run_tests.sh                  # 同一组用例的 g++/MinGW 脚本版（CPU-only）
 python tools/bench_torch.py --save --weights weights.safetensors
 python tools/plot_benchmark.py      # 使用 tools/bench_results.json
-g++ -O3 -march=native -std=c++26 -fopenmp -I. tools/bench_text.cpp -lopenblas
+g++ -O3 -march=native -std=c++20 -fopenmp -I. tools/bench_text.cpp -lopenblas
 ```
 

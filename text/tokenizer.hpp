@@ -13,7 +13,7 @@
 //   * 并行批处理 encode_batch / encode_batch_fast (扁平结果, 无逐样本 malloc)
 // 依赖: 本目录 unicode.hpp / nfc.hpp, 以及 TensorN/core/HF/json.hpp (nlohmann json)
 //
-// BPE Tokenizer (ByteLevel / Qwen / SentencePiece 全支持, C++26, 单头文件)
+// BPE Tokenizer (ByteLevel / Qwen / SentencePiece 全支持, C++20, 单头文件)
 //
 // - 加载 HuggingFace tokenizer.json, 提供 encode / decode / encode_batch /
 //   encode_batch_fast, 与 huggingface/tokenizers 逐 token 完全一致
@@ -21,7 +21,7 @@
 //     * ByteLevel (GPT2 / Minimind 正则)
 //     * Sequence[Split(regex), ByteLevel] (Qwen 正则 + NFC 归一化)
 //     * 无预分词 + Replace(" "->"▁") + byte_fallback (SentencePiece / yi64k)
-// - C++26: std::span / std::string_view / std::jthread / std::stop_token /
+// - C++20: std::span / std::string_view / std::jthread / std::stop_token /
 //          std::countr_zero / consteval 表 / if constexpr / [[likely]]
 // - 快速路径:
 //     * 预分词直接扫描 UTF-8, 零分配

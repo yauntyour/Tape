@@ -16,7 +16,7 @@
 | 驱动 / CUDA | 621.24 / CUDA 13.4 |
 | PyTorch | 2.15.0+cu134（Python 3.12） |
 | OpenBLAS | 0.3.34（MSYS2 UCRT64，USE_OPENMP） |
-| Tape | C++26，g++ 16.2；CUDA 侧为当时的运行时加载实现（NVRTC + cuBLAS）。该后端现已换成 nvcc 静态编译（见 [CUDA 后端](cuda_backend.md)），下表数字未重测 |
+| Tape | C++26（当时的口径），g++ 16.2；CUDA 侧为当时的运行时加载实现（NVRTC + cuBLAS）。该后端现已换成 nvcc 静态编译（见 [CUDA 后端](cuda_backend.md)），下表数字未重测 |
 | CPU 线程 | OpenMP 与 OpenBLAS 均为 **8** 线程（PyTorch 同为 8） |
 | 运行平台 | Windows 11（WDDM） |
 
@@ -191,7 +191,7 @@ FP32 的差异在 float 归约顺序的量级。
 python tools/bench_torch.py --save --weights weights.safetensors
 
 # 2) 编译 Tape 基准
-g++ -O3 -march=native -fno-math-errno -std=c++26 -fopenmp \
+g++ -O3 -march=native -fno-math-errno -std=c++20 -fopenmp \
     -I. tools/bench_tape.cpp -lopenblas -lpsapi -o bench_tape.exe
 # OpenBLAS 不在默认搜索路径时再补 -I/-L；Windows 下还需要 -lpsapi
 

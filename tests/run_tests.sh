@@ -22,7 +22,7 @@ OUT="$ROOT/tests/build"
 mkdir -p "$OUT"
 
 CXX="${CXX:-g++}"
-FLAGS="${CXXFLAGS:--O2 -std=c++26 -fopenmp}"
+FLAGS="${CXXFLAGS:--O2 -std=c++20 -fopenmp}"
 INC=(-I"$ROOT")
 LIBS=()
 EXTRA_FLAGS=""

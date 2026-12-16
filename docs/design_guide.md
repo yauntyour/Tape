@@ -1,7 +1,7 @@
 # Tape 设计指南
 
 > 目标读者：维护 Tape 引擎、编写新算子或在 Tape 上搭建训练/推理流程的工程师。
-> 本文描述当前实现（C++26、TensorN、OpenBLAS/OpenMP CPU 后端、nvcc 编译的 CUDA 内核
+> 本文描述当前实现（C++20、TensorN、OpenBLAS/OpenMP CPU 后端、nvcc 编译的 CUDA 内核
 > + cudart/cuBLAS/cuBLASLt）的结构、关键决策与扩展方式。
 
 ---
@@ -112,7 +112,7 @@ struct ExecContext {
 
 ---
 
-## 4. 张量流 DSL 与 C++26
+## 4. 张量流 DSL 与 C++20
 
 ### 4.1 Var 与 operator|
 

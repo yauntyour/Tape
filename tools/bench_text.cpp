@@ -4,7 +4,7 @@
 // These run once per conversation turn, so their cost is engine overhead rather
 // than model cost; this is the harness the optimizations were measured with.
 //
-//   g++ -O3 -march=native -std=c++26 -fopenmp -I. tools/bench_text.cpp -lopenblas
+//   g++ -O3 -march=native -std=c++20 -fopenmp -I. tools/bench_text.cpp -lopenblas
 // ============================================================================
 #include "Tape.hpp"
 #include <chrono>

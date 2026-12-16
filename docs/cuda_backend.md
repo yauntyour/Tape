@@ -54,7 +54,7 @@ cmake -DTAPE_ENABLE_CUDA=ON
 ## 1. 为什么是 nvcc 静态编译
 
 早期实现走「运行时加载 `nvcuda`/NVRTC/cuBLAS + 首次调用编译内核」，出发点是在
-Windows + MinGW/g++ 上也能用 GPU（nvcc 只支持 MSVC 作为 host 编译器，而 C++26 需要
+Windows + MinGW/g++ 上也能用 GPU（nvcc 只支持 MSVC 作为 host 编译器，而 C++20 需要
 新编译器）。现在改成构建期编译，理由：
 
 1. **两套构建各司其职**：CPU-only 仍可在 MinGW/g++ 上跑（`tests/run_tests.sh`），
@@ -446,7 +446,7 @@ graph_abort_capture()   // 出错路径回滚
 `backend().ok()`）与文档里出现过的排错项。
 
 ```text
-宿主编译：g++ -std=c++26（无 CUDA 头文件）
+宿主编译：g++ -std=c++20（无 CUDA 头文件）
 运行时加载：nvcuda.dll（Driver API，Linux 为 libcuda.so.1）
 内核编译：NVRTC（内嵌 CUDA C 源码 -> PTX -> cuModuleLoadData -> cuModuleGetFunction）
 GEMM：cuBLAS（cublasSgemm_v2）

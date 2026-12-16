@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.28 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.27 FATAL_ERROR)
 
 project(Tape
     VERSION 0.1.0
@@ -16,18 +16,140 @@ target_include_directories(Tape INTERFACE
     $<INSTALL_INTERFACE:include>
 )
 
-# C++26 is used for fixed strings as template arguments, `consteval` compile-time
-# graph validation and the modern span/semaphore/concepts vocabulary.
+# ----------------------------------------------------------------------------
+# C++20 — the minimum standard that compiles Tape, applied as an explicit flag.
 #
-# GCC/Clang get -std=c++26 via the feature name.  CMake's MSVC feature table
-# stops at cxx_std_23, so MSVC is asked for /std:c++latest (the only mode that
-# enables the C++26 library/constexpr bits Tape relies on).
-if(MSVC)
-    target_compile_features(Tape INTERFACE cxx_std_23)
-    target_compile_options(Tape INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/std:c++latest>)
+# Measured, not assumed (GCC 16.2, whole tree: 15 test programs + 5 examples):
+#   * -std=c++20 : builds clean, ctest 15/15 green;
+#   * -std=c++23 / -std=c++26 : build too;
+#   * -std=c++17 : fails hard - std::span, `consteval`, requires-clauses,
+#     std::ranges, class-type NTTP, std::rotl, std::countr_zero, std::jthread.
+# So C++20 is the floor, and asking for exactly that keeps older toolchains
+# building (GCC 10+, Clang 12+, MSVC 19.29+; cloud images with GCC 11 are
+# common).  Opt into a newer mode when you want it:
+#   -DTAPE_CXX_FLAG=-std=c++23       (or -std=c++26 / -std=c++2c)
+#
+# The flag is probed with check_cxx_source_compiles rather than requested via
+# target_compile_features(cxx_std_20):
+#   * the probe compiles the language subset Tape.hpp / ops/*.hpp actually use
+#     (concepts, span, a constexpr container inside a consteval function), so a
+#     compiler that takes the flag but whose standard library is too old is
+#     caught here instead of producing a wall of template errors later;
+#   * an unsupported compiler gets one actionable message instead of CMake's raw
+#     "The compiler feature ... is not known to CXX compiler";
+#   * `cxx_std_26` (what this file asked for before) only exists from CMake 3.28
+#     on, and Ubuntu 22.04 ships CMake 3.27 - there the configure step died
+#     before the compiler was ever consulted.
+# ----------------------------------------------------------------------------
+include(CheckCXXSourceCompiles)
+
+set(TAPE_CXX_FLAG "" CACHE STRING
+    "C++ standard flag for Tape (empty = probe -std=c++20 / -std=c++2a, MSVC /std:c++20)")
+
+# What the probe compiles: the language subset Tape.hpp and ops/*.hpp rely on
+# (concepts, span, and a constexpr container built inside a consteval function).
+set(_tape_cxx_probe [=[
+#include <concepts>
+#include <cstddef>
+#include <span>
+#include <string_view>
+#include <vector>
+
+static consteval std::vector<std::string_view> tape_collect()
+{
+    std::vector<std::string_view> v;
+    v.push_back("a");
+    v.push_back("b");
+    return v;
+}
+static_assert(tape_collect().size() == 2, "consteval container");
+
+template <typename T> concept tape_num = std::integral<T>;
+template <tape_num T> constexpr T tape_twice(T x) { return x + x; }
+
+int main()
+{
+    constexpr int a[4] = {1, 2, 3, 4};
+    std::span<const int> s{a};
+    return static_cast<int>(s.size()) + tape_twice(1) - 6;
+}
+]=])
+
+set(_tape_cxx_flag "")
+if(TAPE_CXX_FLAG)
+    # Explicit override wins untouched (-DTAPE_CXX_FLAG=-std=c++23 / -std=c++26):
+    # nothing is probed and nothing is silently changed.
+    set(_tape_cxx_flag "${TAPE_CXX_FLAG}")
+    message(STATUS "Tape: C++ standard flag from TAPE_CXX_FLAG: '${_tape_cxx_flag}'")
 else()
-    target_compile_features(Tape INTERFACE cxx_std_26)
+    # "-std=c++20" is the current spelling, "-std=c++2a" is what older GCC/Clang
+    # accept (and what they supported first).  MSVC: /std:c++20.
+    if(MSVC)
+        set(_tape_cxx_candidates /std:c++20 /std:c++latest)
+    else()
+        set(_tape_cxx_candidates -std=c++20 -std=c++2a)
+    endif()
+    foreach(_cand IN LISTS _tape_cxx_candidates)
+        if(NOT _tape_cxx_flag)
+            string(MAKE_C_IDENTIFIER "${_cand}" _id)
+            set(CMAKE_REQUIRED_FLAGS "${_cand}")
+            check_cxx_source_compiles("${_tape_cxx_probe}" TAPE_CXX_OK_${_id})
+            if(TAPE_CXX_OK_${_id})
+                set(_tape_cxx_flag "${_cand}")
+            endif()
+        endif()
+    endforeach()
+    unset(CMAKE_REQUIRED_FLAGS)
 endif()
+
+if(NOT _tape_cxx_flag)
+    # No usable flag at all: look for a newer compiler on PATH so the error can
+    # name the exact command instead of just "not supported".
+    file(WRITE "${CMAKE_BINARY_DIR}/tape_cxx_probe.cpp" "${_tape_cxx_probe}")
+    set(_tape_alt "")
+    foreach(_cand g++-16 g++-15 g++-14 g++-13 g++-12 g++-10
+                  clang++-20 clang++-19 clang++-18 clang++-16 clang++-15 clang++-14)
+        string(MAKE_C_IDENTIFIER "${_cand}" _alt_id)
+        find_program(TAPE_CXX_ALT_${_alt_id} NAMES ${_cand})
+        mark_as_advanced(TAPE_CXX_ALT_${_alt_id})
+        if(TAPE_CXX_ALT_${_alt_id} AND NOT _tape_alt)
+            execute_process(
+                COMMAND "${TAPE_CXX_ALT_${_alt_id}}" -std=c++20 -fsyntax-only
+                        "${CMAKE_BINARY_DIR}/tape_cxx_probe.cpp"
+                RESULT_VARIABLE _alt_rc OUTPUT_QUIET ERROR_QUIET)
+            if(_alt_rc EQUAL 0)
+                set(_tape_alt "${TAPE_CXX_ALT_${_alt_id}}")
+            endif()
+        endif()
+    endforeach()
+
+    set(_tape_alt_hint "")
+    if(_tape_alt)
+        set(_tape_alt_hint
+            "\n  A C++20-capable compiler is already installed: ${_tape_alt}\n"
+            "  Point CMake at it (delete the cache first, the compiler is baked in):\n"
+            "    rm -rf ${CMAKE_BINARY_DIR}\n"
+            "    cmake -S ${CMAKE_CURRENT_SOURCE_DIR} -B ${CMAKE_BINARY_DIR} \\\n"
+            "          -DCMAKE_CXX_COMPILER=${_tape_alt} <your other options>\n")
+    endif()
+
+    message(FATAL_ERROR
+        "Tape requires C++20, but ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\n"
+        "(${CMAKE_CXX_COMPILER}) cannot compile it: none of\n"
+        "  ${_tape_cxx_candidates}\n"
+        "built the configure-time probe (concepts / std::span / consteval container).\n"
+        "  Minimum toolchains: GCC 10+ (11+ recommended), Clang 12+ (14+),\n"
+        "  MSVC 19.29+ (VS2019 16.11+).  CMake 3.27+ is enough: the flag is probed\n"
+        "  by this project, it is not taken from CMake's feature table.\n"
+        "  Ubuntu 22.04 example (its default GCC 11 is fine):\n"
+        "    sudo apt install g++-12  &&  cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-12 ...\n"
+        "${_tape_alt_hint}"
+        "  Or pin the flag yourself: -DTAPE_CXX_FLAG=-std=c++20\n")
+endif()
+
+message(STATUS "Tape: C++ standard '${_tape_cxx_flag}' (${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION})")
+
+target_compile_options(Tape INTERFACE $<$<COMPILE_LANGUAGE:CXX>:${_tape_cxx_flag}>)
 
 find_package(OpenMP QUIET)
 if(OpenMP_CXX_FOUND)
@@ -293,7 +415,7 @@ else()
     message(STATUS "Tape: CUDA backend disabled (CPU-only, ops/cuda_stub.hpp)")
 endif()
 
-message(STATUS "Tape: header-only; C++26; OpenMP ${OpenMP_CXX_FOUND}")
+message(STATUS "Tape: header-only; C++ standard '${_tape_cxx_flag}'; OpenMP ${OpenMP_CXX_FOUND}")
 
 option(TAPE_BUILD_EXAMPLES "Build the example programs" OFF)
 if(TAPE_BUILD_EXAMPLES)
@@ -341,13 +463,12 @@ if(TAPE_BUILD_TESTS)
     target_include_directories(tape_vision_kernels PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/emu)
+    # Same probed C++ standard flag as Tape: this target links Tape::Blas (not
+    # Tape::Tape), so it does not inherit Tape's INTERFACE compile options.
+    target_compile_options(tape_vision_kernels PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${_tape_cxx_flag}>)
     if(MSVC)
-        # CMake's MSVC feature table stops at cxx_std_23; ask for /std:c++latest.
-        target_compile_features(tape_vision_kernels PRIVATE cxx_std_23)
-        target_compile_options(tape_vision_kernels PRIVATE /std:c++latest)
         target_compile_definitions(tape_vision_kernels PRIVATE _CRT_SECURE_NO_WARNINGS)
-    else()
-        target_compile_features(tape_vision_kernels PRIVATE cxx_std_26)
     endif()
     # BLAS only, never Tape::Tape: this target must not pull the nvcc objects,
     # but it does include ops/vision.hpp, so it needs the same

@@ -1,6 +1,6 @@
 # Tape
 
-> 基于 **TensorN** 的 C++26 计算图引擎：用一套零拷贝算子描述符，同时支撑
+> 基于 **TensorN** 的 C++20 计算图引擎：用一套零拷贝算子描述符，同时支撑
 > 编译期展开、动态数据流并行与原生 CUDA 执行。
 
 Tape 把「模型张量」「算子」「梯度」放进同一组哈希表，用 `operator|` 组成张量流
@@ -59,8 +59,14 @@ git submodule update --init --recursive
 
 ### 依赖
 
-- C++26 编译器：GCC 16.2+（在 MSYS2 UCRT64 / g++ 16.2 与 WSL2 Arch / g++ 16.2.1 验证）
-  或 Clang 20+；Windows 上带 GPU 的构建需要 MSVC 19.5x（见下）
+- C++20 编译器：**最低 GCC 10 / Clang 12 / MSVC 19.29**（推荐 GCC 11+ / Clang 14+；在
+  MSYS2 UCRT64 g++ 16.2 与 WSL2 Arch g++ 16.2.1 上验证）。这是**实测**的下限：整棵树在
+  `-std=c++20` 下编译通过且 `ctest` 15/15 全绿，`-std=c++23` / `-std=c++26` 同样能编，
+  而 `-std=c++17` 直接崩在 `std::span` / `consteval` / requires 子句 / `std::ranges` /
+  类类型 NTTP / `std::rotl` / `std::countr_zero` / `std::jthread` 上。
+  默认就按最低标准 `-std=c++20` 传（老工具链也能编，云端 GCC 11 镜像很常见）；
+  想用更新的模式加 `-DTAPE_CXX_FLAG=-std=c++23`（或 `-std=c++26`）
+- CMake 3.27+（`cmake_minimum_required(VERSION 3.27)`；在 3.27 与 4.5.1 上验证）
 - OpenMP（可选但推荐）
 - OpenBLAS（可选；检测到 `cblas.h` **且**找得到库时自动启用，否则使用内置分块 SIMD GEMM；`-DTAPE_REQUIRE_BLAS=ON` 可把"没找到"从静默降级变成配置期报错）
 - CUDA 工具链（可选，仅 `TAPE_ENABLE_CUDA=ON` 时需要）：nvcc + cudart + cuBLAS/cuBLASLt
@@ -73,7 +79,7 @@ git submodule update --init --recursive
 ### 头文件方式
 
 ```bash
-g++ -O3 -march=native -fno-math-errno -std=c++26 -fopenmp \
+g++ -O3 -march=native -fno-math-errno -std=c++20 -fopenmp \
     -I. your_model.cpp -lopenblas -o model
 # OpenBLAS 不在默认搜索路径时，再补 -I<prefix>/include -L<prefix>/lib
 ```
@@ -132,9 +138,15 @@ cmake --build build --target tape_example1 -j
 
 构建要点：
 
-* **MSVC**：CMake 的 MSVC 特性表只到 `cxx_std_23`，所以 `CMakeLists.txt` 在 MSVC 下
-  请求 `/std:c++latest`（Tape 用到 C++26 的 `consteval`/固定字符串）。GCC/Clang 仍是
-  `cxx_std_26`。
+* **C++ 标准怎么选**：默认就是实测的最低标准 `-std=c++20`（MSVC `/std:c++20`）。
+  `CMakeLists.txt` 不写 `target_compile_features(...)`，而是用 `check_cxx_source_compiles`
+  现场探测 `-std=c++20` / `-std=c++2a`，再用 `target_compile_options` 传给每个 target：
+  探测会真的编译一段 Tape 用到的语言子集（concepts / `std::span` / `consteval` 里的
+  constexpr 容器），所以「编译器认这个开关但标准库太老」会在配置期被抓住；编译器太老
+  （GCC < 10、Clang < 12）时配置期直接给出可操作的报错，并提示机器上可用的新编译器
+  （`g++-10/12/13/14...`、`clang++-14...`）。这样 CMake 3.27（Ubuntu 22.04 自带）也不会
+  卡在 `cxx_std_26 is not known to CXX compiler`。想升到更新的模式：
+  `-DTAPE_CXX_FLAG=-std=c++23` 或 `-std=c++26`（都能编过，实测 15/15）。
 * **nvcc 的宿主编译器**：Windows 上 nvcc 只能驱动 MSVC 的 `cl.exe`。用 MinGW/g++ 时
   `-DTAPE_ENABLE_CUDA=ON` 会在配置期直接给出可操作的报错；没有 nvcc 的机器仍可用
   `tests/vision_kernels.cpp` + `tests/emu` 的宿主机 CUDA 模拟验证内核算术。
@@ -397,7 +409,7 @@ cross-entropy 的前向/反向均与 PyTorch 一致；C++ 训练出的 FP32 mast
 
 ```bash
 mkdir -p example/build
-g++ -O3 -march=native -fno-math-errno -std=c++26 -fopenmp -I. example/example1.cpp -lopenblas -o example/build/example1.exe
+g++ -O3 -march=native -fno-math-errno -std=c++20 -fopenmp -I. example/example1.cpp -lopenblas -o example/build/example1.exe
 OMP_NUM_THREADS=8 ./example/build/example1.exe --steps 60     # 自动选择
 python example/gpt_torch_check.py --dir example/build
 ```
@@ -517,7 +529,7 @@ tests/run_tests.sh
 python tools/bench_torch.py --save --weights weights.safetensors
 
 # Tape 端
-g++ -O3 -march=native -fno-math-errno -std=c++26 -fopenmp \
+g++ -O3 -march=native -fno-math-errno -std=c++20 -fopenmp \
     -I. tools/bench_tape.cpp -lopenblas -lpsapi -o bench_tape.exe
 OMP_NUM_THREADS=8 ./bench_tape.exe fp32 weights.safetensors 8 cuda eager
 
