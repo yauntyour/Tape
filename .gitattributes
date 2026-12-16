@@ -1,0 +1,27 @@
+# Default: let Git normalise text files to LF in the index and check them out
+# with the platform's native line ending (core.autocrlf).
+* text=auto
+
+# Scripts are the exception: their shebang line must end in LF even on Windows,
+# because the same work tree is used from WSL/Linux (/mnt/d/...).  With CRLF the
+# shebang reads "#!/usr/bin/env bash\r" and the kernel fails with
+#   env: 'bash\r': No such file or directory
+# regardless of core.autocrlf.  Keep these files LF everywhere.
+*.sh   text eol=lf
+*.bash text eol=lf
+*.zsh  text eol=lf
+*.py   text eol=lf
+# ... and the attribute file itself, so its own parser input stays LF on Windows.
+.gitattributes text eol=lf
+
+# Binaries / generated artifacts: never touch.
+*.png  binary
+*.jpg  binary
+*.ico  binary
+*.exe  binary
+*.dll  binary
+*.lib  binary
+*.a    binary
+*.so   binary
+*.o    binary
+*.json -text
