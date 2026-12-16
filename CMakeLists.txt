@@ -25,16 +25,19 @@ target_include_directories(Tape INTERFACE
 #   * -std=c++17 : fails hard - std::span, `consteval`, requires-clauses,
 #     std::ranges, class-type NTTP, std::rotl, std::countr_zero, std::jthread.
 # So C++20 is the floor, and asking for exactly that keeps older toolchains
-# building (GCC 10+, Clang 12+, MSVC 19.29+; cloud images with GCC 11 are
-# common).  Opt into a newer mode when you want it:
+# building (GCC 11+, Clang 14+, MSVC 19.29+; Ubuntu 22.04 ships GCC 11).
+# Note GCC 11/12 cannot evaluate a consteval function returning std::vector
+# (no constexpr destructor in libstdc++ 11, transient allocation rejected in
+# 12), so Tape.hpp validates its static_graph without allocating.
+# Opt into a newer mode when you want it:
 #   -DTAPE_CXX_FLAG=-std=c++23       (or -std=c++26 / -std=c++2c)
 #
 # The flag is probed with check_cxx_source_compiles rather than requested via
 # target_compile_features(cxx_std_20):
 #   * the probe compiles the language subset Tape.hpp / ops/*.hpp actually use
-#     (concepts, span, a constexpr container inside a consteval function), so a
-#     compiler that takes the flag but whose standard library is too old is
-#     caught here instead of producing a wall of template errors later;
+#     (concepts, span, a consteval function, a consteval-constructed class-type
+#     NTTP), so a compiler that takes the flag but whose standard library is too
+#     old is caught here instead of a wall of template errors later;
 #   * an unsupported compiler gets one actionable message instead of CMake's raw
 #     "The compiler feature ... is not known to CXX compiler";
 #   * `cxx_std_26` (what this file asked for before) only exists from CMake 3.28
@@ -46,8 +49,10 @@ include(CheckCXXSourceCompiles)
 set(TAPE_CXX_FLAG "" CACHE STRING
     "C++ standard flag for Tape (empty = probe -std=c++20 / -std=c++2a, MSVC /std:c++20)")
 
-# What the probe compiles: the language subset Tape.hpp and ops/*.hpp rely on
-# (concepts, span, and a constexpr container built inside a consteval function).
+# What the probe compiles: the language subset Tape.hpp and ops/*.hpp rely on.
+# Deliberately no constexpr std::vector: Tape does not use one (the
+# compile-time graph check in Tape.hpp is allocation-free), and GCC 11/12
+# cannot evaluate it anyway.
 set(_tape_cxx_probe [=[
 #include <concepts>
 #include <cstddef>
@@ -55,14 +60,19 @@ set(_tape_cxx_probe [=[
 #include <string_view>
 #include <vector>
 
-static consteval std::vector<std::string_view> tape_collect()
+static consteval int tape_add(int a, int b) { return a + b; }
+static_assert(tape_add(1, 2) == 3, "consteval");
+
+// class-type NTTP with a consteval constructor (Tape's cstr)
+struct tape_cstr
 {
-    std::vector<std::string_view> v;
-    v.push_back("a");
-    v.push_back("b");
-    return v;
-}
-static_assert(tape_collect().size() == 2, "consteval container");
+    char v[4]{};
+    consteval tape_cstr(const char (&s)[4]) noexcept
+    {
+        for (int i = 0; i < 4; ++i) v[i] = s[i];
+    }
+};
+template <tape_cstr> struct tape_sink {};
 
 template <typename T> concept tape_num = std::integral<T>;
 template <tape_num T> constexpr T tape_twice(T x) { return x + x; }
@@ -71,6 +81,10 @@ int main()
 {
     constexpr int a[4] = {1, 2, 3, 4};
     std::span<const int> s{a};
+    tape_sink<"abc"> sink;
+    std::string_view sv = "xyz";
+    (void)sink;
+    (void)sv;
     return static_cast<int>(s.size()) + tape_twice(1) - 6;
 }
 ]=])
@@ -138,10 +152,10 @@ if(NOT _tape_cxx_flag)
         "(${CMAKE_CXX_COMPILER}) cannot compile it: none of\n"
         "  ${_tape_cxx_candidates}\n"
         "built the configure-time probe (concepts / std::span / consteval container).\n"
-        "  Minimum toolchains: GCC 10+ (11+ recommended), Clang 12+ (14+),\n"
-        "  MSVC 19.29+ (VS2019 16.11+).  CMake 3.27+ is enough: the flag is probed\n"
-        "  by this project, it is not taken from CMake's feature table.\n"
-        "  Ubuntu 22.04 example (its default GCC 11 is fine):\n"
+        "  Minimum toolchains: GCC 11+, Clang 14+, MSVC 19.29+ (VS2019 16.11+).\n"
+        "  CMake 3.27+ is enough: the flag is probed by this project, it is not\n"
+        "  taken from CMake's feature table.\n"
+        "  Ubuntu 22.04: its default GCC 11 is fine; g++-12 also works:\n"
         "    sudo apt install g++-12  &&  cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-12 ...\n"
         "${_tape_alt_hint}"
         "  Or pin the flag yourself: -DTAPE_CXX_FLAG=-std=c++20\n")

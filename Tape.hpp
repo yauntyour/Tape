@@ -2823,43 +2823,89 @@ namespace Tape
     {
         static_assert(sizeof...(Nodes) > 0, "static_graph needs at least one node");
 
-        template <typename Node>
-        static consteval std::vector<std::string_view> collect_ins()
+        // ---- compile-time graph validation ----------------------------
+        //
+        // Allocation-free on purpose: this runs inside a static_assert, and
+        // std::vector cannot be used there on GCC 11 (no constexpr destructor
+        // -> not a literal type) or GCC 12 ("refers to a result of
+        // 'operator new'").  Fixed-size std::array + template recursion works
+        // from GCC 11 on, which is what Ubuntu 22.04 ships.
+        template <std::size_t I>
+        using node_t = std::tuple_element_t<I, std::tuple<Nodes...>>;
+
+        template <std::size_t I>
+        static consteval std::size_t total_outputs()
         {
-            std::vector<std::string_view> v;
-            for (std::size_t k = 0; k < Node::n_inputs; ++k)
-                v.push_back(Node::inputs[k]);
-            return v;
+            if constexpr (I == sizeof...(Nodes))
+                return std::size_t{0};
+            else
+                return node_t<I>::n_outputs + total_outputs<I + 1>();
         }
-        template <typename Node>
-        static consteval std::vector<std::string_view> collect_outs()
+
+        // no two nodes may declare the same output name
+        template <std::size_t I, std::size_t O>
+        static consteval bool no_dup_outputs(std::array<std::string_view, O> &seen,
+                                             std::size_t &n)
         {
-            std::vector<std::string_view> v;
-            for (std::size_t k = 0; k < Node::n_outputs; ++k)
-                v.push_back(Node::outputs[k]);
-            return v;
+            if constexpr (I == sizeof...(Nodes))
+            {
+                return true;
+            }
+            else
+            {
+                using Nd = node_t<I>;
+                for (std::size_t k = 0; k < Nd::n_outputs; ++k)
+                {
+                    const std::string_view o = Nd::outputs[k];
+                    for (std::size_t s = 0; s < n; ++s)
+                        if (seen[s] == o) return false; // duplicate producer
+                    if (n < O) seen[n++] = o;
+                }
+                return no_dup_outputs<I + 1>(seen, n);
+            }
+        }
+
+        // node I's input k must not be produced by a later node
+        template <std::size_t I, std::size_t J>
+        static consteval bool produced_later(std::size_t k)
+        {
+            if constexpr (J == sizeof...(Nodes))
+            {
+                (void)k;
+                return false;
+            }
+            else
+            {
+                using Nd = node_t<J>;
+                const std::string_view in = node_t<I>::inputs[k];
+                for (std::size_t m = 0; m < Nd::n_outputs; ++m)
+                    if (Nd::outputs[m] == in) return true; // consumed before produced
+                return produced_later<I, J + 1>(k);
+            }
+        }
+
+        template <std::size_t I>
+        static consteval bool inputs_ok()
+        {
+            if constexpr (I == sizeof...(Nodes))
+            {
+                return true;
+            }
+            else
+            {
+                using Nd = node_t<I>;
+                for (std::size_t k = 0; k < Nd::n_inputs; ++k)
+                    if (produced_later<I, I + 1>(k)) return false;
+                return inputs_ok<I + 1>();
+            }
         }
 
         static consteval bool valid_order()
         {
-            std::array<std::vector<std::string_view>, sizeof...(Nodes)> ins{
-                collect_ins<Nodes>()...};
-            std::array<std::vector<std::string_view>, sizeof...(Nodes)> outs{
-                collect_outs<Nodes>()...};
-            std::vector<std::string_view> seen;
-            for (std::size_t i = 0; i < sizeof...(Nodes); ++i)
-                for (auto o : outs[i])
-                {
-                    for (auto sv : seen)
-                        if (sv == o) return false; // duplicate producer
-                    seen.push_back(o);
-                }
-            for (std::size_t i = 0; i < sizeof...(Nodes); ++i)
-                for (auto in : ins[i])
-                    for (std::size_t j = i + 1; j < sizeof...(Nodes); ++j)
-                        for (auto o : outs[j])
-                            if (o == in) return false; // consumed before produced
-            return true;
+            constexpr std::size_t O = total_outputs<0>();
+            std::array<std::string_view, O> seen{};
+            std::size_t n = 0;
+            return no_dup_outputs<0>(seen, n) && inputs_ok<0>();
         }
 
         template <typename Node>

@@ -59,7 +59,7 @@ git submodule update --init --recursive
 
 ### 依赖
 
-- C++20 编译器：**最低 GCC 10 / Clang 12 / MSVC 19.29**（推荐 GCC 11+ / Clang 14+；在
+- C++20 编译器：**最低 GCC 11 / Clang 14 / MSVC 19.29**（推荐 GCC 12+；在
   MSYS2 UCRT64 g++ 16.2 与 WSL2 Arch g++ 16.2.1 上验证）。这是**实测**的下限：整棵树在
   `-std=c++20` 下编译通过且 `ctest` 15/15 全绿，`-std=c++23` / `-std=c++26` 同样能编，
   而 `-std=c++17` 直接崩在 `std::span` / `consteval` / requires 子句 / `std::ranges` /
