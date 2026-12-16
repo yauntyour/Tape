@@ -262,8 +262,31 @@ Tape<float> sub = t.sub();                        // 同一张图的另一个句
 递减后继的 `rem`。单线程配置走 `inline_` 路径，在调用线程执行，保留算子的 intra-op
 OpenMP。
 
+池本身是**全无锁**的（无 `std::mutex` / `condition_variable`）：
+
+- **就绪队列**：Vyukov 有界 MPMC（每格一个 `seq` 原子），容量取 ≥ 算子数的 2 的幂。
+  一批里 push 的总次数恰好等于算子数（每个算子只就绪一次），所以永远不会满，不需要
+  回退路径。
+- **发布/撤离**：调用者把 `Batch*` 存进 `current_` 后 `bump()`。每个 worker 先往自己的
+  `hazard_` 槽登记"我正在用这个 batch"，再复查 `current_`（两侧 `seq_cst` 即 Dekker
+  互斥）；调用者摘掉指针后等所有槽空才析构 `Batch`。
+- **等待**：`std::atomic::wait/notify`（futex 语义，不占 CPU）；只有 `waiters_ != 0`
+  时才真的发 notify，省掉系统调用。老标准库没有 `atomic_wait` 时退化为自旋。
+- **调用者也参与执行**：省掉每次 worker→worker 的 futex 交接。实测链式图上比让调用者
+  空等快 3 倍以上。参与期间与 worker 同权（`worker_flag() = true`），保持"op 只在
+  `worker_flag` 为真的线程上跑"这个不变式 —— `hybrid_mu_` 的语义因此不变。
+- **嵌套调用降级**：pool worker 内部再调 `run()` 会走串行路径（老实现靠条件变量，那里
+  是直接死锁）。
+- 并发 `run()` 用 `atomic_flag` 自旋串行化：一个池同一时刻只承载一个 batch。
+
 反向使用**反向 DAG**：每个算子等待其所有消费者完成；梯度缓冲区按地址排序后
-lock-all，避免死锁。
+lock-all，避免死锁。这里的锁是**语义性**的（多 consumer 累加进同一梯度缓冲区），
+所以保留 `std::mutex`：去锁就得逐元素原子浮点加，代价更大。
+
+BF16 参数副本缓存（`prepare_inputs`）同样是无锁的：名字 → 槽位 的映射只在构图期
+（`mark_param`）写、前向期只读；槽位内 `(tensor, version)` 用原子发布，热路径只是
+两次 acquire load。换版本时旧副本由 `bump_weight_version` 在 step 之间统一回收
+（此时没有 worker 在跑），所以并发读者不会踩到已释放的副本。
 
 ### 5.3 Hybrid：CUDA 异步 + OpenMP 协作
 

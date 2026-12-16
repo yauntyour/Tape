@@ -250,6 +250,10 @@ SPMD 约定：各 rank 必须以**相同顺序**发起集合通信（`DataParall
   barrier → 取回，负载双缓冲，所以不会出现两个集合通信踩同一个缓冲区；一个 rank
   出错会 `abort()` 整个 rendezvous，其它 rank 立刻报错而不是死等。`all_reduce_sum`
   就是 reduce-scatter + all-gather 的形状（见上文「通信」）。
+  这一层的 rendezvous 是**无锁**的：屏障用「到齐计数 + 代次翻转 + `atomic::wait`」
+  实现（最后一个到齐者的 `acq_rel` RMW 汇入各 rank 的写入，再由它 release-store
+  代次，屏障两侧因此有完整的 happens-before）；每个 rank 有自己的 stage/slice 缓冲，
+  发布阶段互不重叠，所以那次整桶 memcpy 不需要在锁里做。
 - 真多卡 / 多机：继承 `Comm`（NCCL、Gloo、裸 socket 都行），
   `DataParallel` 与训练代码不用改。
 

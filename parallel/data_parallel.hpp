@@ -55,6 +55,7 @@
 #include "../Tape.hpp" // no-op when included from Tape.hpp (guard already set)
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -108,86 +109,66 @@ namespace Tape
         {
         public:
             explicit ThreadRendezvous(int world)
-                : world_(world < 1 ? 1 : world),
-                  slice_{std::vector<std::vector<float>>((size_t)world_),
-                         std::vector<std::vector<float>>((size_t)world_)}
+                : world_(world < 1 ? 1 : world)
             {
+                for (int s = 0; s < 2; ++s)
+                {
+                    stage_[s].resize((size_t)world_);
+                    slice_[s].resize((size_t)world_);
+                }
             }
             int world() const { return world_; }
 
-            // Sense-reversing barrier: count arrivals, flip the generation.
-            // A rank that fails calls abort() instead of arriving, so the
-            // others fail loudly instead of waiting for a peer that is gone.
+            // 无锁 sense-reversing barrier: 到齐计数 + 代次翻转 + atomic::wait。
+            // 一个 rank 失败时会调 abort() 而不是 arrive(), 其余 rank 不会空等。
+            //
+            // 内存序: 每个 rank 在 fetch_add(arrived_) 之前的写入, 通过最后一个
+            // 到齐者的 acq_rel RMW 汇入 (同一原子上的 RMW 构成 release sequence),
+            // 再由它 release-store 代次、其余 rank acquire-load 代次, 于是屏障
+            // 两侧建立了完整的 happens-before —— 这也是原来 mutex 提供的保证。
             void arrive()
             {
-                std::unique_lock<std::mutex> lk(mu_);
-                if (aborted_) tape_fail("dist: rendezvous aborted: " + why_);
-                const int g = gen_;
-                if (++arrived_ == world_)
+                if (aborted_.test(std::memory_order_acquire))
+                    tape_fail("dist: rendezvous aborted: " + why_);
+                const uint64_t g = gen_.load(std::memory_order_acquire);
+                if (arrived_.fetch_add(1, std::memory_order_acq_rel) + 1 == (unsigned)world_)
                 {
-                    arrived_ = 0;
-                    ++gen_;
-                    cv_.notify_all();
+                    // 最后一个到齐: 先把计数归零 (此刻没有别的 rank 会再加), 再翻代次
+                    arrived_.store(0, std::memory_order_relaxed);
+                    gen_.fetch_add(1, std::memory_order_release);
+                    tape_atomic_notify_all(gen_);
+                    return;
                 }
-                else
-                {
-                    cv_.wait(lk, [&] { return gen_ != g; });
-                    if (aborted_) tape_fail("dist: rendezvous aborted: " + why_);
-                }
+                while (gen_.load(std::memory_order_acquire) == g)
+                    tape_atomic_wait(gen_, g);
+                if (aborted_.test(std::memory_order_acquire))
+                    tape_fail("dist: rendezvous aborted: " + why_);
             }
 
             // Fail every rank currently parked in a collective (called by a
-            // rank that hit an error before it could arrive).
+            // rank that hit an error before it could arrive).  载荷先写、标志后发布,
+            // 读方在 acquire 到标志之后才读 why_, 所以不需要锁。
             void abort(std::string why)
             {
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    if (!aborted_)
-                    {
-                        aborted_ = true;
-                        why_ = std::move(why);
-                    }
-                    ++gen_;
-                }
-                cv_.notify_all();
+                if (!aborted_.test_and_set(std::memory_order_acq_rel))
+                    why_ = std::move(why);
+                gen_.fetch_add(1, std::memory_order_release);
+                tape_atomic_notify_all(gen_);
             }
 
-            // Run `fn(stage, result)` under the lock, growing both payloads to
-            // `need` floats first.  Payloads are per-slot (double buffered).
-            template <typename F>
-            void locked(size_t slot, size_t need, F &&fn)
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                std::vector<float> &st = stage_[slot & 1];
-                std::vector<float> &re = result_[slot & 1];
-                if (st.size() < need) st.resize(need);
-                if (re.size() < need) re.resize(need);
-                fn(st, re);
-            }
-
-            // Published payloads of `slot`.  Only valid between the barrier
-            // that ends the publish phase and the next use of the same slot
-            // (which is at least two collectives away), which is exactly how
-            // all_reduce_sum uses it.
-            std::vector<float> &stage(size_t slot) { return stage_[slot & 1]; }
-
-            // Rank r's private reduce slice (reduce-scatter phase).  Only r
-            // writes it; everyone reads it after the barrier that follows.
-            std::vector<float> &slice(size_t slot, int r)
-            {
-                return slice_[slot & 1][(size_t)r];
-            }
+            // 每 rank 私有的 stage / slice 缓冲: 互不重叠, 发布阶段不需要任何锁,
+            // 只有屏障负责可见性。原来所有 rank 挤在一个 stage_ 上并在锁里做整桶
+            // memcpy, 那个锁是这一层唯一的争用点。
+            std::vector<float> &stage(size_t slot, int r) { return stage_[slot & 1][(size_t)r]; }
+            std::vector<float> &slice(size_t slot, int r) { return slice_[slot & 1][(size_t)r]; }
 
         private:
             int world_;
-            std::mutex mu_;
-            std::condition_variable cv_;
-            int arrived_ = 0;
-            int gen_ = 0;
-            bool aborted_ = false;
+            std::atomic<unsigned> arrived_{0};
+            std::atomic<uint64_t> gen_{0};
+            std::atomic_flag aborted_ = ATOMIC_FLAG_INIT;
             std::string why_;
-            std::vector<float> stage_[2];
-            std::vector<float> result_[2];
+            std::vector<std::vector<float>> stage_[2];
             std::vector<std::vector<float>> slice_[2];
         };
 
@@ -215,10 +196,12 @@ namespace Tape
             {
                 const int W = r_->world();
                 const size_t slot = seq_++ & 1;
-                // 1) publish my contribution
-                r_->locked(slot, n * (size_t)W, [&](std::vector<float> &st, std::vector<float> &) {
-                    std::memcpy(st.data() + (size_t)rank_ * n, data, n * sizeof(float));
-                });
+                // 1) publish my contribution (私有 stage, 无锁)
+                {
+                    std::vector<float> &st = r_->stage(slot, rank_);
+                    if (st.size() < n * (size_t)W) st.resize(n * (size_t)W);
+                    std::memcpy(st.data(), data, n * sizeof(float));
+                }
                 r_->arrive();
                 if (W == 1) return; // nothing to reduce (and no second barrier)
                 // 2) reduce-scatter: my contiguous slice of the bucket
@@ -228,12 +211,11 @@ namespace Tape
                 {
                     std::vector<float> &mine = r_->slice(slot, rank_);
                     mine.resize(hi - lo);
-                    const std::vector<float> &st = r_->stage(slot);
                     for (size_t i = 0; i < hi - lo; ++i)
                     {
                         double s = 0.0;
                         for (int rr = 0; rr < W; ++rr)
-                            s += (double)st[(size_t)rr * n + lo + i];
+                            s += (double)r_->stage(slot, rr)[lo + i];
                         mine[i] = (float)s;
                     }
                 }
@@ -254,13 +236,15 @@ namespace Tape
                 const int W = r_->world();
                 const size_t slot = seq_++ & 1;
                 const size_t need = n * (size_t)W;
-                r_->locked(slot, need, [&](std::vector<float> &st, std::vector<float> &) {
-                    std::memcpy(st.data() + (size_t)rank_ * n, src, n * sizeof(float));
-                });
+                {
+                    std::vector<float> &st = r_->stage(slot, rank_);
+                    if (st.size() < need) st.resize(need);
+                    std::memcpy(st.data(), src, n * sizeof(float));
+                }
                 r_->arrive();
-                r_->locked(slot, need, [&](std::vector<float> &st, std::vector<float> &) {
-                    std::memcpy(dst, st.data(), need * sizeof(float));
-                });
+                for (int rr = 0; rr < W; ++rr)
+                    std::memcpy(dst + (size_t)rr * n, r_->stage(slot, rr).data(),
+                                n * sizeof(float));
                 r_->arrive();
             }
 
@@ -268,13 +252,13 @@ namespace Tape
             {
                 const size_t slot = seq_++ & 1;
                 if (rank_ == root)
-                    r_->locked(slot, n, [&](std::vector<float> &st, std::vector<float> &) {
-                        std::memcpy(st.data(), data, n * sizeof(float));
-                    });
+                {
+                    std::vector<float> &st = r_->stage(slot, rank_);
+                    if (st.size() < n) st.resize(n);
+                    std::memcpy(st.data(), data, n * sizeof(float));
+                }
                 r_->arrive();
-                r_->locked(slot, n, [&](std::vector<float> &st, std::vector<float> &) {
-                    std::memcpy(data, st.data(), n * sizeof(float));
-                });
+                std::memcpy(data, r_->stage(slot, root).data(), n * sizeof(float));
                 r_->arrive();
             }
 
@@ -976,8 +960,9 @@ namespace Tape
                 reported_unreduced_ = true;
                 // Ranks are threads here (and processes in a real run), so the
                 // message is serialised to keep it from being split mid-line.
-                static std::mutex warn_mu;
-                std::lock_guard<std::mutex> lk(warn_mu);
+                // 一次性告警的冷路径: 用 atomic_flag 自旋选写者, 不引入 mutex。
+                static std::atomic_flag warn_flag = ATOMIC_FLAG_INIT;
+                while (warn_flag.test_and_set(std::memory_order_acquire)) tape_cpu_relax();
                 std::fprintf(stderr,
                     "\n[dist::DataParallel] WARNING (rank %d/%d): "
                     "gradient all-reduce is OFF (reduce_grads = false).\n"
@@ -994,6 +979,7 @@ namespace Tape
                     "demonstrating\n"
                     "  that divergence.  See docs/data_parallel.md.\n\n",
                     comm_.rank(), comm_.world_size(), comm_.world_size());
+                warn_flag.clear(std::memory_order_release);
             }
 
             // Payload one rank pushes for the gradient bucket, in bytes: only

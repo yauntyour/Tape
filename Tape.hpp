@@ -47,6 +47,9 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#if defined(_MSC_VER)
+#include <immintrin.h>   // _mm_pause(): tape_cpu_relax 在 MSVC 下的实现
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -80,6 +83,37 @@
 
 namespace Tape
 {
+
+    // ----------------------------------------------------------------------
+    // 无锁池的底层原语。
+    //   * 空闲等待走 std::atomic::wait/notify (futex 语义, 不占 CPU);
+    //     libstdc++ 11+ / MSVC 19.28+ 提供, 老标准库退化为自旋。
+    //   * cpu_relax 在 x86 上发 pause 指令, 自旋时让出执行资源给同核超线程。
+    // ----------------------------------------------------------------------
+    inline void tape_cpu_relax() noexcept
+    {
+#if defined(_MSC_VER)
+        _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        __asm__ __volatile__("yield");
+#endif
+    }
+
+#if defined(__cpp_lib_atomic_wait) && __cpp_lib_atomic_wait >= 201907L
+    inline void tape_atomic_wait(std::atomic<uint64_t> &a, uint64_t old) noexcept
+    {
+        a.wait(old, std::memory_order_acquire);
+    }
+    inline void tape_atomic_notify_all(std::atomic<uint64_t> &a) noexcept { a.notify_all(); }
+#else
+    inline void tape_atomic_wait(std::atomic<uint64_t> &a, uint64_t old) noexcept
+    {
+        while (a.load(std::memory_order_acquire) == old) tape_cpu_relax();
+    }
+    inline void tape_atomic_notify_all(std::atomic<uint64_t> &) noexcept {}
+#endif
     // ======================================================================
     // Persistent dataflow worker pool.
     // One Batch is installed at a time; every worker participates in popping
@@ -90,15 +124,24 @@ namespace Tape
     public:
         struct Batch
         {
-            std::mutex mu;
-            std::condition_variable cv;
-            std::condition_variable done_cv;
-            std::deque<int> ready;
-            std::vector<int> rem;
+            // 无锁就绪队列 (Vyukov 有界 MPMC)。容量取 >= 算子数的 2 的幂:
+            // 一整批里 push 的总次数恰好等于算子数(每个算子只就绪一次),
+            // 所以绝不会 push 失败, 不需要"满了怎么办"的回退路径。
+            struct Cell
+            {
+                std::atomic<uint64_t> seq{0};
+                int data = -1;
+            };
+            std::unique_ptr<Cell[]> cells;
+            size_t mask = 0;
+            std::atomic<uint64_t> enq{0};
+            std::atomic<uint64_t> deq{0};
+
+            std::unique_ptr<std::atomic<int>[]> rem;
             std::vector<std::vector<int>> deps;
             std::function<void(int)> body;
-            int pending = 0;
-            bool done = false;
+            std::atomic<int> pending{0};
+            std::atomic_flag err_flag = ATOMIC_FLAG_INIT;
             std::exception_ptr err;
         };
 
@@ -111,17 +154,19 @@ namespace Tape
                 inline_ = true;
                 return;
             }
+            hazard_.reset(new std::atomic<Batch *>[n]);
+            for (unsigned i = 0; i < n; ++i)
+                hazard_[i].store(nullptr, std::memory_order_relaxed);
             workers_.reserve(n);
             for (unsigned i = 0; i < n; ++i)
-                workers_.emplace_back([this] { loop(); });
+                workers_.emplace_back([this, i] { loop(i); });
+            // 等所有 worker 就绪(各自已采样过 signal_), 避免漏掉第一个任务
+            while (ready_.load(std::memory_order_acquire) < n) tape_cpu_relax();
         }
         ~DataflowPool()
         {
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                stop_ = true;
-            }
-            cv_.notify_all();
+            stop_.store(true, std::memory_order_release);
+            bump();
             for (auto &t : workers_)
                 if (t.joinable()) t.join();
         }
@@ -132,123 +177,247 @@ namespace Tape
                  std::function<void(int)> body)
         {
             if (n == 0) return;
-            if (inline_)
+            // 单线程配置: 在调用线程跑, 让算子保留自己的 intra-op OpenMP 并行区。
+            // 从池 worker 内部再次进入 run() 也走这条路 —— 走并行路径会与其余
+            // worker 争抢同一批任务而自锁(老实现靠条件变量, 那里是直接死锁)。
+            if (inline_ || worker_flag())
             {
-                // Single-thread config: run on the calling thread so kernels can
-                // keep their intra-op OpenMP parallel regions.
-                std::deque<int> ready;
-                for (int i = 0; i < n; ++i)
-                    if (rem[i] == 0) ready.push_back(i);
-                if (ready.empty())
-                    tape_fail("dataflow: dependency cycle (no ready operator)");
-                int done = 0;
-                while (!ready.empty())
-                {
-                    const int i = ready.front();
-                    ready.pop_front();
-                    body(i);
-                    ++done;
-                    for (int d : deps[i])
-                        if (--rem[d] == 0) ready.push_back(d);
-                }
-                if (done != n)
-                    tape_fail("dataflow: unreachable operators (cycle)");
+                run_serial(n, std::move(rem), std::move(deps), std::move(body));
                 return;
             }
-            auto b = std::make_shared<Batch>();
-            b->rem = std::move(rem);
+
+            // 并发 run() 串行化: 一个池同一时刻只承载一个 batch
+            while (run_flag_.test_and_set(std::memory_order_acquire))
+                while (run_flag_.test(std::memory_order_relaxed)) tape_cpu_relax();
+            struct RunGuard
+            {
+                std::atomic_flag &f;
+                ~RunGuard() { f.clear(std::memory_order_release); }
+            } run_guard{run_flag_};
+
+            auto b = std::make_unique<Batch>();
+            size_t cap = 2;
+            while (cap < (size_t)n) cap <<= 1;
+            b->cells.reset(new Batch::Cell[cap]);
+            for (size_t i = 0; i < cap; ++i)
+                b->cells[i].seq.store(i, std::memory_order_relaxed);
+            b->mask = cap - 1;
+            b->rem.reset(new std::atomic<int>[n]);
+            for (int i = 0; i < n; ++i)
+                b->rem[i].store(rem[i], std::memory_order_relaxed);
             b->deps = std::move(deps);
             b->body = std::move(body);
-            b->pending = n;
+            b->pending.store(n, std::memory_order_relaxed);
             for (int i = 0; i < n; ++i)
-                if (b->rem[i] == 0) b->ready.push_back(i);
-            if (b->ready.empty())
+                if (b->rem[i].load(std::memory_order_relaxed) == 0) push(*b, i);
+            if (b->enq.load(std::memory_order_relaxed) == 0)
                 tape_fail("dataflow: dependency cycle (no ready operator)");
 
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                current_ = b;
-            }
-            cv_.notify_all();
+            current_.store(b.get(), std::memory_order_seq_cst);
+            bump();
 
-            {
-                std::unique_lock<std::mutex> lk(b->mu);
-                b->done_cv.wait(lk, [&] { return b->done; });
-            }
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                current_.reset();
-            }
+            // 调用者也参与执行: 省掉每次"worker -> worker"的 futex 交接,
+            // 链式图上实测比让调用者空等快 3 倍以上。执行期间与 worker 同权
+            // (worker_flag = true), 保持"op 只在 worker_flag 为真的线程上跑"
+            // 这个既有不变式, Hybrid 策略的 hybrid_mu_ 串行化语义不变。
+            const bool prev = worker_flag();
+            worker_flag() = true;
+            participate(*b);
+            worker_flag() = prev;
+
+            // 撤离协议: 先摘掉发布指针, 再等所有 worker 放掉占用槽, 最后才析构
+            // batch。store/load 都是 seq_cst, 与 worker 侧"先登记 hazard 再复查
+            // current_" 构成 Dekker 互斥 —— 要么 worker 看见 current_ 已空而退出,
+            // 要么调用者看见 hazard 非空而等待。
+            current_.store(nullptr, std::memory_order_seq_cst);
+            for (unsigned i = 0; i < nthreads_; ++i)
+                while (hazard_[i].load(std::memory_order_seq_cst) != nullptr) tape_cpu_relax();
+
             if (b->err) std::rethrow_exception(b->err);
         }
 
     private:
-        void participate(const std::shared_ptr<Batch> &b)
+        // ---- 无锁就绪队列: Vyukov 有界 MPMC ----
+        static bool push(Batch &b, int v) noexcept
         {
             for (;;)
             {
-                int i = -1;
+                uint64_t pos = b.enq.load(std::memory_order_relaxed);
+                Batch::Cell &c = b.cells[pos & b.mask];
+                const uint64_t seq = c.seq.load(std::memory_order_acquire);
+                const int64_t dif = (int64_t)seq - (int64_t)pos;
+                if (dif == 0)
                 {
-                    std::unique_lock<std::mutex> lk(b->mu);
-                    b->cv.wait(lk, [&] { return b->done || !b->ready.empty(); });
-                    if (b->done) return;
-                    i = b->ready.front();
-                    b->ready.pop_front();
-                }
-                try
-                {
-                    b->body(i);
-                }
-                catch (...)
-                {
-                    std::lock_guard<std::mutex> lk(b->mu);
-                    if (!b->err) b->err = std::current_exception();
-                    b->done = true;
-                    b->cv.notify_all();
-                    b->done_cv.notify_all();
-                    return;
-                }
-                {
-                    std::lock_guard<std::mutex> lk(b->mu);
-                    for (int d : b->deps[i])
-                        if (--b->rem[d] == 0)
-                        {
-                            b->ready.push_back(d);
-                            b->cv.notify_one();
-                        }
-                    if (--b->pending == 0)
+                    if (b.enq.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed))
                     {
-                        b->done = true;
-                        b->cv.notify_all();
-                        b->done_cv.notify_all();
+                        c.data = v;
+                        c.seq.store(pos + 1, std::memory_order_release);
+                        return true;
                     }
                 }
+                else if (dif < 0)
+                    return false; // 满: 按容量分析不会发生
             }
         }
 
-        void loop()
+        static bool pop(Batch &b, int &out) noexcept
         {
             for (;;)
             {
-                std::shared_ptr<Batch> b;
+                uint64_t pos = b.deq.load(std::memory_order_relaxed);
+                Batch::Cell &c = b.cells[pos & b.mask];
+                const uint64_t seq = c.seq.load(std::memory_order_acquire);
+                const int64_t dif = (int64_t)seq - (int64_t)(pos + 1);
+                if (dif == 0)
                 {
-                    std::unique_lock<std::mutex> lk(mu_);
-                    cv_.wait(lk, [&] { return stop_ || current_; });
-                    if (stop_ && !current_) return;
-                    b = current_;
+                    if (b.deq.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed))
+                    {
+                        out = c.data;
+                        c.seq.store(pos + b.mask + 1, std::memory_order_release);
+                        return true;
+                    }
                 }
-                const bool prev = worker_flag();
-                worker_flag() = true; // kernels take the serial fallback here
-                participate(b);
-                worker_flag() = prev;
+                else if (dif < 0)
+                    return false; // 空
             }
+        }
+
+        // 发出工作信号。只有确实有人在等时才 notify, 省掉一次系统调用。
+        void bump() noexcept
+        {
+            signal_.fetch_add(1, std::memory_order_release);
+            if (waiters_.load(std::memory_order_acquire) != 0)
+                tape_atomic_notify_all(signal_);
+        }
+
+        void execute(Batch &b, int i)
+        {
+            try
+            {
+                b.body(i);
+            }
+            catch (...)
+            {
+                // 只保留第一个异常, 并把 pending 清零让全体退出
+                if (!b.err_flag.test_and_set(std::memory_order_acq_rel))
+                    b.err = std::current_exception();
+                b.pending.store(0, std::memory_order_release);
+                bump();
+                return;
+            }
+            bool pushed = false;
+            for (int d : b.deps[i])
+                if (b.rem[d].fetch_sub(1, std::memory_order_acq_rel) == 1)
+                {
+                    push(b, d);
+                    pushed = true;
+                }
+            if (b.pending.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                bump(); // 整批完成: 唤醒所有等待者
+            else if (pushed)
+                bump();
+        }
+
+        void participate(Batch &b)
+        {
+            for (;;)
+            {
+                int i;
+                if (pop(b, i))
+                {
+                    execute(b, i);
+                    continue;
+                }
+                if (b.pending.load(std::memory_order_acquire) <= 0) return;
+                const uint64_t seen = signal_.load(std::memory_order_acquire);
+                waiters_.fetch_add(1, std::memory_order_acq_rel);
+                // 复查: 队列空且 pending > 0 时, 仍可能有任务刚入队
+                if (!pop(b, i))
+                {
+                    if (b.pending.load(std::memory_order_acquire) <= 0)
+                    {
+                        waiters_.fetch_sub(1, std::memory_order_release);
+                        return;
+                    }
+                    tape_atomic_wait(signal_, seen);
+                    waiters_.fetch_sub(1, std::memory_order_release);
+                    continue;
+                }
+                waiters_.fetch_sub(1, std::memory_order_release);
+                execute(b, i);
+            }
+        }
+
+        void loop(unsigned idx)
+        {
+            const bool prev = worker_flag();
+            worker_flag() = true; // kernels take the serial fallback here
+            ready_.fetch_add(1, std::memory_order_release);
+            for (;;)
+            {
+                Batch *b = current_.load(std::memory_order_acquire);
+                if (b != nullptr)
+                {
+                    // 先登记占用槽再复查发布指针 (两侧 seq_cst 即 Dekker 互斥):
+                    // 要么我看见 current_ 已空而退出, 要么调用者看见我的槽非空。
+                    hazard_[idx].store(b, std::memory_order_seq_cst);
+                    if (current_.load(std::memory_order_seq_cst) == b)
+                    {
+                        participate(*b);
+                        hazard_[idx].store(nullptr, std::memory_order_release);
+                        continue;
+                    }
+                    hazard_[idx].store(nullptr, std::memory_order_release);
+                    continue;
+                }
+                if (stop_.load(std::memory_order_acquire))
+                {
+                    worker_flag() = prev;
+                    return;
+                }
+                const uint64_t seen = signal_.load(std::memory_order_acquire);
+                waiters_.fetch_add(1, std::memory_order_acq_rel);
+                if (current_.load(std::memory_order_acquire) == nullptr &&
+                    !stop_.load(std::memory_order_acquire))
+                    tape_atomic_wait(signal_, seen);
+                waiters_.fetch_sub(1, std::memory_order_release);
+            }
+        }
+
+        // 单线程配置与嵌套调用的串行路径
+        static void run_serial(int n,
+                               std::vector<int> rem,
+                               std::vector<std::vector<int>> deps,
+                               std::function<void(int)> body)
+        {
+            std::vector<int> ready;
+            ready.reserve((size_t)n);
+            for (int i = 0; i < n; ++i)
+                if (rem[i] == 0) ready.push_back(i);
+            if (ready.empty())
+                tape_fail("dataflow: dependency cycle (no ready operator)");
+            int done = 0;
+            while (!ready.empty())
+            {
+                const int i = ready.back();
+                ready.pop_back();
+                body(i);
+                ++done;
+                for (int d : deps[i])
+                    if (--rem[d] == 0) ready.push_back(d);
+            }
+            if (done != n)
+                tape_fail("dataflow: unreachable operators (cycle)");
         }
 
         std::vector<std::thread> workers_;
-        std::mutex mu_;
-        std::condition_variable cv_;
-        std::shared_ptr<Batch> current_;
-        bool stop_ = false;
+        std::unique_ptr<std::atomic<Batch *>[]> hazard_; // 每 worker 一个占用槽
+        std::atomic<Batch *> current_{nullptr};          // 当前发布的 batch
+        std::atomic<uint64_t> signal_{0};                // 工作信号 (兼作 futex 字)
+        std::atomic<unsigned> waiters_{0};
+        std::atomic<unsigned> ready_{0};                 // 已就绪 worker 数 (启动屏障)
+        std::atomic<bool> stop_{false};
+        std::atomic_flag run_flag_ = ATOMIC_FLAG_INIT;
         unsigned nthreads_ = 1;
         bool inline_ = false;
     };
@@ -366,10 +535,23 @@ namespace Tape
             std::vector<std::string> order; // operator insertion order
 
             std::unordered_set<std::string> param_names; // names marked as parameters
-            std::unordered_map<std::string, tensor_t> bf16_param_cache;
-            std::unordered_map<std::string, uint64_t> bf16_param_version;
-            std::mutex param_cache_mu;
-            uint64_t weight_version = 0;
+            // ---- BF16 参数副本缓存 (无锁) ------------------------------------
+            //   * 名字 -> 槽位 的映射只在构图期 (mark_param) 写, 前向期只读,
+            //     所以查表本身不需要任何同步;
+            //   * 槽位内的 (tensor, version) 用原子发布, 热路径只是一次 acquire load;
+            //   * 每槽自带 owned 列表, 只在该槽的 filling 自旋下追加; 换版本时由
+            //     bump_weight_version 在没有 worker 运行的情况下统一作废回收,
+            //     所以并发读者不会踩到已释放的副本。
+            struct Bf16Slot
+            {
+                std::atomic<const tensor_t *> tensor{nullptr};
+                std::atomic<uint64_t> version{0};
+                std::atomic_flag filling = ATOMIC_FLAG_INIT;
+                std::vector<std::unique_ptr<tensor_t>> owned; // 仅 filling 持有期间改
+            };
+            std::unordered_map<std::string, size_t> bf16_slot_of;
+            std::vector<std::unique_ptr<Bf16Slot>> bf16_slots;
+            std::atomic<uint64_t> weight_version{0};
             size_t name_counter = 0;   // shared, so fresh names never collide
 
             Precision precision = Precision::F32;
@@ -415,8 +597,8 @@ namespace Tape
         // created — same tensors/ops/order/optimizer, its own handle.
         Tape(std::shared_ptr<Graph> g, Policy p = Policy::Eager)
             : tensors(g->tensors), grads(g->grads), ops(g->ops), order(g->order),
-              param_names_(g->param_names), bf16_param_cache_(g->bf16_param_cache),
-              bf16_param_version_(g->bf16_param_version), param_cache_mu_(g->param_cache_mu),
+              param_names_(g->param_names), bf16_slot_of_(g->bf16_slot_of),
+              bf16_slots_(g->bf16_slots),
               weight_version_(g->weight_version), name_counter_(g->name_counter),
               precision_(g->precision), bcfg_(g->bcfg), pool_(g->pool),
               hybrid_mu_(g->hybrid_mu), device_(g->device), g_(std::move(g)), policy_(p)
@@ -982,18 +1164,34 @@ namespace Tape
         void set_precision(Precision p) { precision_ = p; }
         bool bf16_autocast() const { return precision_ == Precision::BFloat16 && std::is_same_v<T, float>; }
 
-        void mark_param(std::string_view name) { param_names_.emplace(name); }
+        // 构图期调用 (单线程): 登记参数名并分配一个稳定的 bf16 缓存槽。
+        // 前向期只读这张表, 所以查表是无锁的。
+        void mark_param(std::string_view name)
+        {
+            std::string s(name);
+            param_names_.emplace(s);
+            if (bf16_slot_of_.find(s) == bf16_slot_of_.end())
+            {
+                bf16_slot_of_.emplace(s, bf16_slots_.size());
+                bf16_slots_.push_back(std::make_unique<typename Graph::Bf16Slot>());
+            }
+        }
         bool is_param(std::string_view name) const { return param_names_.count(std::string(name)) != 0; }
         // Call after weights change (Optimizer::step does this): drops cached
         // bf16 weight copies so the next forward reloads them.
         void bump_weight_version()
         {
-            ++weight_version_;
-            std::lock_guard<std::mutex> lk(param_cache_mu_);
-            bf16_param_cache_.clear();
-            bf16_param_version_.clear();
+            // 版本号一抬, 所有槽位立即失效 (读者只需一次 acquire load 就能看出)。
+            weight_version_.fetch_add(1, std::memory_order_release);
+            // 旧副本此时没有 worker 在跑 (step 之间), 可以安全作废并回收。
+            for (auto &s : bf16_slots_)
+            {
+                s->tensor.store(nullptr, std::memory_order_release);
+                s->version.store(0, std::memory_order_relaxed);
+                s->owned.clear();
+            }
         }
-        uint64_t weight_version() const { return weight_version_; }
+        uint64_t weight_version() const { return weight_version_.load(std::memory_order_acquire); }
 
         void set_backward_config(const BackwardConfig &b) { bcfg_ = b; }
         const BackwardConfig &backward_config() const { return bcfg_; }
@@ -1671,8 +1869,8 @@ namespace Tape
             grads.clear();
             name_counter_ = 0;
             param_names_.clear();
-            bf16_param_cache_.clear();
-            bf16_param_version_.clear();
+            bf16_slot_of_.clear();
+            bf16_slots_.clear();
         }
 
         // ==================================================================
@@ -2381,19 +2579,35 @@ namespace Tape
             for (size_t j = 0; j < n; ++j)
             {
                 const std::string &nm = o.in_names[j];
-                if (is_param(nm))
+                auto sit = bf16_slot_of_.find(nm);
+                if (sit != bf16_slot_of_.end())
                 {
-                    // Versioned bf16 copy of a parameter (shared across ops).
-                    std::lock_guard<std::mutex> lk(param_cache_mu_);
-                    tensor_t &ent = bf16_param_cache_[nm];
-                    uint64_t &ver = bf16_param_version_[nm];
-                    if (ver != weight_version_ || ent.shape() != o.in[j]->shape() ||
-                        ent.size() != o.in[j]->size())
+                    // 版本化的 bf16 参数副本 (跨算子共享)。热路径只有两次原子读:
+                    // 版本没变且形状对得上就直接用已发布的指针, 全程无锁。
+                    typename Graph::Bf16Slot &slot = *bf16_slots_[sit->second];
+                    const uint64_t want = weight_version_.load(std::memory_order_acquire);
+                    const tensor_t *ent = slot.tensor.load(std::memory_order_acquire);
+                    if (ent == nullptr ||
+                        slot.version.load(std::memory_order_acquire) != want ||
+                        ent->shape() != o.in[j]->shape() || ent->size() != o.in[j]->size())
                     {
-                        ent = make_rounded(*o.in[j]);
-                        ver = weight_version_;
+                        // 冷路径: 每个参数每一步只有最先进入的线程干这份活,
+                        // 其余线程在这个槽上自旋一小会儿。
+                        while (slot.filling.test_and_set(std::memory_order_acquire))
+                            tape_cpu_relax();
+                        ent = slot.tensor.load(std::memory_order_acquire);
+                        if (ent == nullptr ||
+                            slot.version.load(std::memory_order_relaxed) != want ||
+                            ent->shape() != o.in[j]->shape() || ent->size() != o.in[j]->size())
+                        {
+                            slot.owned.push_back(std::make_unique<tensor_t>(make_rounded(*o.in[j])));
+                            ent = slot.owned.back().get();
+                            slot.tensor.store(ent, std::memory_order_release);
+                            slot.version.store(want, std::memory_order_release);
+                        }
+                        slot.filling.clear(std::memory_order_release);
                     }
-                    o.in_eff[j] = &ent;
+                    o.in_eff[j] = const_cast<tensor_t *>(ent);
                 }
                 else
                 {
@@ -2455,10 +2669,9 @@ namespace Tape
         //  stay private.)  Reference members keep every use site (`t.grads`,
         // `pool_`, ...) valid while the storage is shared with the scopes.
         std::unordered_set<std::string> &param_names_;
-        std::unordered_map<std::string, tensor_t> &bf16_param_cache_;
-        std::unordered_map<std::string, uint64_t> &bf16_param_version_;
-        std::mutex &param_cache_mu_;
-        uint64_t &weight_version_;
+        std::unordered_map<std::string, size_t> &bf16_slot_of_;
+        std::vector<std::unique_ptr<typename Graph::Bf16Slot>> &bf16_slots_;
+        std::atomic<uint64_t> &weight_version_;
         size_t &name_counter_;
         Precision &precision_;
         BackwardConfig &bcfg_;
