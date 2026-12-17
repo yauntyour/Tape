@@ -280,7 +280,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
             {
 #if TAPE_HAS_OPENBLAS
-                if (omp_ok())
+                if (blas_ok((long long)M * N * K))
                 {
                     ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasNoTrans,
                                 (int)M, (int)N, (int)K, 1.f, a, (int)K, b, (int)N, 0.f, out, (int)N);
@@ -317,7 +317,7 @@ namespace Tape
                 if (c.gin.size() > 0 && c.gin[0])
                 {
 #if TAPE_HAS_OPENBLAS
-                    if (omp_ok())
+                    if (blas_ok((long long)M * N * K))
                         ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasTrans,
                                     (int)M, (int)K, (int)N, 1.f, g, (int)N, b, (int)N,
                                     1.f, c.gin[0]->raw_data(), (int)K);
@@ -328,7 +328,7 @@ namespace Tape
                 if (c.gin.size() > 1 && c.gin[1])
                 {
 #if TAPE_HAS_OPENBLAS
-                    if (omp_ok())
+                    if (blas_ok((long long)M * N * K))
                         ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasTrans, CblasNoTrans,
                                     (int)K, (int)N, (int)M, 1.f, a, (int)K, g, (int)N,
                                     1.f, c.gin[1]->raw_data(), (int)N);
@@ -388,7 +388,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
             {
 #if TAPE_HAS_OPENBLAS
-                if (omp_ok())
+                if (blas_ok((long long)M * N * K))
                 {
                     ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasTrans,
                                 (int)M, (int)N, (int)K, 1.f, px, (int)K, pw, (int)K,
@@ -427,7 +427,7 @@ namespace Tape
             const T *g = dy.raw_data();
             if constexpr (std::is_same_v<T, float>)
             {
-                const bool blas = omp_ok();
+                const bool blas = blas_ok((long long)M * N * K);
 #if TAPE_HAS_OPENBLAS
                 if (c.gin.size() > 0 && c.gin[0])
                 {

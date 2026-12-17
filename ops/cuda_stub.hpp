@@ -92,6 +92,7 @@ namespace Tape
             // ---- device mirrors ------------------------------------------
             CUdeviceptr upload(const std::string &, tensor_f &) { return 0; }
             void download(const std::string &, tensor_f &) {}
+            void download_many(const std::vector<std::pair<std::string, tensor_f *>> &) {}
             void invalidate(const std::string &) {}
             CUdeviceptr upload_persistent(const std::string &, tensor_f &) { return 0; }
             CUdeviceptr reserve_persistent(const std::string &, size_t) { return 0; }

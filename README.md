@@ -193,10 +193,13 @@ auto h2 = h1 | tp::flow::linear("W2", "b2") | tp::flow::silu;
 auto loss = tp::flow::ce_head<float>(h2, t.var("W3"), targets, /*chunk=*/1024);
 
 opt.zero_grad();
-opt.backward(loss.key(), tp::BackwardConfig{.ce_scale = 1.f, .accum_scale = 1.f});
+opt.backward(loss, tp::BackwardConfig{.ce_scale = 1.f, .accum_scale = 1.f});
 opt.step(1e-3f);
 ```
 
+- **`Var<T>` 就是它的名字**：凡是吃张量名的地方（适配器右操作数、`Tape::run` 的输入、
+  `tensor/grad/backward/set/has`）都可以直接传 `Var`，不必再写 `.key()`；`key()`
+  仍在（返回 `const std::string&`，零拷贝），只作为需要显式取名的逃生口。
 - 编译期固定图：`static_graph<float, node<"h", tags::linear, "x","W","b">, ...>`，
   输入/输出名是模板参数，顺序在编译期校验并展开。
 - 运行时构造：在循环里追加算子即可；`clear_ops()` 后重建会复用同名梯度缓冲区。

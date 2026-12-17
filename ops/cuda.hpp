@@ -846,19 +846,35 @@ namespace Tape
                 return e.d;
             }
 
-            void download(const std::string &key, tensor_f &host)
+            // Queue one device->host copy; true when something was queued.
+            // Split out of download() so a batch pays one stream sync, not one
+            // per tensor (see download_many).
+            bool download_async(const std::string &key, tensor_f &host)
             {
                 auto it = devs_.find(key);
-                if (it == devs_.end()) return;
+                if (it == devs_.end()) return false;
                 DevEntry &e = it->second;
-                if (!e.dev || e.host) return;
-                if (e.bytes == host.size() * sizeof(float))
-                {
-                    cudaMemcpyAsync(host.raw_data(), vp(e.d), e.bytes,
-                                    cudaMemcpyDeviceToHost, stream_);
-                    cudaStreamSynchronize(stream_);
-                    e.host = true;
-                }
+                if (!e.dev || e.host) return false;
+                if (e.bytes != host.size() * sizeof(float)) return false;
+                cudaMemcpyAsync(host.raw_data(), vp(e.d), e.bytes, cudaMemcpyDeviceToHost,
+                                stream_);
+                e.host = true;
+                return true;
+            }
+
+            void download(const std::string &key, tensor_f &host)
+            {
+                if (download_async(key, host)) cudaStreamSynchronize(stream_);
+            }
+
+            // Fetch several mirrors at once: every copy is queued on the same
+            // stream, so a training step's per-microbatch scalars cost one sync.
+            void download_many(const std::vector<std::pair<std::string, tensor_f *>> &items)
+            {
+                bool any = false;
+                for (const auto &item : items)
+                    any |= download_async(item.first, *item.second);
+                if (any) cudaStreamSynchronize(stream_);
             }
 
             void wrote(const std::string &key, bool rounded)

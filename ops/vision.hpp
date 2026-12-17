@@ -121,7 +121,7 @@ namespace Tape
 #if defined(TAPE_HAS_OPENBLAS) && TAPE_HAS_OPENBLAS
             if constexpr (std::is_same_v<T, float>)
             {
-                if (omp_ok())
+                if (blas_ok((long long)P * O * (long long)win))
                 {
                     ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasTrans, P, O, (int)win, 1.f,
                                 patchbuf.data(), (int)win, pw, (int)win, 0.f, py, O);
@@ -181,7 +181,7 @@ namespace Tape
 #if defined(TAPE_HAS_OPENBLAS) && TAPE_HAS_OPENBLAS
                 if constexpr (std::is_same_v<T, float>)
                 {
-                    if (omp_ok())
+                    if (blas_ok((long long)P * O * (long long)win))
                     {
                         ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasNoTrans, P, (int)win, O,
                                     1.f, pd, O, pw, (int)win, 0.f, pg.data(), (int)win);
@@ -242,7 +242,7 @@ namespace Tape
 #if defined(TAPE_HAS_OPENBLAS) && TAPE_HAS_OPENBLAS
                 if constexpr (std::is_same_v<T, float>)
                 {
-                    if (omp_ok())
+                    if (blas_ok((long long)P * O * (long long)win))
                     {
                         ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasTrans, CblasNoTrans, O, (int)win, P,
                                     1.f, pd, O, patchbuf.data(), (int)win, 1.f, dw, (int)win);

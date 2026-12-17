@@ -31,6 +31,8 @@
 #include <cmath>
 #include <concepts>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -146,13 +148,69 @@ namespace Tape
     // kernels consult omp_ok(): worker threads run the (serial) fallback while
     // the calling thread keeps intra-op OpenMP. The dynamic engine already
     // provides operator-level parallelism.
+    //
+    // Second half of the rule: a team launch costs ~10-30 us on a many-core
+    // box, so a kernel whose operands are small is faster serially. The tape's
+    // dispatcher gives every kernel the size of the op it is about to run
+    // (omp_work_scope) and omp_ok() closes the region below a floor. Outside a
+    // dispatch (optimizer, app code) the hint is "unbounded", which keeps the
+    // original meaning of omp_ok() there. TAPE_OMP_MIN tunes the floor.
     // ------------------------------------------------------------------
     inline bool &worker_flag() noexcept
     {
         static thread_local bool f = false;
         return f;
     }
-    inline bool omp_ok() noexcept { return !worker_flag(); }
+    inline long long &omp_work() noexcept
+    {
+        static thread_local long long w = (long long)1 << 60; // unbounded
+        return w;
+    }
+    inline long long omp_min_elems() noexcept
+    {
+        static const long long v = [] {
+            const char *e = std::getenv("TAPE_OMP_MIN");
+            return e ? std::atoll(e) : (long long)262144;
+        }();
+        return v;
+    }
+    // Sets the work hint for the current op (nested scopes keep the smaller).
+    struct omp_work_scope
+    {
+        long long prev;
+        explicit omp_work_scope(long long n) : prev(omp_work())
+        {
+            if (n > 0 && n < prev) omp_work() = n;
+        }
+        ~omp_work_scope() { omp_work() = prev; }
+        omp_work_scope(const omp_work_scope &) = delete;
+        omp_work_scope &operator=(const omp_work_scope &) = delete;
+    };
+    inline bool omp_ok() noexcept
+    {
+        return !worker_flag() && omp_work() >= omp_min_elems();
+    }
+    // "May this thread enter a foreign threaded library (OpenBLAS) right now,
+    // and is the GEMM big enough to be worth it?"  Two independent reasons to
+    // say no: pool workers must not enter concurrently (worker_flag), and below
+    // ~1M MACs the library call plus its thread team costs more than the
+    // in-house SIMD path it replaces.  TAPE_BLAS_MIN=<macs> tunes the floor
+    // (0 = always prefer BLAS).
+    inline long long blas_min_macs() noexcept
+    {
+        static const long long v = [] {
+            const char *e = std::getenv("TAPE_BLAS_MIN");
+            return e ? std::atoll(e) : (long long)(1 << 20);
+        }();
+        return v;
+    }
+    inline bool blas_ok(long long macs) noexcept
+    {
+        return !worker_flag() && macs >= blas_min_macs();
+    }
+    // The worker-flag half alone, for callers that only need the concurrency
+    // question (e.g. a batched BLAS path that is already size-checked).
+    inline bool blas_safe() noexcept { return !worker_flag(); }
 
     // Team position / size for kernels that keep a per-thread scratch buffer:
     // the buffer is sized omp_team_size() * per_thread and indexed with

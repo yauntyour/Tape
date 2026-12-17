@@ -444,8 +444,22 @@ namespace Tape
             : tape_(tape), t_(t), key_(std::move(key)) {}
 
         Tape<T> &tape() const { return *tape_; }
+
+        // A Var *is* its key: every place that takes a tensor name (an adaptor
+        // RHS, an op's input list, Tape::tensor/grad/backward, ...) accepts the
+        // Var itself, so no `.key()` noise at call sites.
+        //
+        //   std::string   by value — safe for temporaries (`t.backward(x | fl::sum_all())`)
+        //   std::string_view      — the Tape entry points take views; the view is
+        //                           valid while the Var lives, so never store it.
         const std::string &key() const { return key_; }
         operator std::string() const { return key_; } // pass weights as Var directly
+        operator std::string_view() const { return key_; }
+
+        // A default-constructed Var names nothing: `valid()` is the "no tensor"
+        // test (an optional graph value without a separate flag).
+        bool valid() const { return t_ != nullptr; }
+        explicit operator bool() const { return valid(); }
 
         tensor_t &tensor() const { return *t_; }
         const std::vector<size_t> &shape() const { return t_->shape(); }
@@ -1404,6 +1418,36 @@ namespace Tape
             const_cast<Tape *>(this)->maybe_download(it->first, it->second);
             return it->second;
         }
+        // Host value of several scalar tensors, in ONE device round trip: on
+        // CUDA every mirror copy is queued on the backend stream and synced
+        // once, so reading ce and aux after a forward costs one sync, not two.
+        // An invalid Var yields 0, so an absent loss term needs no special case.
+        void scalars(std::initializer_list<Var<T>> vs, double *out)
+        {
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (device_ == Device::CUDA && cuda_ready())
+                {
+                    std::vector<std::pair<std::string, tensor_t *>> items;
+                    items.reserve(vs.size());
+                    for (const Var<T> &v : vs)
+                    {
+                        if (!v.valid()) continue;
+                        auto it = tensors.find(v.key());
+                        if (it == tensors.end()) continue;
+                        items.emplace_back(cuda_be::Backend::key(this, "t/", it->first),
+                                           &it->second);
+                    }
+                    cuda_be::backend().download_many(items);
+                }
+            }
+            size_t i = 0;
+            for (const Var<T> &v : vs)
+            {
+                if (v.valid() && v.tensor().size()) out[i] = (double)v.tensor().raw_data()[0];
+                ++i;
+            }
+        }
         void set(std::string_view name, tensor_t t)
         {
             const std::string k(name);
@@ -1602,7 +1646,10 @@ namespace Tape
                 if (cuda_ready()) cuda_be::backend().materialize_grads(*this, o);
             }
             auto ctx = o.make_ctx(bc);
-            o.bw(ctx);
+            {
+                const omp_work_scope omp_n(op_elems(o));
+                o.bw(ctx);
+            }
             mark_cpu_grads(o);
         }
 
@@ -2188,6 +2235,41 @@ namespace Tape
             std::unordered_map<std::string, std::any> cfg;
 
         private:
+            // Adam moments are allocated on first use so a run that never steps
+            // (eval / inference) never pays for them.
+            void ensure_moments(Param &p)
+            {
+                if (p.m.size() != 0) return;
+                p.m = tensor_t(p.master.shape());
+                p.v = tensor_t(p.master.shape());
+                zero_(p.m);
+                zero_(p.v);
+            }
+
+            // One host AdamW update on one parameter.  The `nn > 16384` clause
+            // keeps the many tiny tensors (biases, norm gains) serial: a
+            // parallel region per 256-element vector costs more than the loop.
+            void adamw_tensor(Param &p, const tensor_t &g, float lr, float b1, float b2,
+                              float eps, float wd, float bc1, float bc2, float gscale)
+            {
+                T *w = p.master.raw_data();
+                T *m = p.m.raw_data();
+                T *v = p.v.raw_data();
+                const T *gp = g.raw_data();
+                const size_t nn = g.size();
+#pragma omp parallel for if (omp_ok() && nn > 16384) schedule(static)
+                for (long long i = 0; i < (long long)nn; ++i)
+                {
+                    const float gi = num(gp[i]) * gscale;
+                    m[i] = from_num<T>(b1 * num(m[i]) + (1.f - b1) * gi);
+                    v[i] = from_num<T>(b2 * num(v[i]) + (1.f - b2) * gi * gi);
+                    const float mh = num(m[i]) / bc1;
+                    const float vh = num(v[i]) / bc2;
+                    w[i] = from_num<T>(num(w[i]) -
+                                       lr * (mh / (sqrtf(vh) + eps) + wd * num(w[i])));
+                }
+            }
+
             void step_adamw(float lr)
             {
                 const float b1 = get<float>("beta1", 0.9f);
@@ -2234,31 +2316,9 @@ namespace Tape
                     if (!p.trainable) continue;
                     auto git = tape_.grads.find(name);
                     if (git == tape_.grads.end()) continue;
-                    tensor_t &g = git->second;
-                    if (g.size() != p.master.size()) continue;
-                    if (p.m.size() == 0)
-                    {
-                        p.m = tensor_t(p.master.shape());
-                        p.v = tensor_t(p.master.shape());
-                        zero_(p.m);
-                        zero_(p.v);
-                    }
-                    T *w = p.master.raw_data();
-                    T *m = p.m.raw_data();
-                    T *v = p.v.raw_data();
-                    const T *gp = g.raw_data();
-                    const size_t nn = g.size();
-#pragma omp parallel for if (omp_ok()) schedule(static)
-                    for (long long i = 0; i < (long long)nn; ++i)
-                    {
-                        const float gi = num(gp[i]) * gscale;
-                        m[i] = from_num<T>(b1 * num(m[i]) + (1.f - b1) * gi);
-                        v[i] = from_num<T>(b2 * num(v[i]) + (1.f - b2) * gi * gi);
-                        const float mh = num(m[i]) / bc1;
-                        const float vh = num(v[i]) / bc2;
-                        w[i] = from_num<T>(num(w[i]) -
-                                           lr * (mh / (sqrtf(vh) + eps) + wd * num(w[i])));
-                    }
+                    if (git->second.size() != p.master.size()) continue;
+                    ensure_moments(p);
+                    adamw_tensor(p, git->second, lr, b1, b2, eps, wd, bc1, bc2, gscale);
                 }
             }
             // Muon: MomentUm Orthogonalized by Newton-Schulz (Moonlight/Kimi
@@ -2336,29 +2396,8 @@ namespace Tape
                                             dims_of(p, rows, cols);
                     if (!muon_param)
                     {
-                        if (p.m.size() == 0)
-                        {
-                            p.m = tensor_t(p.master.shape());
-                            p.v = tensor_t(p.master.shape());
-                            zero_(p.m);
-                            zero_(p.v);
-                        }
-                        T *w = p.master.raw_data();
-                        T *m = p.m.raw_data();
-                        T *v = p.v.raw_data();
-                        const T *gp = g.raw_data();
-                        const size_t nn = g.size();
-#pragma omp parallel for if (omp_ok()) schedule(static)
-                        for (long long i = 0; i < (long long)nn; ++i)
-                        {
-                            const float gi = num(gp[i]) * gscale;
-                            m[i] = from_num<T>(b1 * num(m[i]) + (1.f - b1) * gi);
-                            v[i] = from_num<T>(b2 * num(v[i]) + (1.f - b2) * gi * gi);
-                            const float mh = num(m[i]) / bc1;
-                            const float vh = num(v[i]) / bc2;
-                            w[i] = from_num<T>(num(w[i]) -
-                                               lr * (mh / (sqrtf(vh) + eps) + wd * num(w[i])));
-                        }
+                        ensure_moments(p);
+                        adamw_tensor(p, g, lr, b1, b2, eps, wd, bc1, bc2, gscale);
                         continue;
                     }
 
@@ -2721,8 +2760,22 @@ namespace Tape
             }
         }
 
+        // Element count of the op about to run: the gate for intra-op OpenMP
+        // (see omp_work_scope in ops/ops.hpp).  The largest operand is a good
+        // proxy for the work the kernels will do.
+        static long long op_elems(const op<T> &o)
+        {
+            long long n = 0;
+            for (const auto *p : o.in)
+                if (p) n = std::max(n, (long long)p->size());
+            for (const auto *p : o.out)
+                if (p) n = std::max(n, (long long)p->size());
+            return n;
+        }
+
         void forward_cpu(op<T> &o)
         {
+            const omp_work_scope omp_n(op_elems(o));
             prepare_inputs(o);
             auto ctx = o.make_ctx(&bcfg_);
             o.fw(ctx);
@@ -4083,6 +4136,53 @@ namespace Tape
             auto out = tp.fresh_name("fcda");
             return tp.run(make_fcda<T>(out + "/op", q.key(), k.key(), v.key(), b.key(), w.key(),
                                        alpha.key(), s.key(), gamma.key(), out, B, H, L, Dk, Dv, G));
+        }
+
+        // The same recurrence with the state after the last token exported as a
+        // second output [B*H, Dk, Dv] — the prefill pass hands it to the
+        // incremental decoder: {o, S_last}.
+        template <typename T>
+        std::pair<Var<T>, Var<T>> fcda_state(Var<T> q, Var<T> k, Var<T> v, Var<T> b, Var<T> w,
+                                            Var<T> alpha, Var<T> s, Var<T> gamma, int B, int H,
+                                            int L, int Dk, int Dv, int G = 1)
+        {
+            auto &tp = q.tape();
+            auto out = tp.fresh_name("fcda"), sn = tp.fresh_name("fcda_state");
+            tp.run(make_fcda_state<T>(out + "/op", q.key(), k.key(), v.key(), b.key(), w.key(),
+                                      alpha.key(), s.key(), gamma.key(), out, sn, B, H, L, Dk,
+                                      Dv, G));
+            return {tp.var(out), tp.var(sn)};
+        }
+
+        // One token of the same recurrence with the carried state: S_in -> (o,
+        // S_out).  Both state names belong to the caller — the decode cache
+        // ping-pongs two fixed slots per layer, so no tensor is created per token.
+        template <typename T>
+        Var<T> fcda_step(Var<T> q, Var<T> k, Var<T> v, Var<T> b, Var<T> w, Var<T> alpha,
+                         Var<T> s, Var<T> gamma, const std::string &S_in,
+                         const std::string &S_out, int H, int Dk, int Dv, int G = 1)
+        {
+            auto &tp = q.tape();
+            auto out = tp.fresh_name("fcda");
+            return tp.run(make_fcda_step<T>(out + "/op", q.key(), k.key(), v.key(), b.key(),
+                                            w.key(), alpha.key(), s.key(), gamma.key(), S_in,
+                                            out, S_out, H, Dk, Dv, G));
+        }
+
+        // ---- qkv split (one input -> three outputs) -------------------------
+        // An aggregate, so `auto [q, k, v] = fl::split_qkv<T>(qkv);` binds them.
+        template <typename T>
+        struct qkv_split
+        {
+            Var<T> q, k, v;
+        };
+        template <typename T>
+        qkv_split<T> split_qkv(Var<T> x)
+        {
+            auto &tp = x.tape();
+            auto qn = tp.fresh_name("q"), kn = tp.fresh_name("k"), vn = tp.fresh_name("v");
+            tp.run(make_split_qkv<T>(qn + "/op", x.key(), qn, kn, vn));
+            return {tp.var(qn), tp.var(kn), tp.var(vn)};
         }
 
         // ---- MoE plumbing -------------------------------------------------

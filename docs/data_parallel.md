@@ -21,7 +21,7 @@ dp.broadcast_params(0);                   // (1) rank0 的权重广播到所有 
 for (int step = 0; step < steps; ++step)
 {
     auto loss = build_local_graph(t, shard_rows);   // (2) 本 rank 的 shard 前向
-    auto rep  = dp.finish_step(loss.key(), local_n, global_n, lr);  // (3)~(7)
+    auto rep  = dp.finish_step(loss, local_n, global_n, lr);       // (3)~(7)
     // rep.global_loss：所有 rank 一样（loss 搭梯度桶的便车回来，0 额外通信）
 }
 ```
@@ -154,9 +154,9 @@ rbal_raw` 就是这种错法，实测偏差 52%，即使各 rank 权重始终逐
 ```cpp
 auto scores = h2 | flow::softmax();                 // [n, G]     本地行
 auto mrow   = scores | flow::mean_rows;             // [G]        (1/n_r)Σ_b s[b,:]
-dp.sync_tensor_mean(mrow.key(), local_n, global_n); // Σ_r (n_r/N)·m_r  → 全局列均值
+dp.sync_tensor_mean(mrow, local_n, global_n);       // Σ_r (n_r/N)·m_r  → 全局列均值
 auto d      = mrow | flow::sub("rb_target");        // 下面的 loss 每张卡算的完全一样
-auto d2     = d | flow::mul(d.key());
+auto d2     = d | flow::mul(d);
 auto loss   = (d2 | flow::mul("rb_hw")) | flow::sum_all;   // LossMode::GlobalSynced
 ```
 

@@ -260,7 +260,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
             {
 #if TAPE_HAS_OPENBLAS
-                if (omp_ok() && N * V <= (size_t)8 * 1024 * 1024)
+                if (blas_ok((long long)N * V * D) && N * V <= (size_t)8 * 1024 * 1024)
                 {
                     st->logits.resize(N * V);
                     ::Tape::mm::sgemm_serialized(CblasRowMajor, CblasNoTrans, CblasTrans,
@@ -370,7 +370,7 @@ namespace Tape
             if constexpr (std::is_same_v<T, float>)
             {
 #if TAPE_HAS_OPENBLAS
-                if (omp_ok() && N * V <= (size_t)8 * 1024 * 1024 &&
+                if (blas_ok((long long)N * V * D) && N * V <= (size_t)8 * 1024 * 1024 &&
                     st->logits.size() == N * V)
                 {
                     st->work.resize(N * V);
@@ -522,7 +522,7 @@ namespace Tape
             st->tile.assign(N * chunk, 0.f);
             bool blas = false;
 #if TAPE_HAS_OPENBLAS
-            if constexpr (std::is_same_v<T, float>) blas = omp_ok();
+            if constexpr (std::is_same_v<T, float>) blas = blas_ok((long long)N * V * D);
 #endif
 
             // logits tile [N, vs] = h * W[v0:v0+vs]^T, leading dim `chunk`
@@ -613,7 +613,7 @@ namespace Tape
             st->tile.assign(N * chunk, 0.f);
             bool blas = false;
 #if TAPE_HAS_OPENBLAS
-            if constexpr (std::is_same_v<T, float>) blas = omp_ok();
+            if constexpr (std::is_same_v<T, float>) blas = blas_ok((long long)N * V * D);
 #endif
 
             for (size_t v0 = 0; v0 < V; v0 += chunk)

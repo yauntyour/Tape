@@ -68,7 +68,7 @@ auto build = [&]() {
 TT t;
 // ... opt.add / flow 构图 ...
 auto loss = flow::ce_head<float>(h2, t.var("W3"), targets, 1024);
-t.tensor(loss.key());            // 前向已执行，形状/参数就绪
+t.tensor(loss);                  // 前向已执行，形状/参数就绪
 
 tp::model::save("mlp.tpkg", t);  // 参数 + 图 + CE targets 一起写入
 ```
@@ -83,7 +83,7 @@ auto loss = model.forward();                          // 执行重建后的图
 
 TT::Optimizer opt(t, /*bf16=*/true);
 model.attach(opt);                                    // 参数共享存储，不复制
-opt.backward(loss.key());
+opt.backward(loss);
 opt.step(1e-3f);
 ```
 

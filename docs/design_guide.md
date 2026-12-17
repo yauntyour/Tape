@@ -126,6 +126,46 @@ auto h1 = x | flow::linear("W1", "b1") | flow::silu;
 `std::views::filter/transform/take`。`operator|` 只对带 `is_flow_adaptor` 标记的
 类型启用，避免与 `std::views` 冲突。
 
+#### Var 就是它的名字
+
+`Var` 隐式转 `std::string`（按值，临时量安全）和 `std::string_view`（`Tape` 的
+`tensor/grad/backward/var/set/has` 走 view），所以**凡是吃张量名的位置都可以直接写
+`Var`**，不必写 `.key()`：
+
+```cpp
+auto h = x | flow::add(delta);      // 不是 fl::add(delta.key())
+t.backward(loss);                   // 不是 t.backward(loss.key())
+t.tensor(sample);                   // string_view 入口同样吃 Var
+```
+
+`key()` 仍在（返回 `const std::string&`，零拷贝），作为需要长存名字时的逃生口；
+`operator std::string_view()` 指向 `Var` 内部的 key，**不要存下来**（临时 `Var` 在
+整个表达式结束时销毁）。
+
+一次要回读多个标量（如 step 末尾的 ce 与 aux）用 `t.scalars({a, b}, buf)`：CUDA 上把
+所有 device→host 拷贝排进同一个 stream 再 `cudaStreamSynchronize` 一次，bias 式的一次
+一 sync 没有了；无效的 `Var` 读出 0，缺项不用特判。
+
+默认构造的 `Var` 不指向任何张量，`v.valid()`（或 `if (v)`）就是"没有张量"的判断，
+因此可选输出不需要额外的 `empty()` 标志位。
+
+#### 模块 = 可调用对象
+
+构图代码里的"模块"（一组参数 + 一张子图）没有 `build(t, ...)` 这种形式：`Var` 已经
+带着 `Tape`，模块直接重载 `operator()`，`build` / `build_step` 变成参数不同的重载：
+
+```cpp
+struct DecoderLayer {
+    Out operator()(TVar x, int B, int L, std::string *S_last = nullptr) const;  // 整段序列
+    Out operator()(TVar x, const std::string &S_in, std::string &S_out) const;   // 单 token
+    // 主体：TVar delta = attn(rmsnorm(x, p + "norm.weight", eps), B, L, S_last);
+};
+```
+
+`t` 通过 `x.tape()` 取得，模块之间不再传 tape；`flow::` 侧的组合接口（
+`split_qkv / moa / fcda_state / fcda_step / heads_split / ...`）拿到的都是 `Var`，
+模块代码里因此只剩 `|` 和函数调用，没有裸的 `make_*` 算子构造。
+
 ### 4.2 Adaptor 组合
 
 `flow::linear / silu / rmsnorm / softmax / scale / ...` 都是可调用对象；两个 adaptor
@@ -299,17 +339,34 @@ BF16 参数副本缓存（`prepare_inputs`）同样是无锁的：名字 → 槽
 
 顺序链没有可重叠的分支，`Eager` 仍是最优；Hybrid 面向「GPU 分支 + CPU 分支」的图。
 
-### 5.4 OpenMP 协作规则
+### 5.4 OpenMP / BLAS 协作与规模门槛
 
 `ops/ops.hpp` 提供：
 
 ```cpp
-inline bool& worker_flag();  // 线程局部：该线程是池 worker 吗？
-inline bool omp_ok();        // !worker_flag()
+inline bool& worker_flag();             // 线程局部：该线程是池 worker 吗？
+inline bool  omp_ok();                  // !worker_flag() && 当前算子够大
+inline bool  blas_ok(long long macs);   // !worker_flag() && macs >= 门槛
+struct omp_work_scope { /* 设置当前算子的元素数 */ };
 ```
 
-所有 `#pragma omp ... if (omp_ok())` 的内核在工作线程中自动退化为串行实现；
-池本身已经提供算子级并行。单线程 Tape 与 Hybrid 的 CPU 临界区保留 intra-op 并行。
+所有 `#pragma omp ... if (omp_ok())` 的内核在工作线程中自动退化为串行实现
+（池本身已经提供算子级并行）；单线程 Tape 与 Hybrid 的 CPU 临界区保留 intra-op 并行。
+
+**规模门槛**：一个并行区在 24 核上要 10~50 µs，`[64, 64]` 这种小张量的整个循环
+只要 0.7 µs —— 无条件开区是净亏。实测（Ryzen 类 24 线程机，`d_model=64, B=4, L=16`）
+一步训练：无条件开区 46.4 ms，加门槛后 25.9 ms（1.8x），而纯串行是 28.6 ms
+（门槛比单纯关掉并行还好，因为大张量仍然并行）。
+
+机制只有一个注入点：`Tape::forward_cpu` / `backward_one` 在调内核前用
+`omp_work_scope(op_elems(o))` 把该算子的元素数（最大操作数大小）放进线程局部提示，
+`omp_ok()` 据此决定是否开区。**在 dispatch 之外**（优化器、app 代码）提示是「无上限」，
+`omp_ok()` 退化成原来的 `!worker_flag()`。
+
+同类门槛也加在了 BLAS 选择上：`blas_ok(M*N*K)` 在 1M MACs 以下走自家 SIMD 路径
+（OpenBLAS 对小 GEMM 的调用 + 线程组开销比计算本身还贵，与 §12 的 8 线程结论一致）。
+两个门槛都可以用环境变量调：`TAPE_OMP_MIN=<元素数>`（默认 262144）、
+`TAPE_BLAS_MIN=<MACs>`（默认 1<<20，`0` = 永远优先 BLAS）。
 
 ---
 
@@ -462,8 +519,20 @@ auto [delta, aux] = flow::moa(x, {Wg, bg, Wd, bd, gu0, dn0, ...}, cfg);
 | `scalar_scale x * s[1]` | 可学习分支缩放（参数梯度回传给 `s`） | `ds = Σ gout·x` |
 | `router_balance scores[B, N] -> [1]` | `scale·Σ_j hw_j (mean_b s[b,j] − u_j)²` | `2·hw_j·(mean_j − u_j)/B`，`aux_scale` 生效 |
 
-`flow` 侧提供 `summary / take_col / row_scale / scalar_scale / router_balance` 与
-`split_qkv` 之外的组合接口，写法与 `flow::gather`/`flow::scatter` 一致。
+`flow` 侧的组合接口与 `flow::gather`/`flow::scatter` 写法一致：
+`summary / take_col / row_scale / scalar_scale / router_balance /
+split_qkv / moa / fcda / fcda_state / fcda_step`。
+
+`split_qkv` 返回聚合体，三个输出用结构化绑定取：
+
+```cpp
+auto [q, k, v] = fl::split_qkv<T>(x);              // 1 输入 -> 3 输出
+auto [o, S_last] = fl::fcda_state<T>(qh, kh, ...);  // 顺带导出末态
+TVar y = fl::fcda_step<T>(qh, kh, ..., S_in, S_out, H, Dk, Dv, G);  // 单 token
+```
+
+多个输出/可选输出统一用「`Var` 默认构造 = 没有张量」表示，判断用 `v.valid()`（或
+`if (v)`），不需要额外的 `empty()` 标志位；`v` 直接当名字用（见 §4.1）。
 
 ---
 
