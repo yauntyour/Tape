@@ -61,6 +61,19 @@ namespace Tape
 
     [[noreturn]] inline void tape_fail(const std::string &msg) { throw TapeError(msg); }
 
+    // Memory exhaustion.  Deliberately a TapeError subclass so a driver can tell
+    // "the job does not fit" apart from any other engine failure and exit
+    // cleanly instead of crashing: the budget is checked once at startup
+    // (without allocating), everything after that is whatever the allocator
+    // reports at the moment it fails.
+    class TapeOomError : public TapeError
+    {
+    public:
+        explicit TapeOomError(const std::string &msg) : TapeError(msg) {}
+    };
+
+    [[noreturn]] inline void tape_oom(const std::string &msg) { throw TapeOomError(msg); }
+
     // ------------------------------------------------------------------
     // Precision ordering: rank(dtype) is a total order on "compute width".
     // The engine refuses to run an operator on a dtype narrower than the

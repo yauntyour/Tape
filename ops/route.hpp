@@ -227,13 +227,14 @@ namespace Tape
         }
 
         // ====================================================================
-        // summary : [B*L, D] -> [B, D], mean over the sequence ("mean") or the
-        // last position ("last").  This is the layer router's latent input.
+        // summary : [B*L, D] -> [B, D], mean over the sequence.  This is the
+        // layer router's latent input: MoL picks the layers of an R block once
+        // per sequence, so the decision has to summarise the whole sequence --
+        // a single position (the last one) cannot stand in for it.
         // ====================================================================
         struct summary_cfg
         {
             int B = 1, L = 1;
-            bool mean = true;
         };
         template <typename T>
         void summary_fw(ExecContext<T> &c)
@@ -248,12 +249,6 @@ namespace Tape
             for (int b = 0; b < cfg.B; ++b)
             {
                 T *o = py + (size_t)b * D;
-                if (!cfg.mean)
-                {
-                    const T *src = px + ((size_t)b * cfg.L + cfg.L - 1) * D;
-                    std::copy(src, src + D, o);
-                    continue;
-                }
                 for (size_t d = 0; d < D; ++d) o[d] = T(0);
                 for (int l = 0; l < cfg.L; ++l)
                 {
@@ -274,13 +269,6 @@ namespace Tape
             for (int b = 0; b < cfg.B; ++b)
             {
                 const T *gb = g + (size_t)b * D;
-                if (!cfg.mean)
-                {
-                    T *dst = dx + ((size_t)b * cfg.L + cfg.L - 1) * D;
-                    for (size_t d = 0; d < D; ++d)
-                        dst[d] = from_num<T>(num(dst[d]) + num(gb[d]));
-                    continue;
-                }
                 for (int l = 0; l < cfg.L; ++l)
                 {
                     T *dst = dx + ((size_t)b * cfg.L + (size_t)l) * D;
@@ -290,11 +278,11 @@ namespace Tape
             }
         }
         template <typename T>
-        op<T> make_summary(std::string n, std::string x, std::string y, int B, int L, bool mean)
+        op<T> make_summary(std::string n, std::string x, std::string y, int B, int L)
         {
             auto o = make_op<T>(std::move(n), {std::move(x)}, {std::move(y)},
                                 &summary_fw<T>, &summary_bw<T>, dtype_t::Float32);
-            o.cache = summary_cfg{B, L, mean};
+            o.cache = summary_cfg{B, L};
             o.kind = "summary";
             return o;
         }

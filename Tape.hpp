@@ -687,10 +687,15 @@ namespace Tape
             }
         }
 
-        // ---- whole-graph memory budget --------------------------------
-        // Estimates host RAM and device VRAM required by this Tape (the graph
-        // is shared with every child Scope Tape) and compares it with the
-        // currently available memory so an oversized job fails before launch.
+        // ---- memory accounting ----------------------------------------
+        // MemoryEstimate is the shared report type.  Two estimators fill it:
+        //   * estimate_param_memory / assert_startup_budget (the budget gate):
+        //     parameters + grads + optimizer state only, called once at startup
+        //     and allocates nothing;
+        //   * estimate_memory (diagnostic): folds the *currently built* graph in
+        //     as well (activations, op workspaces, BF16 caches) — it can only
+        //     run after a forward and is never used as a gate, because the
+        //     allocator is the authority on what actually fits at runtime.
         struct MemoryEstimate
         {
             size_t host_tensors = 0;      // host tensor storage
@@ -1040,8 +1045,119 @@ namespace Tape
             return e;
         }
 
-        // Assert the estimated graph + optimizer footprint fits in available
-        // memory (max_utilization leaves headroom, e.g. 0.9 = use <= 90%).
+        // ------------------------------------------------------------------
+        // Startup budget check — the one and only place memory is budgeted.
+        //
+        // It only looks at what is already known before any graph exists: the
+        // registered parameter manifest (shapes, no data touched) plus the
+        // optimizer state those parameters will need.  Nothing is allocated by
+        // this call: it is arithmetic over sizes plus cudaMemGetInfo /
+        // GlobalMemoryStatusEx, so it is safe to call the moment the model's
+        // parameters are registered.
+        //
+        // Activations and op-internal workspaces are deliberately NOT predicted
+        // here — they exist only once a graph is built, and a wrong guess would
+        // either block a run that fits or wave through one that does not.  That
+        // part is left to the allocator: a failing cudaMalloc raises
+        // TapeOomError (see tape_oom), which the driver catches to stop cleanly.
+        // ------------------------------------------------------------------
+        MemoryEstimate estimate_param_memory(bool include_grads = true,
+                                             bool include_optimizer = true,
+                                             bool include_bf16 = true) const
+        {
+            MemoryEstimate e;
+            const size_t elem = sizeof(T);
+            size_t param_bytes = 0, host_param_bytes = 0;
+            for (auto &n : param_names_)
+            {
+                auto it = tensors.find(n);
+                if (it == tensors.end()) continue;
+                const size_t b = it->second.size() * elem;
+                param_bytes += b; // one copy: FP32 master == the parameter itself
+                if (device_ != Device::CUDA || it->second.data) host_param_bytes += b;
+            }
+            // Weights: device mirror on CUDA, host storage otherwise.
+            if (device_ == Device::CUDA) e.device_tensors = param_bytes;
+            e.host_tensors = host_param_bytes;
+            // Gradients for the parameters (activation gradients are not known
+            // until the graph is built).
+            if (include_grads)
+            {
+                if (device_ == Device::CUDA) e.device_grads = param_bytes;
+                else e.host_grads = param_bytes;
+            }
+            // AdamW keeps two moments per parameter; FP32 masters share the
+            // parameter storage, so they add nothing.
+            if (include_optimizer)
+            {
+                if (device_ == Device::CUDA) e.device_optimizer = param_bytes * 2;
+                else e.host_optimizer = param_bytes * 2;
+            }
+            if (include_bf16 && device_ == Device::CUDA && bf16_autocast())
+                e.device_bf16 = param_bytes;
+            // Available memory, minus what this Tape already holds.
+            if (device_ == Device::CUDA)
+            {
+                auto &b = cuda_be::backend();
+                if (!b.memory_info(e.gpu_free, e.gpu_total)) e.gpu_free = e.gpu_total = 0;
+                e.device_used_by_tape = b.device_bytes_of(this);
+            }
+            query_host_memory(e.host_available, e.host_total_ram);
+            e.device_additional_needed = e.device_total() > e.device_used_by_tape
+                                             ? e.device_total() - e.device_used_by_tape
+                                             : 0;
+            e.host_additional_needed = e.host_grads + e.host_optimizer;
+            e.fits = true;
+            if (device_ == Device::CUDA && e.gpu_total > 0 &&
+                e.device_additional_needed > e.gpu_free)
+                e.fits = false;
+            if (e.host_available > 0 && e.host_additional_needed > e.host_available)
+                e.fits = false;
+            return e;
+        }
+
+        // Throws TapeError when weights + grads + optimizer state cannot fit in
+        // the memory available right now (max_utilization leaves headroom, e.g.
+        // 0.9 = use at most 90% of what is free).  Allocates nothing.
+        MemoryEstimate assert_startup_budget(double max_utilization = 0.9,
+                                             bool include_grads = true,
+                                             bool include_optimizer = true,
+                                             bool include_bf16 = true) const
+        {
+            MemoryEstimate e =
+                estimate_param_memory(include_grads, include_optimizer, include_bf16);
+            const double util = max_utilization <= 0.0 ? 1.0 : max_utilization;
+            bool ok = true;
+            if (device_ == Device::CUDA && e.gpu_total > 0 &&
+                (double)e.device_additional_needed > (double)e.gpu_free * util)
+                ok = false;
+            if (e.host_available > 0 &&
+                (double)e.host_additional_needed > (double)e.host_available * util)
+                ok = false;
+            if (device_ == Device::CUDA && e.gpu_total > 0)
+            {
+                const double share =
+                    (double)(e.device_total() > e.device_used_by_tape ? e.device_total()
+                                                                     : e.device_used_by_tape) *
+                    100.0 / (double)e.gpu_total;
+                if (share > 85.0)
+                    std::fprintf(stderr,
+                                 "[Tape][VRAM WARNING] startup budget (weights + grads + "
+                                 "optimizer) is %.0f%% of dedicated GPU memory %.1f MB - "
+                                 "little room is left for activations\n",
+                                 share, (double)e.gpu_total / 1048576.0);
+            }
+            e.fits = ok;
+            if (!ok)
+                tape_fail("memory budget exceeded at startup:\n" + e.report() +
+                          "\n  note: activations and op workspaces are not part of this "
+                          "check; a runtime allocation failure stops the run with an OOM "
+                          "error instead");
+            return e;
+        }
+
+        // Runtime VRAM pressure warning (85% / 95% of dedicated memory, with
+        // throttling).  Reporting only: the budget gate is the startup check.
         void warn_vram_pressure(const char *tag = nullptr) const
         {
             if constexpr (std::is_same_v<T, float>)
@@ -1057,46 +1173,15 @@ namespace Tape
             return 0;
         }
 
-        MemoryEstimate assert_memory_fits(double max_utilization = 0.9,
-                                          bool include_grads = true,
-                                          bool include_optimizer = true,
-                                          bool include_bf16 = true) const
+        // Graph-based diagnostic only: what the *currently built* graph +
+        // optimizer footprint would take (see estimate_param_memory /
+        // assert_startup_budget for the budget gate, which runs at startup and
+        // allocates nothing).
+        MemoryEstimate estimate_memory_now() const
         {
-            MemoryEstimate e = estimate_memory(include_grads, include_optimizer, include_bf16);
-            const double util = max_utilization <= 0.0 ? 1.0 : max_utilization;
-            bool ok = true;
-            if (device_ == Device::CUDA && e.gpu_total > 0 &&
-                (double)e.device_additional_needed >
-                    (double)e.gpu_free * util)
-                ok = false;
-            if (e.host_available > 0 &&
-                (double)e.host_additional_needed >
-                    (double)e.host_available * util)
-                ok = false;
-            if (device_ == Device::CUDA)
-            {
-                if constexpr (std::is_same_v<T, float>)
-                    cuda_be::backend().warn_vram_pressure(
-                        "memory check");
-                if (e.gpu_total > 0)
-                {
-                    const size_t peak = e.device_total() > e.device_used_by_tape
-                                            ? e.device_total()
-                                            : e.device_used_by_tape;
-                    if ((double)peak > (double)e.gpu_total * 0.85)
-                        std::fprintf(stderr,
-                                     "[Tape][VRAM WARNING] estimated compute-graph peak %.1f MB "
-                                     "is %.0f%% of dedicated GPU memory %.1f MB - it may spill "
-                                     "into shared GPU memory and lose throughput\n",
-                                     (double)peak / 1048576.0,
-                                     (double)peak * 100.0 / (double)e.gpu_total,
-                                     (double)e.gpu_total / 1048576.0);
-                }
-            }
-            e.fits = ok;
-            if (!ok) tape_fail("memory budget exceeded:\n" + e.report());
-            return e;
+            return estimate_memory(true, true, true);
         }
+
         void set_device(Device d)
         {
             if (d == Device::CUDA)
@@ -3187,8 +3272,7 @@ namespace Tape
                                           static_detail::tag_attr<"eps", Tag>(1e-6f)};
             else if constexpr (std::is_same_v<Base, tags::summary>)
                 o->cache = rt::summary_cfg{static_detail::tag_attr<"B", Tag>(1),
-                                           static_detail::tag_attr<"L", Tag>(1),
-                                           static_detail::tag_attr<"mean", Tag>(true)};
+                                           static_detail::tag_attr<"L", Tag>(1)};
             return o;
         }
 
@@ -4111,11 +4195,11 @@ namespace Tape
 
         // ---- inter-layer router plumbing (ops/route.hpp) -------------------
         template <typename T>
-        Var<T> summary(Var<T> x, int B, int L, bool mean = true)
+        Var<T> summary(Var<T> x, int B, int L)
         {
             auto &tp = x.tape();
             auto out = tp.fresh_name("rsum");
-            return tp.run(make_summary<T>(out + "/op", x.key(), out, B, L, mean));
+            return tp.run(make_summary<T>(out + "/op", x.key(), out, B, L));
         }
         template <typename T>
         Var<T> take_col(Var<T> x, std::vector<int64_t> idx)

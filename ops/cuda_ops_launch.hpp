@@ -64,10 +64,8 @@ extern "C"
                                 int C, cudaStream_t s);
     int tape_launch_take_col_bw(const float *g, const int64_t *idx, float *dx, long long rows,
                                 int C, cudaStream_t s);
-    int tape_launch_summary_fw(const float *x, float *y, int B, int L, int D, int mean,
-                               cudaStream_t s);
-    int tape_launch_summary_bw(const float *g, float *dx, int B, int L, int D, int mean,
-                               cudaStream_t s);
+    int tape_launch_summary_fw(const float *x, float *y, int B, int L, int D, cudaStream_t s);
+    int tape_launch_summary_bw(const float *g, float *dx, int B, int L, int D, cudaStream_t s);
     int tape_launch_router_balance_fw(const float *scores, const float *target, const float *hw,
                                       float *y, int B, int G, float scale, cudaStream_t s);
     int tape_launch_router_balance_bw(const float *scores, const float *target, const float *hw,

@@ -636,58 +636,41 @@ extern "C" int tape_launch_take_col_bw(const float *g, const int64_t *idx, float
     TAPE_OPS_END();
 }
 
-extern "C" __global__ void tape_summary_fw_k(const float *x, float *y, int B, int L, int D,
-                                             int mean)
+extern "C" __global__ void tape_summary_fw_k(const float *x, float *y, int B, int L, int D)
 {
     TAPE_PDL_SYNC();
     int b = blockIdx.x;
     if (b >= B) return;
     for (int d = threadIdx.x; d < D; d += blockDim.x)
     {
-        if (!mean)
-        {
-            y[b * D + d] = x[((long long)b * L + L - 1) * D + d];
-        }
-        else
-        {
-            float acc = 0.f;
-            for (int l = 0; l < L; ++l) acc += x[((long long)b * L + l) * D + d];
-            y[b * D + d] = acc / (float)L;
-        }
+        float acc = 0.f;
+        for (int l = 0; l < L; ++l) acc += x[((long long)b * L + l) * D + d];
+        y[b * D + d] = acc / (float)L;
     }
     TAPE_PDL_TRIGGER();
 }
-extern "C" int tape_launch_summary_fw(const float *x, float *y, int B, int L, int D, int mean,
+extern "C" int tape_launch_summary_fw(const float *x, float *y, int B, int L, int D,
                                       cudaStream_t s)
 {
-    if (B > 0) TAPE_PDL_LAUNCH(tape_summary_fw_k, (unsigned)B, 128, 0, s, x, y, B, L, D, mean);
+    if (B > 0) TAPE_PDL_LAUNCH(tape_summary_fw_k, (unsigned)B, 128, 0, s, x, y, B, L, D);
     TAPE_OPS_END();
 }
-extern "C" __global__ void tape_summary_bw_k(const float *g, float *dx, int B, int L, int D,
-                                             int mean)
+extern "C" __global__ void tape_summary_bw_k(const float *g, float *dx, int B, int L, int D)
 {
     TAPE_PDL_SYNC();
     int b = blockIdx.x;
     if (b >= B) return;
-    if (!mean)
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
     {
-        for (int d = threadIdx.x; d < D; d += blockDim.x)
-            dx[((long long)b * L + L - 1) * D + d] += g[b * D + d];
-    }
-    else
-    {
-        for (int d = threadIdx.x; d < D; d += blockDim.x)
-        {
-            float v = g[b * D + d] / (float)L;
-            for (int l = 0; l < L; ++l) dx[((long long)b * L + l) * D + d] += v;
-        }
+        float v = g[b * D + d] / (float)L;
+        for (int l = 0; l < L; ++l) dx[((long long)b * L + l) * D + d] += v;
     }
     TAPE_PDL_TRIGGER();
 }
-extern "C" int tape_launch_summary_bw(const float *g, float *dx, int B, int L, int D, int mean,
+extern "C" int tape_launch_summary_bw(const float *g, float *dx, int B, int L, int D,
                                       cudaStream_t s)
 {
-    if (B > 0) TAPE_PDL_LAUNCH(tape_summary_bw_k, (unsigned)B, 128, 0, s, g, dx, B, L, D, mean);
+    if (B > 0) TAPE_PDL_LAUNCH(tape_summary_bw_k, (unsigned)B, 128, 0, s, g, dx, B, L, D);
     TAPE_OPS_END();
 }
 

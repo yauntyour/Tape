@@ -1338,8 +1338,9 @@ namespace Tape
                 void *p = nullptr;
                 cudaError_t ce = cudaMalloc(&p, bytes);
                 if (ce != cudaSuccess)
-                    tape_fail(std::string("CUDA: out of device memory allocating ") +
-                              std::to_string(bytes) + " bytes (" + cudaGetErrorString(ce) + ")");
+                    tape_oom(std::string("CUDA: out of device memory allocating ") +
+                             std::to_string(bytes) + " bytes (" + cudaGetErrorString(ce) +
+                             "), resident " + std::to_string(resident_bytes_ / 1048576) + " MB");
                 resident_bytes_ += bytes;
                 if (std::getenv("MM_ALLOC_TRACE"))
                     std::fprintf(stderr, "[alloc] cudaMalloc %.2f MB (pool %.1f MB, blocks %zu)\n", (double)bytes/1048576.0, (double)pool_bytes_/1048576.0, free_blocks_.size());
@@ -1966,8 +1967,7 @@ namespace Tape
                 shape_out(*o.out[0], {(size_t)cf.B, (size_t)D});
                 CUdeviceptr x = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
                 DevEntry &y = slot(key(&tp, "t/", okey), (size_t)cf.B * D * sizeof(float));
-                check_launch(tape_launch_summary_fw(cfp(x), fp(y.d), cf.B, cf.L, D,
-                                                    cf.mean ? 1 : 0, stream_),
+                check_launch(tape_launch_summary_fw(cfp(x), fp(y.d), cf.B, cf.L, D, stream_),
                              "tape_summary_fw");
                 wrote(key(&tp, "t/", okey), false);
                 return;
@@ -2888,8 +2888,7 @@ namespace Tape
                 CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
                 DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]),
                                     o.in[0]->size() * sizeof(float));
-                check_launch(tape_launch_summary_bw(cfp(g), fp(dx.d), cf.B, cf.L, D,
-                                                    cf.mean ? 1 : 0, stream_),
+                check_launch(tape_launch_summary_bw(cfp(g), fp(dx.d), cf.B, cf.L, D, stream_),
                              "tape_summary_bw");
                 wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
