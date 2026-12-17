@@ -370,6 +370,128 @@ struct omp_work_scope { /* 设置当前算子的元素数 */ };
 
 ---
 
+### 5.5 元操作与自动融合（可选，`ops/meta.hpp`）
+
+默认关闭；`Tape::set_fusion(true)` 或 `TAPE_FUSE=1` 打开。打开后 `forward()` 先做一次
+**图改写**，把可融的相邻算子折成融合算子，再执行改写后的图。
+
+#### 5.5.1 元操作：把「算子之间的差异」抽出来
+
+融合的难点不是写内核，而是**算子之间到底差在哪**。答案被收拢成一个封闭的元操作集合
+（`meta::EW`，`ops/meta.hpp`）：每个元操作只提供三样东西
+
+```text
+trait<E>::f  (x, z, s)     值            s = 该元的运行期标量（k / lo / hi）
+trait<E>::gx (x, y, z, s)  ∂y/∂x         y = 该元的输出（sigmoid/tanh 的导数要用）
+trait<E>::gz (x, y, z, s)  ∂y/∂z         仅二元元（add/sub/mul/div/add_scale）
+```
+
+目前有 12 个：`scale / clamp / add / sub / mul / div / add_scale` 与
+`relu / silu / sigmoid / tanh / gelu_tanh`。它们**委托给 `ops/elementwise.hpp` 里已有的
+`ew::*_f` 仿函数**，所以数值同源——融合内核与未融合算子逐位一致是构造出来的，不是测出来的。
+
+`f`/`gx` 是编译期内联的模板特化，因此每个 stage 的循环都是紧密可向量化的；
+stage 的**序列**是运行期配置的（动态图只能在构图期发现它），但分派是
+**每个 tile 一次**（`apply_dispatch` 的 switch 摊到 512 个元素上），不是逐元素。
+
+#### 5.5.2 三个算子族共用同一套元操作
+
+| 族 | kind | 形状 | 谁被吸收 |
+|---|---|---|---|
+| `gemm_epi` | `gemm_epi` | `linear/matmul` + epilogue stages | `linear → silu`、`linear → silu → add(residual)` |
+| `ew_chain` | `ew_chain` | 2~3 个逐元素 stage | `silu → scale → clamp`、`mul(x,z) → silu → scale` |
+| `ew_reduce` | `ew_reduce` | 逐元素 stage + `sum_all` | `silu → scale → sum_all` 整个损失头 |
+
+三者都是**tile 内核**：一个 tile（`kTile = 512` 个 float，2 KB）在 stage 之间留在 L1，
+所以 k 段链只读一次输入、写一次输出，而不是走 k 趟内存。`gemm_epi` 复用 `mm::linear_fw`
+/ `mm::linear_bw` 做 GEMM 本体，epilogue 用同一套元操作生成。
+
+#### 5.5.3 为什么改写是「透明」的
+
+每个 stage 的输出都是融合算子的**真实输出张量**，梯度缓冲也照旧被填：
+
+| 契约 | 效果 |
+|---|---|
+| 中间张量的值与舍入 | 内核按该 stage 的 BF16 契约复现（见下） |
+| `t.tensor(mid)` | 与未融合逐位相同 |
+| `t.grad(mid)` | 反向把 `dL/dmid` 累加进它自己的梯度缓冲，语义不变 |
+| 最终输出的舍入 | 跟随最后一个 stage 的精度契约（`op::round_outputs`） |
+
+**BF16 契约必须按「stage」而不是按「算子」记**：一个 BF16 标记的算子会舍入它的
+**输入**（`prepare_inputs`）和**输出**（`forward_cpu` 的 round-after-fw），所以融合的
+stage 内是「按自身标志舍入输入 → 计算 → 舍入输出」。这正是未融合的一对算子做的事，
+也是中间张量能被逐位复现的原因。`op::round_inputs` / `round_outputs` + 元操作里的
+`stage::round` 三者一起表达这条契约；`ExecContext::bf16` 把 tape 的运行期精度策略带进内核
+（`meta::bf16_flag()`），因此 FP32 下不会误舍入。
+
+`tests/fusion.cpp` 对三族各两个精度模式都断言：loss、中间激活、全部梯度 `max|Δ| == 0`。
+
+#### 5.5.4 准入条件（保守，全部满足才融）
+
+1. 用**函数指针**匹配（`a.fw == &mm::linear_fw<T>`、`ew::unary_fw<T, ew::silu_f<T>>`…），
+   不看 `kind` 字符串——`make_*` 工厂不写 kind 而 `flow::` 会写；
+2. 每段相邻、单消费者，链上的中间张量**消费者数 == 1**，且不在
+   `param_names_` / `observed_names_` 里（`t.tensor/t.grad/t.var/t.set/mark_param` 会登记）；
+3. 二元 stage 的第二个操作数必须全程是同一个张量，且它的 BF16 标记要与融合算子的
+   `round_inputs` 一致（否则它的输入舍入无法复现）；
+4. 链长 ≤ 3（`kMaxStages`），`gemm_epi` 的 epilogue ≤ 2 段；
+5. `Device::CUDA` 时，每个 stage 必须是**设备端已实现**的元操作
+   （`meta::cuda_stage`：scale/add/mul/silu/sigmoid/tanh/gelu_tanh）。这一条不是
+   「CUDA 不支持融合」，而是「融合后必须和非融合走同一台设备」：如果某个 stage 在非融合
+   图里是 host 回退（如 sub/div/relu/clamp 目前没有 CUDA 内核），把它塞进设备内核就会
+   换一套数学（host `libm` vs device `__expf`），逐位一致就不成立了；
+6. 非 `forward_replay_`。
+
+被跳过的情形一律保持原图不变；融合幂等（融合后的 op 既不是生产者也不是元操作）。
+
+#### 5.5.5 设备端实现（`ops/cuda_meta.cu`）与性能
+
+三族在 CPU 与 CUDA 上都有内核，且两边都保持「fused ≡ unfused 逐位相等」。设备端有三条
+硬约束，也正好是让融合真正变成正收益的三处调优：
+
+1. **stage 数学逐字照搬非融合内核**（含**乘法结合序**：`silu_bw` 是 `(g*s)*(1+x-x*s)`，
+   不是 `g*(s*(...))`；sigmoid 是 `(g*y)*(1-y)`）。差一个结合序就是 1 ULP。
+2. **反向按需读操作数**：`scale`/`add` 的导数是常数，用不到 `x`/`y`。设备端 `tape_stage_back`
+   是运行期 switch，编译器没法像 CPU 模板那样 DCE 掉多余读取——无条件读会让 3 段链的
+   反向多 40% 读流量，直接把融合变成负收益（`tape_stage_needs` 位掩码按需加载）。
+3. **反向按 k 展开**：`o[j]` / `S[j]` 这种运行期下标的局部数组在设备上会落到 local memory，
+   实测把 3 段链的反向拖慢近一倍；改成 `k==3/2/1` 三分支后消失。
+4. `gemm_epi` 的 epilogue 用 **2D grid**（列由 `blockIdx.x*blockDim.x+threadIdx.x` 给出），
+   避免逐元素的 64 位 `i % cols` 取 bias。
+5. `ew_reduce` 把**归约融进链内核**（`tape_launch_ew_reduce_fw`）：分块与累加顺序与
+   `tape_sum_all_part_k` 完全一致（每块连续 chunk、线程跨步 double 累加、同样的树），
+   所以结果逐位相同，但最后一段输出只读一次。块数上限也从 64 提到 1024——64 块时该内核
+   只有约 20% 占用率，反而跑不过非融合。
+
+**A/B 基准**：`tools/bench_fusion.cpp`（CPU 默认，`--gpu` 走设备，`--fw` 只测正向，
+`--iters N`）。每个配置跑 5 轮取中位数，低于 1.00x 会打印 `REGRESSION` 并以非零退出。
+当前实测（RTX 5060 Ti / 8 线程 CPU，bf16）：
+
+| 配置 | CPU | GPU |
+|---|---:|---:|
+| `linear → silu` B=64 D=512 ×4 | 1.10x | 1.17x |
+| `linear → silu` B=256 D=1024 ×4 | 1.00x（GEMM 主导） | 1.04x |
+| `silu → scale → clamp` 512×512 | 1.23x | 1.07x |
+| `silu → scale → clamp` 4096×1024 | 1.22x | 1.03x |
+| `silu → scale → sum_all` 256K | 1.23x | 1.02x |
+| `silu → scale → sum_all` 4M | 1.24x | 1.12x |
+
+CPU 侧还有一处结构性差异：`ew_chain`/`ew_reduce` 的 CPU 内核按 **tile（2 KB）· stage 外层**
+组织，switch 摊到 512 个元素上；设备端是一条线程走完整条链（值留在寄存器里）。
+
+#### 5.5.6 使用位置与限制
+
+- **`add()`/`model::load` 构建 → `forward()`**：融合生效（`Eager`/`Async`/`Hybrid` 都可）。
+- **`run()` 直接构图**（`Eager` 策略下的 `x | flow::linear | flow::silu`）：算子已经边建边跑，
+  只有随后再调 `forward()` 时才会融合重执行。要一次成型，用 `Policy::Async`
+  （`run()` 只记录、`forward()` 才执行）。
+- 归约目前只吸收 `sum_all`；`sum_axis`/`mean_rows` 需要「轴是不是最后一维」的判断，
+  而改写发生在形状未知的构图期，`ew_reduce::red == 1` 已备好但未启用。
+- 收益来自「少 k-1 趟内存访问 + 少 k-1 次算子调度」。GEMM 本体仍是同一个（BLAS 还是 BLAS），
+  所以大 GEMM 配置下收益小、逐元素/小 batch 配置下收益大；GPU 侧还要靠 cuBLASLt epilogue。
+
+---
+
 ## 6. 精度模型：BF16 计算 + FP32 存储
 
 训练默认行为：
@@ -715,7 +837,10 @@ vcpkg OpenBLAS（`ctest` 17/17，含真实 GPU 对齐）、Windows + MinGW g++ �
   族、部分组合算子仍回退 CPU 并同步。
 - CUDA Graph 与 cuBLASLt 已在用（`TAPE_CUDA_GRAPH=0` 可关）；剩下最大的 GPU 收益点是
   BF16 tensor-core GEMM（`cublasGemmEx` + `CUDA_R_16BF`）与 cuBLASLt 的 fused epilogue /
-  split-K。
+  split-K。`linear` 目前是 GEMM + `bias_add` + `round_bf16` 三次 launch，用
+  `CUBLASLT_MATMUL_DESC_EPILOGUE` 可以收成一次；`ops/meta.hpp`（§5.5）的三族融合算子
+  `gemm_epi` / `ew_chain` / `ew_reduce` 已经带上设备内核（`ops/cuda_meta.cu`），
+  `linear → silu` 在 GPU 上已从 4 次 launch 降到 2 次（cuBLASLt GEMM + 一次 epilogue pass）。
 - MHA 的 CUDA 内核是正确性优先的在线 softmax 实现，长序列解码还缺 flash-attention 快路径。
 - 线性注意力仍是逐时间步递推；chunked / WY 表示可进一步提升长序列吞吐。
 - 优化器状态尚未做 checkpoint 序列化；多卡/分布式不在当前范围。

@@ -468,7 +468,8 @@ parallel/
 tests/                   # 9 组算子/优化器测试 + 数据并行 + 文本/多模态 + 内核宿主模拟（emu/）
                          #   + CUDA 对齐（cuda_parity / cuda_vision_parity，需 TAPE_ENABLE_CUDA）
                          #   + run_tests.sh（g++/MinGW CPU-only 脚本版）
-tools/                   # 基准与绘图脚本（bench_tape/bench_torch/plot_benchmark、bench_text、tf32_probe）
+tools/                   # 基准与绘图脚本（bench_tape/bench_torch/plot_benchmark、bench_text、
+                         #   bench_fusion：融合 on/off 的 A/B 基准、tf32_probe）
 example/                 # example1..5（GPT/模型包/MoE/线性注意力/优化器）+ PyTorch 校验 + 架构图/基准图
 docs/                    # 设计指南、CUDA 后端、数据并行、文本与多模态、模型包、工具集、基准报告
 ```
@@ -576,6 +577,19 @@ python tools/plot_benchmark.py --data tools/bench_results.json --out example/ben
 - `tape_mha_*` 是「正确性优先」的实现：一个 block 负责一行 query/key，块内 128 线程分摊
   键（或查询）轴，在线 softmax 只保留 `lse`/`D` 两个 S 维向量。视觉塔规模下够用，
   长序列解码的 flash-attention 快路径尚未实现；`head_dim` 上限 1024（每线程 8 个累加器）。
+- 算子融合是**可选**的（`Tape::set_fusion(true)` / `TAPE_FUSE=1`，默认关）：把算子之间的
+  差异抽成**元操作**（`ops/meta.hpp`，12 个：scale/clamp/add/sub/mul/div/add_scale 与
+  relu/silu/sigmoid/tanh/gelu_tanh），再由同一套元操作生成三类融合算子 —— `gemm_epi`
+  （linear/matmul + epilogue，含 residual add）、`ew_chain`（2~3 段逐元素链）、
+  `ew_reduce`（逐元素链 + `sum_all`）。图改写发生在 `forward()` 时刻
+  （`add()`/`model::load`/`Async` 构建的图是标准用法；`run()` 边建边跑的 Eager 图要显式
+  再调一次 `forward()`）。fused 与 unfused 的 loss / 中间激活 / 全部梯度**逐位相等**，
+  `tests/fusion.cpp` 对三族 × FP32/BF16 都断言 `max|Δ| == 0`。三族在 CPU 与 CUDA 上都已
+  实现（设备内核 `ops/cuda_meta.cu`，stage 数学与 `tape_*_fw/bw` 逐位同源；`sum_all` 也
+  顺带补了 CUDA 版本），CUDA 设备上同样逐位对齐。收益由 `tools/bench_fusion.cpp` 做
+  on/off A/B 对比（`--gpu` 走设备，5 轮取中位数，低于 1.00x 即报 REGRESSION 并返回非零），
+  当前 CPU/GPU 全部配置 1.00x–1.24x；机制、准入条件与几处让它变成正收益的设备端调优见
+  [设计指南](docs/design_guide.md) §5.5。
 - 分词器的预分词是 HF 正则的**专用实现**（不是通用 PCRE/Oniguruma 引擎）：ByteLevel /
   Qwen2-3 `\p{L}\p{M}` / SentencePiece 三类之外的 `pre_tokenizer` 组合会走近似回退；
   这三类的 `normalizer`（NFC、`Replace(" "->"▁")`）已按 `tokenizer.json` 生效。

@@ -170,8 +170,10 @@ namespace Tape
     template <typename T>
     op<T> make_sum_all(std::string n, std::string x, std::string y)
     {
-        return make_op<T>(std::move(n), {std::move(x)}, {std::move(y)},
-                          &rd::sum_all_fw<T>, &rd::sum_all_bw<T>, dtype_t::Float32);
+        auto o = make_op<T>(std::move(n), {std::move(x)}, {std::move(y)},
+                            &rd::sum_all_fw<T>, &rd::sum_all_bw<T>, dtype_t::Float32);
+        o.kind = "sum_all";
+        return o;
     }
     template <typename T>
     op<T> make_sum_axis(std::string n, std::string x, std::string y, int axis)

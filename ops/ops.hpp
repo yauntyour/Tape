@@ -137,6 +137,11 @@ namespace Tape
         std::span<tensor_t *> gout;
         std::any *cache = nullptr;
         const BackwardConfig *bcfg = nullptr;
+        // Tape's BF16-autocast policy at call time.  The engine rounds BF16-tagged
+        // op outputs after the kernel returns, so a fused op that has to reproduce
+        // an *intermediate* rounding point inside its own kernel (see ops/fused.hpp)
+        // needs to know whether that rounding is in effect.
+        bool bf16 = false;
     };
 
     template <typename T>
@@ -247,7 +252,7 @@ namespace Tape
     // Semantic operator kinds generated from one X-macro table: the enum,
     // string -> id resolver, id -> name and dispatch validators stay in sync
     // without reflection (MSVC 19.52 has no P2996 <meta> yet).
-#define TAPE_OP_KIND_LIST(X)     X(add) X(bias_add) X(ce_head) X(embedding) X(expand_heads) X(fcda) X(fcda_erase)     X(fcda_step) X(gather) X(gelu) X(gelu_tanh) X(heads_merge) X(heads_split) X(layernorm) X(linear)     X(linear_ce) X(matmul) X(mha) X(moa) X(mul) X(rmsnorm) X(router_balance) X(row_scale)     X(scalar_scale) X(scale) X(scatter) X(sigmoid) X(silu) X(softmax) X(split_qkv) X(summary)     X(swiglu) X(take_col) X(tanh) X(unit_norm_heads) X(reshape) X(vision_patch_embed)     X(vision_pos_embed) X(vision_rope)
+#define TAPE_OP_KIND_LIST(X)     X(add) X(bias_add) X(ce_head) X(embedding) X(ew_chain) X(ew_reduce) X(expand_heads) X(fcda) X(fcda_erase)     X(fcda_step) X(gather) X(gelu) X(gelu_tanh) X(gemm_epi) X(heads_merge) X(heads_split) X(layernorm) X(linear)     X(linear_ce) X(matmul) X(mha) X(moa) X(mul) X(rmsnorm) X(router_balance) X(row_scale)     X(scalar_scale) X(scale) X(scatter) X(sigmoid) X(silu) X(softmax) X(split_qkv) X(summary)     X(sum_all) X(swiglu) X(take_col) X(tanh) X(unit_norm_heads) X(reshape) X(vision_patch_embed)     X(vision_pos_embed) X(vision_rope)
 
     enum class OK : uint16_t
     {
@@ -317,6 +322,17 @@ namespace Tape
         dtype_t min_dtype = dtype_t::Float32;   // lowest tolerated precision
         dtype_t compute_dtype = dtype_of<T>();  // designed compute precision
 
+        // Whether the engine rounds this op's outputs under BF16 autocast.  Every
+        // BF16-tagged op is rounded; a fused op whose *last* stage is an
+        // FP32-compute element-wise op (linear->silu) inherits the BF16 input
+        // rounding of its GEMM stage but must leave the epilogue output in FP32,
+        // exactly like the unfused pair does.
+        bool round_outputs = true;
+        // ... and whether it rounds its inputs.  A fused op whose *first* stage is
+        // an FP32-compute op must not, and does the intermediate rounding itself
+        // (see ops/meta.hpp).
+        bool round_inputs = true;
+
         std::any cache;                         // fw -> bw state
 
         // Optional hook that lets the engine keep an op's state across graph
@@ -325,7 +341,8 @@ namespace Tape
         // rebuild would re-allocate them on every microbatch.
         void (*adopt)(std::any &keep, std::any &&fresh) = nullptr;
 
-        ExecContext<T> make_ctx(const BackwardConfig *bcfg = nullptr) noexcept
+        ExecContext<T> make_ctx(const BackwardConfig *bcfg = nullptr,
+                                bool bf16 = false) noexcept
         {
             tensor_t **inp = in_eff.empty() ? in.data() : in_eff.data();
             return ExecContext<T>{
@@ -334,7 +351,8 @@ namespace Tape
                 std::span<tensor_t *>(gin.data(), gin.size()),
                 std::span<tensor_t *>(gout.data(), gout.size()),
                 &cache,
-                bcfg};
+                bcfg,
+                bf16};
         }
     };
 
@@ -509,6 +527,7 @@ namespace Tape
 // ============================================================================
 #include "elementwise.hpp"
 #include "matmul.hpp"
+#include "meta.hpp"
 #include "norm.hpp"
 #include "softmax.hpp"
 #include "loss.hpp"

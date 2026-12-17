@@ -40,6 +40,7 @@
 
 #include "cuda_launch.hpp"
 #include "cuda_ops_launch.hpp"
+#include "cuda_meta_launch.hpp"
 #include "cuda_pdl.cuh"
 
 // Compile-time limit for cached CUDA Graph executables.  With a static forward
@@ -636,6 +637,9 @@ namespace Tape
                 case OK::row_scale: case OK::scalar_scale: case OK::take_col:
                 case OK::summary: case OK::router_balance: case OK::fcda_erase:
                 case OK::fcda: case OK::fcda_step: case OK::moa:
+                // Fused meta-operator families (ops/cuda_meta.cu) + the reduction
+                // they compose with.
+                case OK::sum_all: case OK::ew_chain: case OK::ew_reduce: case OK::gemm_epi:
                 // Multimodal / text-side operators (ops/cuda_vision.cu).
                 case OK::gelu: case OK::layernorm: case OK::reshape:
                 case OK::vision_patch_embed: case OK::vision_pos_embed: case OK::vision_rope:
@@ -1454,6 +1458,30 @@ namespace Tape
             if (t.shape() != sh) t = tensor_f::meta(sh);
         }
 
+        // meta::stage -> the POD the fused kernels take (cuda_meta_launch.hpp)
+        inline void meta_desc(const std::vector<meta::stage> &st, tape_stage_desc out[3], int &k)
+        {
+            k = (int)st.size();
+            for (int i = 0; i < 3; ++i)
+            {
+                out[i] = tape_stage_desc{0, 0.f, 0.f, 0.f, 0};
+                if (i < k)
+                    out[i] = tape_stage_desc{(int)st[i].op, st[i].k, st[i].lo, st[i].hi,
+                                             st[i].round ? 1 : 0};
+            }
+        }
+        // Block count for the deterministic two-phase sum_all.  Capped high enough
+        // that a large reduction still fills the GPU (a 64-block cap left the fused
+        // chain+reduce kernel at ~20% occupancy); the per-block chunk never drops
+        // below 4096 elements, so small reductions stay in a handful of blocks.
+        inline int sum_all_blocks(long long n)
+        {
+            long long b = (n + 4095) / 4096;
+            if (b < 1) b = 1;
+            if (b > 1024) b = 1024;
+            return (int)b;
+        }
+
         template <typename TapeT>
         inline void Backend::forward(TapeT &tp, op<float> &o)
         {
@@ -2254,6 +2282,152 @@ namespace Tape
                              "tape_moa_aux_fw");
                 wrote(key(&tp, "t/", o.out_names[0]), false);
                 wrote(key(&tp, "t/", o.out_names[1]), false);
+                return;
+            }
+            // ---- fused meta-operator families (ops/meta.hpp, cuda_meta.cu) ----
+            if (op_kind_id(o) == (uint16_t)OK::sum_all)
+            {
+                shape_out(*o.out[0], {1});
+                const size_t n = o.in[0]->size();
+                CUdeviceptr x = eff(tp, o, 0, bf16);
+                DevEntry &y = slot(key(&tp, "t/", okey), sizeof(float));
+                const int nb = sum_all_blocks((long long)n);
+                DevEntry &part = slot(key(&tp, "rd/", o.name + "/p"), (size_t)nb * sizeof(double));
+                check_launch(tape_launch_sum_all_fw(cfp(x), reinterpret_cast<double *>(vp(part.d)),
+                                                    nb, fp(y.d), (long long)n, stream_),
+                             "tape_sum_all_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::ew_chain ||
+                op_kind_id(o) == (uint16_t)OK::ew_reduce)
+            {
+                const bool reduce = op_kind_id(o) == (uint16_t)OK::ew_reduce;
+                auto &ms = state_cref<meta::ew_state<float>>(o.cache);
+                const int k = (int)ms.stages.size();
+                if (k < 1 || k > 3) tape_fail("CUDA: fused chain with a bad stage count");
+                const size_t n = o.in[0]->size();
+                const std::vector<size_t> sh = o.in[0]->shape();
+                for (size_t i = 0; i < o.out.size(); ++i)
+                    shape_out(*o.out[i], (reduce && i == 0) ? std::vector<size_t>{1} : sh);
+                CUdeviceptr px = eff(tp, o, 0, bf16 && o.round_inputs);
+                CUdeviceptr pz = o.in.size() > 1 ? eff(tp, o, 1, bf16 && o.round_inputs)
+                                                 : (CUdeviceptr)0;
+                CUdeviceptr d[3] = {0, 0, 0};
+                for (int j = 0; j < k; ++j)
+                {
+                    // ew_chain : the last stage writes y (out[0]), the others the mids
+                    // ew_reduce: every stage output is a mid, y is the reduction
+                    const size_t idx = reduce ? (size_t)(1 + j)
+                                              : ((j == k - 1) ? (size_t)0 : (size_t)(1 + j));
+                    d[j] = slot(key(&tp, "t/", o.out_names[idx]), n * sizeof(float)).d;
+                }
+                tape_stage_desc sd[3];
+                int kk = 0;
+                meta_desc(ms.stages, sd, kk);
+                if (reduce)
+                {
+                    // chain + reduction partials in ONE kernel (same decomposition and
+                    // accumulation order as the unfused sum_all), then the ordered final
+                    // reduce: the last stage's output is read once instead of twice.
+                    DevEntry &y = slot(key(&tp, "t/", okey), sizeof(float));
+                    const int nb = sum_all_blocks((long long)n);
+                    DevEntry &part =
+                        slot(key(&tp, "rd/", o.name + "/p"), (size_t)nb * sizeof(double));
+                    check_launch(tape_launch_ew_reduce_fw(
+                                     cfp(px), pz ? cfp(pz) : nullptr,
+                                     d[0] ? fp(d[0]) : nullptr, d[1] ? fp(d[1]) : nullptr,
+                                     d[2] ? fp(d[2]) : nullptr,
+                                     reinterpret_cast<double *>(vp(part.d)), nb, sd[0], sd[1],
+                                     sd[2], k, bf16 ? 1 : 0, (long long)n, stream_),
+                                 "tape_ew_reduce_fw");
+                    check_launch(tape_launch_sum_all_final(
+                                     reinterpret_cast<const double *>(vp(part.d)), nb, fp(y.d),
+                                     stream_),
+                                 "tape_sum_all_final");
+                    wrote(key(&tp, "t/", okey), false);
+                }
+                else
+                {
+                    check_launch(tape_launch_ew_chain_fw(cfp(px), pz ? cfp(pz) : nullptr,
+                                                         d[0] ? fp(d[0]) : nullptr,
+                                                         d[1] ? fp(d[1]) : nullptr,
+                                                         d[2] ? fp(d[2]) : nullptr, sd[0], sd[1],
+                                                         sd[2], k, bf16 ? 1 : 0, (long long)n,
+                                                         stream_),
+                                 "tape_ew_chain_fw");
+                }
+                for (int j = 0; j < k; ++j)
+                {
+                    const size_t idx = reduce ? (size_t)(1 + j)
+                                              : ((j == k - 1) ? (size_t)0 : (size_t)(1 + j));
+                    wrote(key(&tp, "t/", o.out_names[idx]), bf16 && ms.stages[j].round);
+                }
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::gemm_epi)
+            {
+                auto &ms = state_cref<meta::ew_state<float>>(o.cache);
+                const int k = (int)ms.stages.size();
+                size_t M = 0, K = 0, N = 0;
+                if (ms.producer == 0)
+                {
+                    const auto &xs = o.in[0]->shape();
+                    const auto &ws = o.in[1]->shape();
+                    M = xs[0];
+                    K = xs[1];
+                    N = ws[0];
+                }
+                else
+                {
+                    const auto &as = o.in[0]->shape();
+                    const auto &bs = o.in[1]->shape();
+                    M = as[0];
+                    K = as[1];
+                    N = bs[1];
+                }
+                const std::vector<size_t> sh{M, N};
+                for (auto *po : o.out) shape_out(*po, sh);
+                const size_t nel = M * N;
+                CUdeviceptr mid = slot(key(&tp, "t/", o.out_names[1]), nel * sizeof(float)).d;
+                // the producer GEMM, without the bias (the epilogue pass adds it)
+                CUdeviceptr g0 = eff(tp, o, 0, bf16 && o.round_inputs);
+                CUdeviceptr g1 = eff(tp, o, 1, bf16 && o.round_inputs);
+                if (ms.producer == 0)
+                    gemm(1 /*T*/, 0, (int)N, (int)M, (int)K, g1, (int)K, g0, (int)K, 0.f, mid,
+                         (int)N);
+                else
+                    gemm(0, 0, (int)N, (int)M, (int)K, g1, (int)N, g0, (int)K, 0.f, mid, (int)N);
+                CUdeviceptr pb = ms.bias_slot >= 0
+                                     ? eff(tp, o, (size_t)ms.bias_slot, bf16 && o.round_inputs)
+                                     : (CUdeviceptr)0;
+                CUdeviceptr pz = ms.z_slot >= 0
+                                     ? eff(tp, o, (size_t)ms.z_slot, bf16 && o.round_inputs)
+                                     : (CUdeviceptr)0;
+                CUdeviceptr d[3] = {0, 0, 0};
+                for (int j = 0; j < k; ++j)
+                {
+                    const size_t idx = (j == k - 1) ? (size_t)0 : (size_t)(2 + j);
+                    d[j] = slot(key(&tp, "t/", o.out_names[idx]), nel * sizeof(float)).d;
+                }
+                tape_stage_desc sd[3];
+                int kk = 0;
+                meta_desc(ms.stages, sd, kk);
+                check_launch(tape_launch_gemm_epi_epilogue(fp(mid), pb ? cfp(pb) : nullptr,
+                                                           (int)N, pz ? cfp(pz) : nullptr,
+                                                           d[0] ? fp(d[0]) : nullptr,
+                                                           d[1] ? fp(d[1]) : nullptr,
+                                                           d[2] ? fp(d[2]) : nullptr, sd[0],
+                                                           sd[1], sd[2], k,
+                                                           ms.gemm_round ? 1 : 0, bf16 ? 1 : 0,
+                                                           (long long)nel, stream_),
+                             "tape_gemm_epi_epilogue");
+                wrote(key(&tp, "t/", o.out_names[1]), bf16 && ms.gemm_round);
+                for (int j = 0; j < k; ++j)
+                {
+                    const size_t idx = (j == k - 1) ? (size_t)0 : (size_t)(2 + j);
+                    wrote(key(&tp, "t/", o.out_names[idx]), bf16 && ms.stages[j].round);
+                }
                 return;
             }
             tape_fail("CUDA backend: unsupported forward op '" + o.kind + "'");
@@ -3207,6 +3381,201 @@ namespace Tape
                 if (gp[0]) gemm(0, 0, D, N, E, ip[1], D, dl_up.d, E, 1.f, gp[0], D);
                 for (size_t i = 0; i < gp.size(); ++i)
                     if (gp[i]) wrote(key(&tp, "g/", o.in_names[i]), false);
+                return;
+            }
+            // ---- fused meta-operator families (ops/meta.hpp, cuda_meta.cu) ----
+            if (op_kind_id(o) == (uint16_t)OK::sum_all)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const size_t n = o.in[0]->size();
+                CUdeviceptr g = grad_ptr(tp, o.out_names[0]);
+                DevEntry &dx = slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float));
+                check_launch(tape_launch_sum_all_bw(fp(dx.d), cfp(g), (long long)n, stream_),
+                             "tape_sum_all_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::ew_chain ||
+                op_kind_id(o) == (uint16_t)OK::ew_reduce)
+            {
+                if (o.gout.empty() || !o.gout[0]) return;
+                const bool reduce = op_kind_id(o) == (uint16_t)OK::ew_reduce;
+                auto &ms = state_cref<meta::ew_state<float>>(o.cache);
+                const int k = (int)ms.stages.size();
+                const size_t n = o.in[0]->size();
+                CUdeviceptr px = eff(tp, o, 0, bf16 && o.round_inputs);
+                CUdeviceptr pz = o.in.size() > 1 ? eff(tp, o, 1, bf16 && o.round_inputs)
+                                                 : (CUdeviceptr)0;
+                CUdeviceptr od[3] = {0, 0, 0}, gm[3] = {0, 0, 0};
+                CUdeviceptr gy = 0;
+                std::vector<size_t> gmid_idx;
+                if (reduce)
+                {
+                    // dL/d(last stage output) = broadcast(dL/dloss)
+                    const size_t li = (size_t)k; // out_names[1 + (k - 1)]
+                    gy = slot(key(&tp, "g/", o.out_names[li]), n * sizeof(float)).d;
+                    CUdeviceptr gsel = grad_ptr(tp, o.out_names[0]);
+                    check_launch(tape_launch_sum_all_bw(fp(gy), cfp(gsel), (long long)n, stream_),
+                                 "tape_sum_all_bw");
+                    wrote(key(&tp, "g/", o.out_names[li]), false);
+                    for (int j = 0; j < k; ++j)
+                    {
+                        od[j] = slot(key(&tp, "t/", o.out_names[1 + (size_t)j]),
+                                     n * sizeof(float)).d;
+                        if (j < k - 1)
+                        {
+                            gm[j] = slot(key(&tp, "g/", o.out_names[1 + (size_t)j]),
+                                         n * sizeof(float)).d;
+                            gmid_idx.push_back(1 + (size_t)j);
+                        }
+                    }
+                }
+                else
+                {
+                    gy = grad_ptr(tp, o.out_names[0]);
+                    for (int j = 0; j < k; ++j)
+                    {
+                        const size_t idx = (j == k - 1) ? (size_t)0 : (size_t)(1 + j);
+                        od[j] = slot(key(&tp, "t/", o.out_names[idx]), n * sizeof(float)).d;
+                        if (j < k - 1 && o.gout.size() > idx && o.gout[idx])
+                        {
+                            gm[j] = slot(key(&tp, "g/", o.out_names[idx]), n * sizeof(float)).d;
+                            gmid_idx.push_back(idx);
+                        }
+                    }
+                }
+                CUdeviceptr dx = (o.gin.size() > 0 && o.gin[0])
+                                     ? slot(key(&tp, "g/", o.in_names[0]), n * sizeof(float)).d
+                                     : (CUdeviceptr)0;
+                CUdeviceptr dz = (o.gin.size() > 1 && o.gin[1])
+                                     ? slot(key(&tp, "g/", o.in_names[1]), n * sizeof(float)).d
+                                     : (CUdeviceptr)0;
+                tape_stage_desc sd[3];
+                int kk = 0;
+                meta_desc(ms.stages, sd, kk);
+                check_launch(tape_launch_ew_chain_bw(
+                                 cfp(px), pz ? cfp(pz) : nullptr,
+                                 od[0] ? cfp(od[0]) : nullptr, od[1] ? cfp(od[1]) : nullptr,
+                                 od[2] ? cfp(od[2]) : nullptr, cfp(gy),
+                                 gm[0] ? fp(gm[0]) : nullptr, gm[1] ? fp(gm[1]) : nullptr,
+                                 dx ? fp(dx) : nullptr, dz ? fp(dz) : nullptr, sd[0], sd[1], sd[2],
+                                 k, bf16 ? 1 : 0, (long long)n, stream_),
+                             "tape_ew_chain_bw");
+                for (size_t idx : gmid_idx) wrote(key(&tp, "g/", o.out_names[idx]), false);
+                if (dx) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (dz) wrote(key(&tp, "g/", o.in_names[1]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::gemm_epi)
+            {
+                if (o.gout.empty() || !o.gout[0]) return;
+                auto &ms = state_cref<meta::ew_state<float>>(o.cache);
+                const int k = (int)ms.stages.size();
+                size_t M = 0, K = 0, N = 0;
+                if (ms.producer == 0)
+                {
+                    const auto &xs = o.in[0]->shape();
+                    const auto &ws = o.in[1]->shape();
+                    M = xs[0];
+                    K = xs[1];
+                    N = ws[0];
+                }
+                else
+                {
+                    const auto &as = o.in[0]->shape();
+                    const auto &bs = o.in[1]->shape();
+                    M = as[0];
+                    K = as[1];
+                    N = bs[1];
+                }
+                const size_t nel = M * N;
+                CUdeviceptr pm = slot(key(&tp, "t/", o.out_names[1]), nel * sizeof(float)).d;
+                CUdeviceptr gy = grad_ptr(tp, o.out_names[0]);
+                CUdeviceptr dmid = slot(key(&tp, "g/", o.out_names[1]), nel * sizeof(float)).d;
+                CUdeviceptr pz = ms.z_slot >= 0
+                                     ? eff(tp, o, (size_t)ms.z_slot, bf16 && o.round_inputs)
+                                     : (CUdeviceptr)0;
+                CUdeviceptr dz =
+                    (ms.z_slot >= 0 && o.gin.size() > (size_t)ms.z_slot && o.gin[ms.z_slot])
+                        ? slot(key(&tp, "g/", o.in_names[ms.z_slot]), nel * sizeof(float)).d
+                        : (CUdeviceptr)0;
+                CUdeviceptr od[3] = {0, 0, 0}, gm[3] = {0, 0, 0};
+                std::vector<size_t> gmid_idx;
+                for (int j = 0; j < k; ++j)
+                {
+                    const size_t idx = (j == k - 1) ? (size_t)0 : (size_t)(2 + j);
+                    od[j] = slot(key(&tp, "t/", o.out_names[idx]), nel * sizeof(float)).d;
+                    if (j < k - 1 && o.gout.size() > idx && o.gout[idx])
+                    {
+                        gm[j] = slot(key(&tp, "g/", o.out_names[idx]), nel * sizeof(float)).d;
+                        gmid_idx.push_back(idx);
+                    }
+                }
+                tape_stage_desc sd[3];
+                int kk = 0;
+                meta_desc(ms.stages, sd, kk);
+                check_launch(tape_launch_ew_chain_bw(
+                                 cfp(pm), pz ? cfp(pz) : nullptr,
+                                 od[0] ? cfp(od[0]) : nullptr, od[1] ? cfp(od[1]) : nullptr,
+                                 od[2] ? cfp(od[2]) : nullptr, cfp(gy),
+                                 gm[0] ? fp(gm[0]) : nullptr, gm[1] ? fp(gm[1]) : nullptr,
+                                 fp(dmid), dz ? fp(dz) : nullptr, sd[0], sd[1], sd[2], k,
+                                 bf16 ? 1 : 0, (long long)nel, stream_),
+                             "tape_ew_chain_bw");
+                // dmid now holds dL/dmid0 — the producer's incoming gradient
+                wrote(key(&tp, "g/", o.out_names[1]), false);
+                for (size_t idx : gmid_idx) wrote(key(&tp, "g/", o.out_names[idx]), false);
+                if (dz) wrote(key(&tp, "g/", o.in_names[ms.z_slot]), false);
+                CUdeviceptr gx = eff(tp, o, 0, bf16 && o.round_inputs);
+                CUdeviceptr gw = eff(tp, o, 1, bf16 && o.round_inputs);
+                if (ms.producer == 0)
+                {
+                    if (o.gin.size() > 0 && o.gin[0])
+                    {
+                        CUdeviceptr d =
+                            slot(key(&tp, "g/", o.in_names[0]), M * K * sizeof(float)).d;
+                        gemm(0, 0, (int)K, (int)M, (int)N, gw, (int)K, dmid, (int)N, 1.f, d,
+                             (int)K);
+                        wrote(key(&tp, "g/", o.in_names[0]), false);
+                    }
+                    if (o.gin.size() > 1 && o.gin[1])
+                    {
+                        CUdeviceptr d =
+                            slot(key(&tp, "g/", o.in_names[1]), N * K * sizeof(float)).d;
+                        gemm(0, 1, (int)K, (int)N, (int)M, gx, (int)K, dmid, (int)N, 1.f, d,
+                             (int)K);
+                        wrote(key(&tp, "g/", o.in_names[1]), false);
+                    }
+                    if (ms.bias_slot >= 0 && o.gin.size() > (size_t)ms.bias_slot &&
+                        o.gin[ms.bias_slot])
+                    {
+                        CUdeviceptr db =
+                            slot(key(&tp, "g/", o.in_names[ms.bias_slot]), N * sizeof(float)).d;
+                        check_launch(tape_launch_bias_db(cfp(dmid), fp(db), (int)M, (int)N,
+                                                         stream_),
+                                     "tape_bias_db");
+                        wrote(key(&tp, "g/", o.in_names[ms.bias_slot]), false);
+                    }
+                }
+                else
+                {
+                    if (o.gin.size() > 0 && o.gin[0])
+                    {
+                        CUdeviceptr da =
+                            slot(key(&tp, "g/", o.in_names[0]), M * K * sizeof(float)).d;
+                        gemm(1, 0, (int)K, (int)M, (int)N, gw, (int)N, dmid, (int)N, 1.f, da,
+                             (int)K);
+                        wrote(key(&tp, "g/", o.in_names[0]), false);
+                    }
+                    if (o.gin.size() > 1 && o.gin[1])
+                    {
+                        CUdeviceptr db =
+                            slot(key(&tp, "g/", o.in_names[1]), K * N * sizeof(float)).d;
+                        gemm(0, 1, (int)K, (int)N, (int)M, gx, (int)K, dmid, (int)N, 1.f, db,
+                             (int)N);
+                        wrote(key(&tp, "g/", o.in_names[1]), false);
+                    }
+                }
                 return;
             }
             tape_fail("CUDA backend: unsupported backward op '" + o.kind + "'");

@@ -351,7 +351,8 @@ embedding, gather, scatter, take_col, ce_head, linear_ce, tanh, sigmoid,
 mul, scale, swiglu, softmax, split_qkv, heads_split, heads_merge,
 unit_norm_heads, expand_heads, row_scale, scalar_scale, summary,
 router_balance, fcda_erase, fcda, moa,
-mha, reshape, vision_patch_embed, vision_pos_embed, vision_rope
+mha, reshape, vision_patch_embed, vision_pos_embed, vision_rope,
+sum_all, ew_chain, ew_reduce, gemm_epi
 ```
 
 两条例外规则：

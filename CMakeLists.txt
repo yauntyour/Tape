@@ -526,6 +526,7 @@ if(TAPE_ENABLE_CUDA)
         ops/cuda_ops.cu
         ops/cuda_ops2.cu
         ops/cuda_vision.cu
+        ops/cuda_meta.cu
     )
     set_target_properties(TapeCuda PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(TapeCuda PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -564,7 +565,7 @@ if(TAPE_BUILD_TESTS)
 
     set(TAPE_TEST_PROGRAMS
         test test2 test3 test4 test5 test6 test7 test8 test9
-        model_package utilities linear_ce dp_threads text_multimodal)
+        model_package utilities linear_ce dp_threads text_multimodal fusion)
     if(TAPE_ENABLE_CUDA)
         # Both need the nvcc-compiled kernels: cuda_parity for the forward
         # graph, cuda_vision_parity for the multimodal/text operators.
@@ -615,6 +616,10 @@ if(TAPE_BUILD_TESTS)
     # Tokenizer / chat-template / image-preprocessing micro-benchmark (not a test).
     add_executable(tape_bench_text tools/bench_text.cpp)
     target_link_libraries(tape_bench_text PRIVATE Tape::Tape)
+
+    # Fusion on/off A/B benchmark for the three meta-operator families.
+    add_executable(tape_bench_fusion tools/bench_fusion.cpp)
+    target_link_libraries(tape_bench_fusion PRIVATE Tape::Tape)
 
     if(TAPE_ENABLE_CUDA)
         # Quantifies what TAPE_TF32=1 costs and where the error comes from

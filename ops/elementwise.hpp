@@ -411,30 +411,41 @@ namespace Tape
     } // namespace ew
 
     // ---- factories ----------------------------------------------------------
+    // `kind` is the semantic tag the CUDA backend dispatches on; a factory that
+    // leaves it empty produces an operator the backend cannot recognise, which
+    // silently falls back to the host kernel.  Every factory whose kind exists in
+    // TAPE_OP_KIND_LIST must therefore set it, or the same graph would run
+    // element-wise ops on different devices depending on which builder made it.
     template <typename T, typename F>
-    op<T> make_binary(std::string name, std::string a, std::string b, std::string y)
+    op<T> make_binary(std::string name, std::string a, std::string b, std::string y,
+                      const char *kind = "")
     {
-        return make_op<T>(std::move(name), {std::move(a), std::move(b)}, {std::move(y)},
-                          &ew::binary_fw<T, F>, &ew::binary_bw<T, F>, dtype_t::Float16);
+        auto o = make_op<T>(std::move(name), {std::move(a), std::move(b)}, {std::move(y)},
+                            &ew::binary_fw<T, F>, &ew::binary_bw<T, F>, dtype_t::Float16);
+        o.kind = kind;
+        return o;
     }
     template <typename T>
     op<T> make_add(std::string n, std::string a, std::string b, std::string y)
-    { return make_binary<T, ew::add_f<T>>(std::move(n), std::move(a), std::move(b), std::move(y)); }
+    { return make_binary<T, ew::add_f<T>>(std::move(n), std::move(a), std::move(b), std::move(y), "add"); }
     template <typename T>
     op<T> make_sub(std::string n, std::string a, std::string b, std::string y)
-    { return make_binary<T, ew::sub_f<T>>(std::move(n), std::move(a), std::move(b), std::move(y)); }
+    { return make_binary<T, ew::sub_f<T>>(std::move(n), std::move(a), std::move(b), std::move(y), "sub"); }
     template <typename T>
     op<T> make_mul(std::string n, std::string a, std::string b, std::string y)
-    { return make_binary<T, ew::mul_f<T>>(std::move(n), std::move(a), std::move(b), std::move(y)); }
+    { return make_binary<T, ew::mul_f<T>>(std::move(n), std::move(a), std::move(b), std::move(y), "mul"); }
     template <typename T>
     op<T> make_div(std::string n, std::string a, std::string b, std::string y)
-    { return make_binary<T, ew::div_f<T>>(std::move(n), std::move(a), std::move(b), std::move(y)); }
+    { return make_binary<T, ew::div_f<T>>(std::move(n), std::move(a), std::move(b), std::move(y), "div"); }
 
     template <typename T, typename F>
-    op<T> make_unary(std::string name, std::string x, std::string y, dtype_t min_dt = dtype_t::Float16)
+    op<T> make_unary(std::string name, std::string x, std::string y, dtype_t min_dt = dtype_t::Float16,
+                     const char *kind = "")
     {
-        return make_op<T>(std::move(name), {std::move(x)}, {std::move(y)},
-                          &ew::unary_fw<T, F>, &ew::unary_bw<T, F>, min_dt);
+        auto o = make_op<T>(std::move(name), {std::move(x)}, {std::move(y)},
+                            &ew::unary_fw<T, F>, &ew::unary_bw<T, F>, min_dt);
+        o.kind = kind;
+        return o;
     }
     template <typename T>
     op<T> make_relu(std::string n, std::string x, std::string y)
@@ -450,19 +461,24 @@ namespace Tape
     { return make_unary<T, ew::phi_f<T>>(std::move(n), std::move(x), std::move(y), dtype_t::Float32); }
     template <typename T>
     op<T> make_sigmoid(std::string n, std::string x, std::string y)
-    { return make_unary<T, ew::sigmoid_f<T>>(std::move(n), std::move(x), std::move(y), dtype_t::Float32); }
+    { return make_unary<T, ew::sigmoid_f<T>>(std::move(n), std::move(x), std::move(y),
+                                             dtype_t::Float32, "sigmoid"); }
     template <typename T>
     op<T> make_tanh(std::string n, std::string x, std::string y)
-    { return make_unary<T, ew::tanh_f<T>>(std::move(n), std::move(x), std::move(y), dtype_t::Float32); }
+    { return make_unary<T, ew::tanh_f<T>>(std::move(n), std::move(x), std::move(y),
+                                          dtype_t::Float32, "tanh"); }
     template <typename T>
     op<T> make_gelu_tanh(std::string n, std::string x, std::string y)
-    { return make_unary<T, ew::gelu_tanh_f<T>>(std::move(n), std::move(x), std::move(y)); }
+    { return make_unary<T, ew::gelu_tanh_f<T>>(std::move(n), std::move(x), std::move(y),
+                                               dtype_t::Float16, "gelu_tanh"); }
     template <typename T>
     op<T> make_gelu(std::string n, std::string x, std::string y)
-    { return make_unary<T, ew::gelu_erf_f<T>>(std::move(n), std::move(x), std::move(y)); }
+    { return make_unary<T, ew::gelu_erf_f<T>>(std::move(n), std::move(x), std::move(y),
+                                              dtype_t::Float16, "gelu"); }
     template <typename T>
     op<T> make_silu(std::string n, std::string x, std::string y)
-    { return make_unary<T, ew::silu_f<T>>(std::move(n), std::move(x), std::move(y), dtype_t::Float32); }
+    { return make_unary<T, ew::silu_f<T>>(std::move(n), std::move(x), std::move(y),
+                                          dtype_t::Float32, "silu"); }
 
     template <typename T>
     op<T> make_scale(std::string n, std::string x, std::string y, float alpha)

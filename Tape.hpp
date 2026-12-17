@@ -541,7 +541,7 @@ namespace Tape
         // ------------------------------------------------------------------
         struct Graph
         {
-            explicit Graph(unsigned threads = 1) : pool(threads) {}
+            explicit Graph(unsigned threads = 1) : pool(threads), fusion(fusion_default()) {}
 
             std::unordered_map<std::string, tensor_t> tensors;
             std::unordered_map<std::string, tensor_t> grads;
@@ -553,6 +553,12 @@ namespace Tape
             std::unordered_map<std::string, std::any> state_pool;
 
             std::unordered_set<std::string> param_names; // names marked as parameters
+            // Tensor names touched through the public tensor accessors.  A name in
+            // here is visible to the application, so the fusion pass refuses to
+            // swallow it (see Tape::fuse_pass).
+            std::unordered_set<std::string> observed_names;
+            // Opt-in operator fusion (TAPE_FUSE=1 or Tape::set_fusion(true)).
+            bool fusion = false;
             // ---- BF16 参数副本缓存 (无锁) ------------------------------------
             //   * 名字 -> 槽位 的映射只在构图期 (mark_param) 写, 前向期只读,
             //     所以查表本身不需要任何同步;
@@ -1267,12 +1273,28 @@ namespace Tape
         void set_precision(Precision p) { precision_ = p; }
         bool bf16_autocast() const { return precision_ == Precision::BFloat16 && std::is_same_v<T, float>; }
 
+        // ---------------- operator fusion ---------------------------------
+        // Off by default: the graph is executed exactly as written.  When on,
+        // forward() first rewrites fusable pairs (see fuse_pass) into a single
+        // fused op and then executes that.  TAPE_FUSE=1 turns it on process-wide.
+        static bool fusion_default()
+        {
+            static const bool on = [] {
+                const char *e = std::getenv("TAPE_FUSE");
+                return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+            }();
+            return on;
+        }
+        void set_fusion(bool on) { g_->fusion = on; }
+        bool fusion() const { return g_->fusion; }
+
         // 构图期调用 (单线程): 登记参数名并分配一个稳定的 bf16 缓存槽。
         // 前向期只读这张表, 所以查表是无锁的。
         void mark_param(std::string_view name)
         {
             std::string s(name);
             param_names_.emplace(s);
+            g_->observed_names.insert(s);
             if (bf16_slot_of_.find(s) == bf16_slot_of_.end())
             {
                 bf16_slot_of_.emplace(s, bf16_slots_.size());
@@ -1408,6 +1430,7 @@ namespace Tape
         {
             auto it = tensors.find(std::string(name));
             if (it == tensors.end()) tape_fail("tensor not found: " + std::string(name));
+            g_->observed_names.emplace(it->first);
             maybe_download(it->first, it->second);
             return it->second;
         }
@@ -1451,6 +1474,7 @@ namespace Tape
         void set(std::string_view name, tensor_t t)
         {
             const std::string k(name);
+            g_->observed_names.insert(k);
             ensure(name) = std::move(t);
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
@@ -1462,6 +1486,7 @@ namespace Tape
         void assign_host(std::string_view name, const std::vector<size_t> &shape,
                          const std::vector<float> &values)
         {
+            g_->observed_names.emplace(name);
             tensor_t &t = ensure(name);
             if (t.shape() != shape) t = tensor_t(shape);
             T *p = t.raw_data();
@@ -1486,6 +1511,7 @@ namespace Tape
         }
         Var<T> var(std::string_view name)
         {
+            g_->observed_names.emplace(name);
             auto &t = ensure(name);
             return Var<T>(this, &t, std::string(name));
         }
@@ -1645,7 +1671,7 @@ namespace Tape
                 }
                 if (cuda_ready()) cuda_be::backend().materialize_grads(*this, o);
             }
-            auto ctx = o.make_ctx(bc);
+            auto ctx = o.make_ctx(bc, bf16_autocast());
             {
                 const omp_work_scope omp_n(op_elems(o));
                 o.bw(ctx);
@@ -1654,6 +1680,20 @@ namespace Tape
         }
 
         // ---------------- operator table ----------------------------------
+        // Resolve an operator's zero-copy operand pointers into the tensor store.
+        // References stay valid across rehash because unordered_map is node-based.
+        void resolve_op(op<T> &o)
+        {
+            o.in.clear();
+            o.out.clear();
+            o.in_eff.clear();
+            o.scratch_in.clear();
+            o.gin.clear();
+            o.gout.clear();
+            for (auto &s : o.in_names) o.in.push_back(&ensure(s));
+            for (auto &s : o.out_names) o.out.push_back(&ensure(s));
+        }
+
         void add(op<T> o)
         {
             // The tape dtype must be able to represent the operator's declared
@@ -1681,19 +1721,355 @@ namespace Tape
             }
             // Resolve zero-copy operand pointers (references into the store
             // stay valid across rehash because unordered_map is node-based).
-            o.in.clear();
-            o.out.clear();
-            o.in_eff.clear();
-            o.scratch_in.clear();
-            o.gin.clear();
-            o.gout.clear();
-            for (auto &s : o.in_names) o.in.push_back(&ensure(s));
-            for (auto &s : o.out_names) o.out.push_back(&ensure(s));
+            resolve_op(o);
             order.push_back(o.name);
             ops.emplace(o.name, std::move(o));
         }
 
         size_t num_ops() const { return order.size(); }
+
+        // ---------------- operator fusion ---------------------------------
+        // Rewrite runs of meta-operators into single fused operators (ops/meta.hpp).
+        // Three families share one meta-op vocabulary, so every difference between
+        // the operators involved (an activation, a scale, a clamp, a residual add,
+        // a reduction) is expressed as a meta-op and the fused kernel is generated
+        // from it rather than hand-written:
+        //
+        //   gemm_epi  : linear/matmul (+bias) + elementwise epilogue stages
+        //   ew_chain  : 2..3 consecutive elementwise stages
+        //   ew_reduce : elementwise stages + sum_all
+        //
+        // Admission stays conservative: an intermediate is folded only when it has
+        // exactly one consumer, is not a parameter and was never touched through
+        // the public accessors; every stage also keeps its own BF16 rounding point,
+        // so the fused graph is bit-identical to the unfused one.
+        //
+        // Runs at forward() while fusion is enabled (TAPE_FUSE=1 or
+        // set_fusion(true)); idempotent, because a fused op is neither a producer
+        // nor a meta-op.
+        static int meta_of(const op<T> &o, meta::stage &s, bool &bf)
+        {
+            auto same = [&](kernel_fn<T> f, kernel_fn<T> b) { return o.fw == f && o.bw == b; };
+            s = meta::stage{};
+            bf = dtype_rank(o.compute_dtype) <= dtype_rank(dtype_t::BFloat16);
+            if (same(&ew::scale_fw<T>, &ew::scale_bw<T>) && o.cache.type() == typeid(float))
+            {
+                s.op = meta::EW::Scale;
+                s.k = std::any_cast<float>(o.cache);
+                return 1;
+            }
+            if (same(&ew::clamp_fw<T>, &ew::clamp_bw<T>) &&
+                o.cache.type() == typeid(std::pair<float, float>))
+            {
+                auto pr = std::any_cast<std::pair<float, float>>(o.cache);
+                s.op = meta::EW::Clamp;
+                s.lo = pr.first;
+                s.hi = pr.second;
+                return 1;
+            }
+            if (same(&ew::add_scale_fw<T>, &ew::add_scale_bw<T>) &&
+                o.cache.type() == typeid(float))
+            {
+                s.op = meta::EW::AddScale;
+                s.k = std::any_cast<float>(o.cache);
+                return 1; // binary, reported below
+            }
+            if (same(&ew::unary_fw<T, ew::relu_f<T>>, &ew::unary_bw<T, ew::relu_f<T>>))
+            {
+                s.op = meta::EW::Relu;
+                return 1;
+            }
+            if (same(&ew::unary_fw<T, ew::silu_f<T>>, &ew::unary_bw<T, ew::silu_f<T>>))
+            {
+                s.op = meta::EW::Silu;
+                return 1;
+            }
+            if (same(&ew::unary_fw<T, ew::sigmoid_f<T>>, &ew::unary_bw<T, ew::sigmoid_f<T>>))
+            {
+                s.op = meta::EW::Sigmoid;
+                return 1;
+            }
+            if (same(&ew::unary_fw<T, ew::tanh_f<T>>, &ew::unary_bw<T, ew::tanh_f<T>>))
+            {
+                s.op = meta::EW::Tanh;
+                return 1;
+            }
+            if (same(&ew::unary_fw<T, ew::gelu_tanh_f<T>>, &ew::unary_bw<T, ew::gelu_tanh_f<T>>))
+            {
+                s.op = meta::EW::GeluTanh;
+                return 1;
+            }
+            if (same(&ew::binary_fw<T, ew::add_f<T>>, &ew::binary_bw<T, ew::add_f<T>>))
+            {
+                s.op = meta::EW::Add;
+                return 1;
+            }
+            if (same(&ew::binary_fw<T, ew::sub_f<T>>, &ew::binary_bw<T, ew::sub_f<T>>))
+            {
+                s.op = meta::EW::Sub;
+                return 1;
+            }
+            if (same(&ew::binary_fw<T, ew::mul_f<T>>, &ew::binary_bw<T, ew::mul_f<T>>))
+            {
+                s.op = meta::EW::Mul;
+                return 1;
+            }
+            if (same(&ew::binary_fw<T, ew::div_f<T>>, &ew::binary_bw<T, ew::div_f<T>>))
+            {
+                s.op = meta::EW::Div;
+                return 1;
+            }
+            return 0;
+        }
+
+        size_t fuse_pass()
+        {
+            if constexpr (!std::is_same_v<T, float>) return 0;
+            if (!g_->fusion) return 0;
+            if (forward_replay_) return 0; // replaying a recorded plan
+            // On the CUDA device only the meta-ops with a device kernel may be
+            // fused: a host-fallback stage inside a device kernel would change the
+            // numerics (host libm vs device intrinsics) and lose the parity that
+            // makes the rewrite safe.
+            const bool dev_cuda = device_ == Device::CUDA && cuda_be::backend().ok();
+            const int n = (int)order.size();
+            if (n < 2) return 0;
+
+            std::unordered_map<std::string, int> uses; // consumers per tensor name
+            uses.reserve((size_t)n * 2);
+            for (int i = 0; i < n; ++i)
+                for (const auto &nm : ops.at(order[(size_t)i]).in_names) uses[nm]++;
+            auto uses_of = [&](const std::string &s) {
+                auto it = uses.find(s);
+                return it == uses.end() ? 0 : it->second;
+            };
+            // May this intermediate be folded away?
+            auto foldable = [&](const std::string &nm) {
+                return uses_of(nm) == 1 && !param_names_.count(nm) &&
+                       !g_->observed_names.count(nm);
+            };
+
+            struct stage_info
+            {
+                int idx;
+                meta::stage s;
+                bool bf;
+                std::string out;
+            };
+            struct run
+            {
+                std::vector<stage_info> st;
+                std::string chain_in, zin;
+            };
+
+            // Extend a run of elementwise meta-ops.  `expect_in` is the tensor the
+            // first stage must consume (empty: take the first op's own operand).
+            auto extend = [&](run &r, int idx, const std::string &expect_in, int room) {
+                std::string cur = expect_in;
+                while (idx < n && (int)r.st.size() < room)
+                {
+                    const op<T> &o = ops.at(order[(size_t)idx]);
+                    meta::stage s;
+                    bool bf = false;
+                    if (meta_of(o, s, bf) == 0) break;
+                    if (dev_cuda && !meta::cuda_stage(s.op)) break;
+                    if (o.out_names.size() != 1) break;
+                    const bool bin = meta::is_binary(s.op);
+                    if (o.in_names.size() != (bin ? (size_t)2 : (size_t)1)) break;
+                    if (cur.empty())
+                    {
+                        cur = o.in_names[0];
+                        r.chain_in = cur;
+                    }
+                    else if (o.in_names[0] != cur) break;
+                    if (bin)
+                    {
+                        const std::string &z = o.in_names[1];
+                        if (z == cur) break; // self-referential
+                        if (r.zin.empty()) r.zin = z;
+                        else if (r.zin != z) break; // two different second operands
+                    }
+                    r.st.push_back({idx, s, bf, o.out_names[0]});
+                    cur = o.out_names[0];
+                    ++idx;
+                    if (!foldable(cur)) break; // chain end, or a second consumer: stop
+                }
+            };
+
+            struct group
+            {
+                int first = 0, last = 0; // inclusive range of `order` replaced
+                op<T> fused;
+            };
+            std::vector<group> groups;
+
+            for (int i = 0; i < n;)
+            {
+                const op<T> &o0 = ops.at(order[(size_t)i]);
+
+                // ---- family 3: GEMM producer + epilogue stages ----------------
+                int producer = -1, bias_slot = -1;
+                std::vector<std::string> pins;
+                if (o0.fw == &mm::linear_fw<T> && o0.bw == &mm::linear_bw<T> &&
+                    o0.in_names.size() >= 2 && o0.in_names.size() <= 3 &&
+                    o0.out_names.size() == 1)
+                {
+                    producer = 0;
+                    pins = o0.in_names;
+                    if (pins.size() == 3) bias_slot = 2;
+                }
+                else if (o0.fw == &mm::matmul_fw<T> && o0.bw == &mm::matmul_bw<T> &&
+                         o0.in_names.size() == 2 && o0.out_names.size() == 1)
+                {
+                    producer = 1;
+                    pins = o0.in_names;
+                }
+                if (producer >= 0 && foldable(o0.out_names[0]))
+                {
+                    run r;
+                    extend(r, i + 1, o0.out_names[0], 2);
+                    const bool rin = dtype_rank(o0.compute_dtype) <= dtype_rank(dtype_t::BFloat16);
+                    bool ok = !r.st.empty();
+                    // A binary epilogue stage reads its second operand from the
+                    // fused op's inputs, which prepare_inputs rounds according to
+                    // `rin`; the unfused op rounded it according to its own tag.
+                    for (const auto &si : r.st)
+                        if (meta::is_binary(si.s.op) && si.bf != rin) ok = false;
+                    std::vector<std::string> ins = pins;
+                    int z_slot = -1;
+                    if (ok && !r.zin.empty())
+                    {
+                        for (const auto &p : pins)
+                            if (p == r.zin) ok = false;
+                        if (r.zin == o0.out_names[0]) ok = false;
+                        if (ok)
+                        {
+                            z_slot = (int)ins.size();
+                            ins.push_back(r.zin);
+                        }
+                    }
+                    if (ok)
+                    {
+                        std::vector<meta::stage> stages;
+                        for (size_t k = 0; k < r.st.size(); ++k)
+                        {
+                            meta::stage s = r.st[k].s;
+                            s.round = r.st[k].bf; // the stage does its own input+output rounding
+                            stages.push_back(s);
+                        }
+                        std::vector<std::string> outs;
+                        outs.push_back(r.st.back().out);     // y
+                        outs.push_back(o0.out_names[0]);     // mid0 (the GEMM output)
+                        for (size_t k = 0; k + 1 < r.st.size(); ++k)
+                            outs.push_back(r.st[k].out);     // epilogue intermediates
+                        op<T> f = meta::make_gemm_epi<T>(order[(size_t)i], ins, outs, stages,
+                                                         producer, bias_slot, z_slot, rin, rin,
+                                                         false);
+                        groups.push_back({i, r.st.back().idx, std::move(f)});
+                        i = r.st.back().idx + 1;
+                        continue;
+                    }
+                }
+
+                // ---- families 1/2: elementwise run (+ optional sum_all) -------
+                {
+                    run r;
+                    extend(r, i, std::string(), meta::kMaxStages);
+                    if (r.st.empty())
+                    {
+                        ++i;
+                        continue;
+                    }
+                    const int rlast = r.st.back().idx;
+                    const std::string ry = r.st.back().out;
+                    // Is the run followed by a sum_all?
+                    bool with_reduce = false;
+                    if (rlast + 1 < n && foldable(ry))
+                    {
+                        const op<T> &ro = ops.at(order[(size_t)rlast + 1]);
+                        if (ro.fw == &rd::sum_all_fw<T> && ro.bw == &rd::sum_all_bw<T> &&
+                            ro.in_names.size() == 1 && ro.in_names[0] == ry &&
+                            ro.out_names.size() == 1)
+                            with_reduce = true;
+                    }
+                    if (!with_reduce && r.st.size() < 2)
+                    {
+                        ++i; // a single elementwise op has nothing to fuse with
+                        continue;
+                    }
+                    const bool rin = r.st.front().bf;
+                    bool ok = true;
+                    for (const auto &si : r.st)
+                        if (meta::is_binary(si.s.op) && si.bf != rin) ok = false;
+                    if (!r.zin.empty())
+                        for (const auto &si : r.st)
+                            if (si.out == r.zin) ok = false;
+                    if (!ok)
+                    {
+                        ++i;
+                        continue;
+                    }
+                    std::vector<meta::stage> stages;
+                    for (size_t k = 0; k < r.st.size(); ++k)
+                    {
+                        meta::stage s = r.st[k].s;
+                        s.round = r.st[k].bf;
+                        stages.push_back(s);
+                    }
+                    std::vector<std::string> ins{r.chain_in};
+                    if (!r.zin.empty()) ins.push_back(r.zin);
+                    std::vector<std::string> outs;
+                    op<T> f;
+                    int last = rlast;
+                    if (with_reduce)
+                    {
+                        const op<T> &ro = ops.at(order[(size_t)rlast + 1]);
+                        outs.push_back(ro.out_names[0]); // the reduced scalar
+                        for (const auto &si : r.st) outs.push_back(si.out);
+                        f = meta::make_ew_reduce<T>(order[(size_t)i], ins, outs, stages, 0, rin,
+                                                    false);
+                        last = rlast + 1;
+                    }
+                    else
+                    {
+                        outs.push_back(r.st.back().out);
+                        for (size_t k = 0; k + 1 < r.st.size(); ++k)
+                            outs.push_back(r.st[k].out);
+                        f = meta::make_ew_chain<T>(order[(size_t)i], ins, outs, stages, rin,
+                                                   false);
+                    }
+                    groups.push_back({i, last, std::move(f)});
+                    i = last + 1;
+                    continue;
+                }
+            }
+            if (groups.empty()) return 0;
+
+            size_t done = 0;
+            for (size_t k = groups.size(); k-- > 0;) // back to front: indices stay valid
+            {
+                group &gp = groups[k];
+                op<T> f = std::move(gp.fused);
+                f.kind_id = op_kind_of(f.kind);
+                if (f.adopt && f.cache.has_value())
+                {
+                    std::any &slot = g_->state_pool[f.name];
+                    if (!slot.has_value())
+                        slot = f.cache;
+                    else
+                        f.adopt(slot, std::any(std::move(f.cache)));
+                    f.cache = slot;
+                }
+                resolve_op(f);
+                ops[order[(size_t)gp.first]] = std::move(f); // same key: node reused
+                for (int j = gp.first + 1; j <= gp.last; ++j) ops.erase(order[(size_t)j]);
+                order.erase(order.begin() + gp.first + 1, order.begin() + gp.last + 1);
+                ++done;
+            }
+            return done;
+        }
+
+
 
         // ---------------- dependency discovery ----------------------------
         struct plan
@@ -1742,6 +2118,7 @@ namespace Tape
         // ---------------- forward -----------------------------------------
         void forward()
         {
+            if (g_->fusion) fuse_pass();
             if (policy_ == Policy::Eager)
             {
                 // Straight-line replay: exactly a hand-written op sequence.
@@ -1894,7 +2271,7 @@ namespace Tape
                 locks.erase(std::unique(locks.begin(), locks.end()), locks.end());
                 for (auto *m : locks) m->lock();
 
-                auto ctx = o.make_ctx(&bcfg_);
+                auto ctx = o.make_ctx(&bcfg_, bf16_autocast());
                 try
                 {
                     if constexpr (std::is_same_v<T, float>)
@@ -1934,6 +2311,7 @@ namespace Tape
 
         tensor_t &grad(std::string_view name)
         {
+            g_->observed_names.emplace(name);
             auto &g = make_grad(name);
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
@@ -2716,6 +3094,8 @@ namespace Tape
                 return;
             if (dtype_rank(o.compute_dtype) > dtype_rank(dtype_t::BFloat16))
                 return; // FP32-compute operator: use the tensors as-is
+            if (!o.round_inputs)
+                return; // fused op that reproduces its own rounding inside the kernel
             const size_t n = o.in.size();
             o.in_eff.resize(n);
             o.scratch_in.resize(n);
@@ -2777,9 +3157,13 @@ namespace Tape
         {
             const omp_work_scope omp_n(op_elems(o));
             prepare_inputs(o);
-            auto ctx = o.make_ctx(&bcfg_);
+            auto ctx = o.make_ctx(&bcfg_, bf16_autocast());
             o.fw(ctx);
-            if (bf16_autocast() && dtype_rank(o.compute_dtype) <= dtype_rank(dtype_t::BFloat16))
+            // `round_outputs` is false only for fused ops whose last stage is an
+            // FP32-compute element-wise op (see ops/fused.hpp): they reproduce the
+            // intermediate rounding themselves.
+            if (bf16_autocast() && o.round_outputs &&
+                dtype_rank(o.compute_dtype) <= dtype_rank(dtype_t::BFloat16))
                 for (auto *out : o.out) round_inplace(*out);
             if constexpr (std::is_same_v<T, float>)
                 if (device_ == Device::CUDA)
@@ -4295,11 +4679,11 @@ namespace Tape
 
         // ---- inter-layer router plumbing (ops/route.hpp) -------------------
         template <typename T>
-        Var<T> summary(Var<T> x, int B, int L)
+        Var<T> summary(Var<T> x, int B, int L, bool mean = true)
         {
             auto &tp = x.tape();
             auto out = tp.fresh_name("rsum");
-            return tp.run(make_summary<T>(out + "/op", x.key(), out, B, L));
+            return tp.run(make_summary<T>(out + "/op", x.key(), out, B, L, mean));
         }
         template <typename T>
         Var<T> take_col(Var<T> x, std::vector<int64_t> idx)

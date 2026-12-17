@@ -1,6 +1,5 @@
 # build trees
-build/
-build_*/
+build*/
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
