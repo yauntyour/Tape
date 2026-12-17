@@ -91,8 +91,12 @@ extern "C"
     // ---- FCDA recurrence ---------------------------------------------------
     int tape_launch_fcda_fw(const float *q, const float *k, const float *v, const float *b,
                             const float *w, const float *alpha, const float *sv, const float *gamma,
-                            float *o, float *states, float *s_work, int R, int L, int Dk, int Dv,
-                            int G, cudaStream_t st);
+                            float *o, float *states, float *Sfin, float *s_work, int R, int L,
+                            int Dk, int Dv, int G, cudaStream_t st);
+    int tape_launch_fcda_step_fw(const float *q, const float *k, const float *v, const float *b,
+                                 const float *w, const float *alpha, const float *sv,
+                                 const float *gamma, const float *Sin, float *o, float *Sout,
+                                 int H, int Dk, int Dv, int G, cudaStream_t st);
     int tape_launch_fcda_bw(const float *q, const float *k, const float *v, const float *b,
                             const float *w, const float *alpha, const float *sv,
                             const float *gamma, const float *dop, const float *states,

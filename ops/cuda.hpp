@@ -635,7 +635,7 @@ namespace Tape
                 case OK::heads_merge: case OK::unit_norm_heads: case OK::expand_heads:
                 case OK::row_scale: case OK::scalar_scale: case OK::take_col:
                 case OK::summary: case OK::router_balance: case OK::fcda_erase:
-                case OK::fcda: case OK::moa:
+                case OK::fcda: case OK::fcda_step: case OK::moa:
                 // Multimodal / text-side operators (ops/cuda_vision.cu).
                 case OK::gelu: case OK::layernorm: case OK::reshape:
                 case OK::vision_patch_embed: case OK::vision_pos_embed: case OK::vision_rope:
@@ -2024,6 +2024,28 @@ namespace Tape
                 wrote(key(&tp, "t/", okey), false);
                 return;
             }
+            if (op_kind_id(o) == (uint16_t)OK::fcda_step)
+            {
+                const auto cf = std::any_cast<gd::fcda_step_cfg>(o.cache);
+                std::vector<CUdeviceptr> ip(9);
+                for (size_t i = 0; i < 9; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                shape_out(*o.out[0], {(size_t)cf.H, 1, (size_t)cf.Dv});
+                shape_out(*o.out[1], {(size_t)cf.H, (size_t)cf.Dk, (size_t)cf.Dv});
+                DevEntry &y = slot(key(&tp, "t/", o.out_names[0]),
+                                   (size_t)cf.H * cf.Dv * sizeof(float));
+                DevEntry &ys = slot(key(&tp, "t/", o.out_names[1]),
+                                    (size_t)cf.H * cf.Dk * cf.Dv * sizeof(float));
+                check_launch(tape_launch_fcda_step_fw(cfp(ip[0]), cfp(ip[1]), cfp(ip[2]),
+                                                      cfp(ip[3]), cfp(ip[4]), cfp(ip[5]),
+                                                      cfp(ip[6]), cfp(ip[7]), cfp(ip[8]),
+                                                      fp(y.d), fp(ys.d), cf.H, cf.Dk, cf.Dv,
+                                                      cf.G, stream_),
+                             "tape_fcda_step_fw");
+                wrote(key(&tp, "t/", o.out_names[0]), false);
+                wrote(key(&tp, "t/", o.out_names[1]), false);
+                return;
+            }
             if (op_kind_id(o) == (uint16_t)OK::fcda)
             {
                 auto st = std::any_cast<std::shared_ptr<gd::fcda_state<float>>>(o.cache);
@@ -2042,13 +2064,25 @@ namespace Tape
                 CUdeviceptr swork_ptr = 0;
                 if (!fw_smem)
                     swork_ptr = slot(pk + "/s_work", (size_t)R * dd * sizeof(float)).d;
+                // Optional second output: the state after the last token, so a
+                // prefill pass can hand it to the incremental decoder.  The
+                // forward kernels write it directly (Sfin may be null).
+                CUdeviceptr sfin_ptr = 0;
+                if (o.out.size() > 1 && o.out[1])
+                {
+                    shape_out(*o.out[1], {(size_t)R, (size_t)Dk, (size_t)Dv});
+                    DevEntry &ys = slot(key(&tp, "t/", o.out_names[1]),
+                                        (size_t)R * dd * sizeof(float));
+                    sfin_ptr = ys.d;
+                }
                 check_launch(tape_launch_fcda_fw(cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]),
                                                  cfp(ip[4]), cfp(ip[5]), cfp(ip[6]), cfp(ip[7]),
-                                                 fp(y.d), fp(states.d),
+                                                 fp(y.d), fp(states.d), fp(sfin_ptr),
                                                  swork_ptr ? fp(swork_ptr) : nullptr, R, L, Dk,
                                                  Dv, G, stream_),
                              "tape_fcda_fw");
                 wrote(key(&tp, "t/", okey), false);
+                if (sfin_ptr) wrote(key(&tp, "t/", o.out_names[1]), false);
                 return;
             }
             if (op_kind_id(o) == (uint16_t)OK::moa)

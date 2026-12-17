@@ -359,6 +359,14 @@ namespace Tape
             T *po = o.raw_data();
             out_like(st->states, {(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
             T *stt = st->states.raw_data();
+            // Optional second output: the state after the last token, so a
+            // prefill pass can hand it to the incremental decoder.
+            T *pso = nullptr;
+            if (c.out.size() > 1 && c.out[1])
+            {
+                out_like(*c.out[1], {(size_t)R, (size_t)Dk, (size_t)Dv});
+                pso = c.out[1]->raw_data();
+            }
 
             // Per-thread scratch (S, P, pred, er, z).
             const size_t per = 2 * (size_t)Dk * Dv + 3 * (size_t)Dv;
@@ -404,6 +412,9 @@ namespace Tape
                         op[e] = from_num<T>(acc);
                     }
                 }
+                if (pso)
+                    for (int i = 0; i < Dk * Dv; ++i)
+                        pso[(size_t)r * Dk * Dv + i] = from_num<T>(S[i]);
             }
         }
 
@@ -613,6 +624,85 @@ namespace Tape
             }
         }
 
+        // ------------------- FCDA incremental step -------------------------
+        // One token of the same recurrence `fcda_fw` runs over a sequence, but
+        // with the state carried across calls instead of restarting at zero:
+        //
+        //   P  = diag(alpha) S_in
+        //   z  = w + gamma s (v - k^T P) - b^T P
+        //   S  = P + k z^T                      -> S_out
+        //   o  = q^T S
+        //
+        // This is the KV-cache analogue for a linear-attention layer: the
+        // per-layer memory is one [Dk, Dv] matrix per head, independent of the
+        // sequence length.  Layout: q,k,b,alpha [H,1,Dk]; v,w [H,1,Dv];
+        // s [H,1,G]; gamma [H,1,1]; S_in/S_out [H,Dk,Dv]; o [H,1,Dv].
+        struct fcda_step_cfg
+        {
+            int H = 1, Dk = 1, Dv = 1, G = 1;
+        };
+
+        template <typename T>
+        void fcda_step_fw(ExecContext<T> &c)
+        {
+            auto cf = std::any_cast<fcda_step_cfg>(*c.cache);
+            const int H = cf.H, Dk = cf.Dk, Dv = cf.Dv, G = cf.G;
+            const T *q = c.in[0]->raw_data();
+            const T *k = c.in[1]->raw_data();
+            const T *v = c.in[2]->raw_data();
+            const T *b = c.in[3]->raw_data();
+            const T *w = c.in[4]->raw_data();
+            const T *al = c.in[5]->raw_data();
+            const T *sp = c.in[6]->raw_data();
+            const T *ga = c.in[7]->raw_data();
+            const T *sin = c.in[8]->raw_data();
+            auto &o = *c.out[0];
+            out_like(o, {(size_t)H, 1, (size_t)Dv});
+            auto &so = *c.out[1];
+            out_like(so, {(size_t)H, (size_t)Dk, (size_t)Dv});
+            T *po = o.raw_data();
+            T *ps = so.raw_data();
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long h = 0; h < H; ++h)
+            {
+                const T *qp = q + h * Dk, *kp = k + h * Dk, *bp = b + h * Dk;
+                const T *vp = v + h * Dv, *wp = w + h * Dv, *ap = al + h * Dk;
+                const T *sg = sp + h * (long long)G;
+                const float gamma = num(ga[h]);
+                const T *sh = sin + (size_t)h * (size_t)Dk * (size_t)Dv;
+                T *dst = ps + (size_t)h * (size_t)Dk * (size_t)Dv;
+                std::vector<float> pred((size_t)Dv, 0.f), er((size_t)Dv, 0.f);
+                for (int d = 0; d < Dk; ++d)
+                {
+                    const float a = num(ap[d]);
+                    const float kd = num(kp[d]), bd = num(bp[d]);
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        const float p = a * num(sh[(size_t)d * Dv + e]);
+                        dst[(size_t)d * Dv + e] = from_num<T>(p);
+                        pred[(size_t)e] += kd * p;
+                        er[(size_t)e] += bd * p;
+                    }
+                }
+                for (int e = 0; e < Dv; ++e)
+                {
+                    const float se = num(sg[group_of(e, Dv, G)]);
+                    const float u = num(wp[e]) + gamma * se * (num(vp[e]) - pred[(size_t)e]);
+                    const float z = u - er[(size_t)e];
+                    for (int d = 0; d < Dk; ++d)
+                        dst[(size_t)d * Dv + e] =
+                            from_num<T>(num(dst[(size_t)d * Dv + e]) + num(kp[d]) * z);
+                }
+                for (int e = 0; e < Dv; ++e)
+                {
+                    float acc = 0.f;
+                    for (int d = 0; d < Dk; ++d)
+                        acc += num(qp[d]) * num(dst[(size_t)d * Dv + e]);
+                    po[(size_t)h * Dv + e] = from_num<T>(acc);
+                }
+            }
+        }
+
         template <typename T>
         void fcda_erase_bw(ExecContext<T> &c)
         {
@@ -765,6 +855,47 @@ namespace Tape
         op_.cache = st;
         op_.adopt = &adopt_ptr_state<gd::fcda_state<T>>;
         op_.kind = "fcda";
+        return op_;
+    }
+
+    // Same recurrence with the state after the last token exported as a second
+    // output [B*H, Dk, Dv]: the prefill pass hands it to the incremental
+    // decoder (make_fcda_step).
+    template <typename T>
+    op<T> make_fcda_state(std::string n, std::string q, std::string k, std::string v,
+                          std::string b, std::string w, std::string alpha, std::string s,
+                          std::string gamma, std::string o, std::string S_out,
+                          int B, int H, int L, int Dk, int Dv, int G = 1)
+    {
+        auto st = std::make_shared<gd::fcda_state<T>>();
+        st->cfg = gd::fcda_cfg{B, H, L, Dk, Dv, G};
+        auto op_ = make_op<T>(std::move(n),
+                              {std::move(q), std::move(k), std::move(v), std::move(b),
+                               std::move(w), std::move(alpha), std::move(s), std::move(gamma)},
+                              {std::move(o), std::move(S_out)}, &gd::fcda_fw<T>,
+                              &gd::fcda_bw<T>, dtype_t::Float32);
+        op_.cache = st;
+        op_.adopt = &adopt_ptr_state<gd::fcda_state<T>>;
+        op_.kind = "fcda";
+        return op_;
+    }
+
+    // FCDA incremental step (single token, carried state): KV-cache analogue
+    // for linear attention.  Inputs q,k,v,b,w,alpha,s,gamma,S_in -> o, S_out.
+    template <typename T>
+    op<T> make_fcda_step(std::string n, std::string q, std::string k, std::string v,
+                         std::string b, std::string w, std::string alpha, std::string s,
+                         std::string gamma, std::string S_in, std::string o,
+                         std::string S_out, int H, int Dk, int Dv, int G = 1)
+    {
+        auto op_ = make_op<T>(std::move(n),
+                              {std::move(q), std::move(k), std::move(v), std::move(b),
+                               std::move(w), std::move(alpha), std::move(s), std::move(gamma),
+                               std::move(S_in)},
+                              {std::move(o), std::move(S_out)}, &gd::fcda_step_fw<T>,
+                              nullptr /* inference only */, dtype_t::Float32);
+        op_.cache = gd::fcda_step_cfg{H, Dk, Dv, G};
+        op_.kind = "fcda_step";
         return op_;
     }
 

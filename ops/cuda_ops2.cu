@@ -11,8 +11,8 @@
 extern "C" __global__ void tape_fcda_fw_split_k(const float *q, const float *k, const float *v,
                                                 const float *b, const float *w, const float *alpha,
                                                 const float *s, const float *gamma, float *o,
-                                                float *states, int R, int L, int Dk, int Dv,
-                                                int G, int C);
+                                                float *states, float *Sfin, int R, int L, int Dk,
+                                                int Dv, int G, int C);
 extern "C" __global__ void tape_fcda_bw_split_k(const float *q, const float *k, const float *v,
                                                 const float *b, const float *w, const float *alpha,
                                                 const float *s, const float *gamma,
@@ -33,8 +33,8 @@ inline __device__ int fcda_group_of(int e, int Dv, int G) { return (int)(((long 
 extern "C" __global__ void tape_fcda_fw_k(const float *q, const float *k, const float *v,
                                           const float *b, const float *w, const float *alpha,
                                           const float *s, const float *gamma, float *o,
-                                          float *states, float *s_work, int R, int L, int Dk,
-                                          int Dv, int G)
+                                          float *states, float *Sfin, float *s_work, int R, int L,
+                                          int Dk, int Dv, int G)
 {
     TAPE_PDL_SYNC();
     const int r = blockIdx.x;
@@ -98,13 +98,16 @@ extern "C" __global__ void tape_fcda_fw_k(const float *q, const float *k, const 
         }
         __syncthreads();
     }
+    if (Sfin)
+        for (int i = threadIdx.x; i < DD; i += blockDim.x) Sfin[(long long)r * DD + i] = S[i];
     TAPE_PDL_TRIGGER();
 }
 
 extern "C" __global__ void tape_fcda_fw_smem_k(const float *q, const float *k, const float *v,
                                               const float *b, const float *w, const float *alpha,
                                               const float *s, const float *gamma, float *o,
-                                              float *states, int R, int L, int Dk, int Dv, int G)
+                                              float *states, float *Sfin, int R, int L, int Dk,
+                                              int Dv, int G)
 {
     TAPE_PDL_SYNC();
     const int r = blockIdx.x;
@@ -171,13 +174,16 @@ extern "C" __global__ void tape_fcda_fw_smem_k(const float *q, const float *k, c
         }
         __syncthreads();
     }
+    if (Sfin)
+        for (int i = threadIdx.x; i < DD; i += blockDim.x) Sfin[(long long)r * DD + i] = S[i];
     TAPE_PDL_TRIGGER();
 }
 
 extern "C" int tape_launch_fcda_fw(const float *q, const float *k, const float *v, const float *b,
                                    const float *w, const float *alpha, const float *s,
-                                   const float *gamma, float *o, float *states, float *s_work,
-                                   int R, int L, int Dk, int Dv, int G, cudaStream_t st)
+                                   const float *gamma, float *o, float *states, float *Sfin,
+                                   float *s_work, int R, int L, int Dk, int Dv, int G,
+                                   cudaStream_t st)
 {
     if (R > 0)
     {
@@ -190,7 +196,8 @@ extern "C" int tape_launch_fcda_fw(const float *q, const float *k, const float *
             if (smem_split <= 44 * 1024)
             {
                 TAPE_PDL_LAUNCH(tape_fcda_fw_split_k, (unsigned)(R * C), 128, smem_split, st,
-                                q, k, v, b, w, alpha, s, gamma, o, states, R, L, Dk, Dv, G, C);
+                                q, k, v, b, w, alpha, s, gamma, o, states, Sfin, R, L, Dk, Dv, G,
+                                C);
                 TAPE_OPS2_END();
             }
         }
@@ -199,15 +206,93 @@ extern "C" int tape_launch_fcda_fw(const float *q, const float *k, const float *
         if (smem_bytes <= 44 * 1024)
         {
             TAPE_PDL_LAUNCH(tape_fcda_fw_smem_k, R, 256, smem_bytes, st, q, k, v, b, w, alpha, s, gamma, o,
-                                                            states, R, L, Dk, Dv, G);
+                                                            states, Sfin, R, L, Dk, Dv, G);
         }
         else
         {
             cudaMemsetAsync(s_work, 0, (size_t)R * Dk * Dv * sizeof(float), st);
             const size_t sh = (size_t)(4 * Dk + 3 * Dv) * sizeof(float);
-            TAPE_PDL_LAUNCH(tape_fcda_fw_k, R, 256, sh, st, q, k, v, b, w, alpha, s, gamma, o, states, s_work, R,
+            TAPE_PDL_LAUNCH(tape_fcda_fw_k, R, 256, sh, st, q, k, v, b, w, alpha, s, gamma, o, states, Sfin, s_work, R,
                                                 L, Dk, Dv, G);
         }
+    }
+    TAPE_OPS2_END();
+}
+
+// ---------------------------------------------------------------------------
+// FCDA incremental step: one token, state carried across launches.
+//   P = diag(alpha) S ; z = w + gamma*s*(v - k^T P) - b^T P
+//   S = P + k z^T     ; o = q^T S
+// One block per head; the state lives in shared memory for the step.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void tape_fcda_step_fw_k(const float *q, const float *k, const float *v,
+                                               const float *b, const float *w, const float *al,
+                                               const float *s, const float *ga, const float *Sin,
+                                               float *o, float *Sout, int H, int Dk, int Dv,
+                                               int G)
+{
+    const int h = (int)blockIdx.x;
+    if (h >= H) return;
+    extern __shared__ float smem[];
+    float *S = smem;                 // [Dk, Dv]
+    float *pred = S + (size_t)Dk * Dv; // [Dv]
+    float *er = pred + Dv;             // [Dv]
+    float *z = er + Dv;                // [Dv]
+    const float *Sh = Sin + (size_t)h * Dk * Dv;
+    float *So = Sout + (size_t)h * Dk * Dv;
+    const float *kp = k + (size_t)h * Dk, *bp = b + (size_t)h * Dk;
+    const float *ap = al + (size_t)h * Dk, *qp = q + (size_t)h * Dk;
+    const float *vp = v + (size_t)h * Dv, *wp = w + (size_t)h * Dv;
+    const float *sg = s + (size_t)h * G;
+    const float gamma = ga[h];
+
+    for (int i = (int)threadIdx.x; i < Dk * Dv; i += (int)blockDim.x)
+    {
+        const int d = i / Dv;
+        S[i] = ap[d] * Sh[i];
+        So[i] = S[i];
+    }
+    __syncthreads();
+    for (int e = (int)threadIdx.x; e < Dv; e += (int)blockDim.x)
+    {
+        float p = 0.f, r = 0.f;
+        for (int d = 0; d < Dk; ++d)
+        {
+            const float vv = S[(size_t)d * Dv + e];
+            p += kp[d] * vv;
+            r += bp[d] * vv;
+        }
+        const float se = sg[(int)(((long long)e * G) / Dv)];
+        const float u = wp[e] + gamma * se * (vp[e] - p);
+        z[e] = u - r;
+    }
+    __syncthreads();
+    for (int i = (int)threadIdx.x; i < Dk * Dv; i += (int)blockDim.x)
+    {
+        const int d = i / Dv, e = i % Dv;
+        So[i] = S[i] + kp[d] * z[e];
+    }
+    __syncthreads();
+    for (int e = (int)threadIdx.x; e < Dv; e += (int)blockDim.x)
+    {
+        float acc = 0.f;
+        for (int d = 0; d < Dk; ++d) acc += qp[d] * So[(size_t)d * Dv + e];
+        o[(size_t)h * Dv + e] = acc;
+    }
+}
+
+extern "C" int tape_launch_fcda_step_fw(const float *q, const float *k, const float *v,
+                                        const float *b, const float *w, const float *al,
+                                        const float *s, const float *ga, const float *Sin,
+                                        float *o, float *Sout, int H, int Dk, int Dv, int G,
+                                        cudaStream_t st)
+{
+    if (H > 0)
+    {
+        const size_t smem = ((size_t)Dk * Dv + (size_t)3 * Dv) * sizeof(float);
+        const int threads = 256;
+        TAPE_PDL_LAUNCH(tape_fcda_step_fw_k, H, threads, smem, st, q, k, v, b, w, al, s, ga, Sin,
+                        o, Sout, H, Dk, Dv, G);
     }
     TAPE_OPS2_END();
 }
@@ -630,8 +715,8 @@ extern "C" int tape_launch_fcda_bw(const float *q, const float *k, const float *
 extern "C" __global__ void tape_fcda_fw_split_k(const float *q, const float *k, const float *v,
                                                 const float *b, const float *w, const float *alpha,
                                                 const float *s, const float *gamma, float *o,
-                                                float *states, int R, int L, int Dk, int Dv,
-                                                int G, int C)
+                                                float *states, float *Sfin, int R, int L, int Dk,
+                                                int Dv, int G, int C)
 {
     TAPE_PDL_SYNC();
     const int rc = blockIdx.x;
@@ -708,6 +793,13 @@ extern "C" __global__ void tape_fcda_fw_split_k(const float *q, const float *k, 
         }
         __syncthreads();
     }
+    if (Sfin)
+        for (int i = threadIdx.x; i < DDc; i += blockDim.x)
+        {
+            const int d = i / Ec;
+            const int ee = i - d * Ec;
+            Sfin[(long long)r * DD + (long long)d * Dv + (e0 + ee)] = S[i];
+        }
     TAPE_PDL_TRIGGER();
 }
 
