@@ -4356,6 +4356,11 @@ namespace Tape
                 if (t.size()) std::memcpy(t.raw_data(), data, t.size() * sizeof(float));
                 entries_.emplace_back(name, std::move(t));
             }
+            // Free-form metadata stored in the safetensors header next to the
+            // tensors.  A self-describing checkpoint keeps its architecture
+            // JSON here (e.g. "metamodel_config"), so the file alone is enough
+            // to rebuild the model — no sidecar config, no CLI flags.
+            void meta(const std::string &key, const std::string &value) { meta_[key] = value; }
             void save(const std::string &path)
             {
                 TensorN::save_safetensors_multi(entries_, path, meta_);
