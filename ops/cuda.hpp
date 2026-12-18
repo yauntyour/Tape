@@ -40,7 +40,7 @@
 
 #include "cuda_launch.hpp"
 #include "cuda_ops_launch.hpp"
-#include "cuda_sgram_launch.hpp"
+#include "cuda_hippo_replay_launch.hpp"
 #include "cuda_meta_launch.hpp"
 #include "cuda_pdl.cuh"
 
@@ -648,7 +648,7 @@ namespace Tape
                 case OK::row_scale: case OK::scalar_scale: case OK::take_col:
                 case OK::summary: case OK::router_balance: case OK::fcda_erase:
                 case OK::fcda: case OK::fcda_chunk: case OK::fcda_step: case OK::moa:
-                case OK::sgram_read: case OK::sgram_retr: case OK::sgram_quant:
+                case OK::hippo_replay_read: case OK::hippo_replay_retr: case OK::hippo_replay_quant:
                 // Fused meta-operator families (ops/cuda_meta.cu) + the reduction
                 // they compose with.
                 case OK::sum_all: case OK::ew_chain: case OK::ew_reduce: case OK::gemm_epi:
@@ -2172,27 +2172,27 @@ namespace Tape
                 wrote(key(&tp, "t/", o.out_names[1]), false);
                 return;
             }
-            if (op_kind_id(o) == (uint16_t)OK::sgram_read)
+            if (op_kind_id(o) == (uint16_t)OK::hippo_replay_read)
             {
-                auto st = std::any_cast<std::shared_ptr<sgram::read_state>>(o.cache);
-                const sgram::cfg &cf = st->cf;
+                auto st = std::any_cast<std::shared_ptr<hippo_replay::read_state>>(o.cache);
+                const hippo_replay::cfg &cf = st->cf;
                 const int N = (int)(o.in[0]->size() / (size_t)cf.dq);
                 std::vector<CUdeviceptr> ip(6);
                 for (size_t i = 0; i < 6; ++i)
                     ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
                 shape_out(*o.out[0], {(size_t)N, (size_t)cf.dm});
                 DevEntry &y = slot(key(&tp, "t/", okey), (size_t)N * cf.dm * sizeof(float));
-                check_launch(tape_launch_sgram_read_fw(
+                check_launch(tape_launch_hippo_replay_read_fw(
                                  cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
                                  cfp(ip[5]), fp(y.d), N, cf.M, cf.r, cf.P, cf.dq, cf.dm, cf.k0,
                                  cf.k1, cf.k2, stream_),
-                             "tape_sgram_read_fw");
+                             "tape_hippo_replay_read_fw");
                 wrote(key(&tp, "t/", okey), false);
                 return;
             }
-            if (op_kind_id(o) == (uint16_t)OK::sgram_retr)
+            if (op_kind_id(o) == (uint16_t)OK::hippo_replay_retr)
             {
-                const sgram::cfg cf = std::any_cast<sgram::cfg>(o.cache);
+                const hippo_replay::cfg cf = std::any_cast<hippo_replay::cfg>(o.cache);
                 const int N = (int)(o.in[0]->size() / (size_t)cf.dq);
                 std::vector<CUdeviceptr> ip(5);
                 for (size_t i = 0; i < 5; ++i)
@@ -2200,16 +2200,16 @@ namespace Tape
                 shape_out(*o.out[0], {1});
                 DevEntry &y = slot(key(&tp, "t/", okey), sizeof(float));
                 zero_dev(y.d, 1);
-                check_launch(tape_launch_sgram_retr_fw(
+                check_launch(tape_launch_hippo_replay_retr_fw(
                                  cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
                                  fp(y.d), N, cf.M, cf.r, cf.dq, cf.dm, cf.tau, stream_),
-                             "tape_sgram_retr_fw");
+                             "tape_hippo_replay_retr_fw");
                 wrote(key(&tp, "t/", okey), false);
                 return;
             }
-            if (op_kind_id(o) == (uint16_t)OK::sgram_quant)
+            if (op_kind_id(o) == (uint16_t)OK::hippo_replay_quant)
             {
-                const sgram::cfg cf = std::any_cast<sgram::cfg>(o.cache);
+                const hippo_replay::cfg cf = std::any_cast<hippo_replay::cfg>(o.cache);
                 const int N = (int)(o.in[0]->size() / (size_t)cf.dm);
                 std::vector<CUdeviceptr> ip(6);
                 for (size_t i = 0; i < 6; ++i)
@@ -2217,10 +2217,10 @@ namespace Tape
                 shape_out(*o.out[0], {1});
                 DevEntry &y = slot(key(&tp, "t/", okey), sizeof(float));
                 zero_dev(y.d, 1);
-                check_launch(tape_launch_sgram_quant_fw(
+                check_launch(tape_launch_hippo_replay_quant_fw(
                                  cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
                                  cfp(ip[5]), fp(y.d), N, cf.M, cf.r, cf.dq, cf.dm, stream_),
-                             "tape_sgram_quant_fw");
+                             "tape_hippo_replay_quant_fw");
                 wrote(key(&tp, "t/", okey), false);
                 return;
             }
@@ -3354,11 +3354,11 @@ namespace Tape
                 if (dsin) wrote(key(&tp, "g/", o.in_names[8]), false);
                 return;
             }
-            if (op_kind_id(o) == (uint16_t)OK::sgram_read)
+            if (op_kind_id(o) == (uint16_t)OK::hippo_replay_read)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
-                auto st = std::any_cast<std::shared_ptr<sgram::read_state>>(o.cache);
-                const sgram::cfg &cf = st->cf;
+                auto st = std::any_cast<std::shared_ptr<hippo_replay::read_state>>(o.cache);
+                const hippo_replay::cfg &cf = st->cf;
                 const int N = (int)(o.in[0]->size() / (size_t)cf.dq);
                 std::vector<CUdeviceptr> ip(6);
                 for (size_t i = 0; i < 6; ++i)
@@ -3366,18 +3366,18 @@ namespace Tape
                 CUdeviceptr dout = grad_ptr(tp, o.out_names[0]);
                 DevEntry &gd = slot(key(&tp, "g/", o.in_names[0]),
                                     o.in[0]->size() * sizeof(float));
-                check_launch(tape_launch_sgram_read_bw(
+                check_launch(tape_launch_hippo_replay_read_bw(
                                  cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
                                  cfp(ip[5]), cfp(dout), fp(gd.d), N, cf.M, cf.r, cf.P, cf.dq,
                                  cf.dm, cf.k0, cf.k1, cf.k2, stream_),
-                             "tape_sgram_read_bw");
+                             "tape_hippo_replay_read_bw");
                 wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
             }
-            if (op_kind_id(o) == (uint16_t)OK::sgram_retr)
+            if (op_kind_id(o) == (uint16_t)OK::hippo_replay_retr)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
-                const sgram::cfg cf = std::any_cast<sgram::cfg>(o.cache);
+                const hippo_replay::cfg cf = std::any_cast<hippo_replay::cfg>(o.cache);
                 const int N = (int)(o.in[0]->size() / (size_t)cf.dq);
                 std::vector<CUdeviceptr> ip(5);
                 for (size_t i = 0; i < 5; ++i)
@@ -3386,18 +3386,18 @@ namespace Tape
                 DevEntry &gd = slot(key(&tp, "g/", o.in_names[0]),
                                     o.in[0]->size() * sizeof(float));
                 const float ls = (bc ? bc->aux_scale : 1.f) * cf.coef;
-                check_launch(tape_launch_sgram_retr_bw(
+                check_launch(tape_launch_hippo_replay_retr_bw(
                                  cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
                                  cfp(gout), fp(gd.d), N, cf.M, cf.r, cf.dq, cf.dm, cf.tau, ls,
                                  stream_),
-                             "tape_sgram_retr_bw");
+                             "tape_hippo_replay_retr_bw");
                 wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
             }
-            if (op_kind_id(o) == (uint16_t)OK::sgram_quant)
+            if (op_kind_id(o) == (uint16_t)OK::hippo_replay_quant)
             {
                 if (o.gin.empty() || !o.gin[0]) return;
-                const sgram::cfg cf = std::any_cast<sgram::cfg>(o.cache);
+                const hippo_replay::cfg cf = std::any_cast<hippo_replay::cfg>(o.cache);
                 const int N = (int)(o.in[0]->size() / (size_t)cf.dm);
                 std::vector<CUdeviceptr> ip(6);
                 for (size_t i = 0; i < 6; ++i)
@@ -3406,11 +3406,11 @@ namespace Tape
                 DevEntry &gd = slot(key(&tp, "g/", o.in_names[0]),
                                     o.in[0]->size() * sizeof(float));
                 const float ls = (bc ? bc->aux_scale : 1.f) * cf.coef;
-                check_launch(tape_launch_sgram_quant_bw(
+                check_launch(tape_launch_hippo_replay_quant_bw(
                                  cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
                                  cfp(ip[5]), cfp(gout), fp(gd.d), N, cf.M, cf.r, cf.dq, cf.dm,
                                  ls, stream_),
-                             "tape_sgram_quant_bw");
+                             "tape_hippo_replay_quant_bw");
                 wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
             }

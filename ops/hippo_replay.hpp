@@ -1,6 +1,6 @@
-#ifndef __TAPE_OPS_SGRAM_H__
-#define __TAPE_OPS_SGRAM_H__
-// Hippocampal Sgram memory operators (MetaModel).
+#ifndef __TAPE_OPS_HIPPO_REPLAY_H__
+#define __TAPE_OPS_HIPPO_REPLAY_H__
+// HippoReplay memory operators (MetaModel).
 //
 // These implement the fixed-budget hippocampal hash table of math.tex §3-5:
 //
@@ -15,14 +15,14 @@
 //
 // The hash lookup, write and replacement are host-side / stop-gradient (math
 // §6-7); only the read is differentiated through q, the retrieval loss through
-// q, and the Sgram commitment loss through vtilde.  The kernels are plain
+// q, and the HippoReplay commitment loss through vtilde.  The kernels are plain
 // CPU kernels; on CUDA the engine runs them through its CPU-fallback path, so
 // no CUDA kernel changes are needed.
 #include "ops.hpp"
 
 namespace Tape
 {
-    namespace sgram
+    namespace hippo_replay
     {
         struct cfg
         {
@@ -658,7 +658,7 @@ namespace Tape
                                 {std::move(out)}, &read_fw_impl<T>, &read_bw<T>,
                                 dtype_t::Float32);
             o.cache = st;
-            o.kind = "sgram_read";
+            o.kind = "hippo_replay_read";
             return o;
         }
 
@@ -672,7 +672,7 @@ namespace Tape
                                 {std::move(out)}, &retr_fw<T>, &retr_bw<T>,
                                 dtype_t::Float32);
             o.cache = cf;
-            o.kind = "sgram_retr";
+            o.kind = "hippo_replay_retr";
             return o;
         }
 
@@ -687,9 +687,9 @@ namespace Tape
                                 {std::move(out)}, &quant_fw<T>, &quant_bw<T>,
                                 dtype_t::Float32);
             o.cache = cf;
-            o.kind = "sgram_quant";
+            o.kind = "hippo_replay_quant";
             return o;
         }
-    } // namespace sgram
+    } // namespace hippo_replay
 } // namespace Tape
-#endif // __TAPE_OPS_SGRAM_H__
+#endif // __TAPE_OPS_HIPPO_REPLAY_H__

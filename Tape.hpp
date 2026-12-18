@@ -2377,7 +2377,7 @@ namespace Tape
         // the same tensor names => the same gradient storage is reused.
         // Bounded-memory streaming: drop every non-parameter tensor and
         // gradient buffer except the few persistent state slots in `keep`
-        // (FCDA S_t slots, Sgram table buffers).  Each chunk's activations and
+        // (FCDA S_t slots, HippoReplay table buffers).  Each chunk's activations and
         // intermediate CE gradients are released after its backward, so memory
         // is O(block) instead of growing with the streamed sequence.
         void retain_tensors(const std::unordered_set<std::string> &keep)
@@ -4690,33 +4690,35 @@ namespace Tape
                                              out, S_out, B, H, L, Dk, Dv, G));
         }
 
-        // ---- hippocampal Sgram memory operators (ops/sgram.hpp) ----------
+        // ---- HippoReplay memory operators (ops/hippo_replay.hpp) ---------------
         template <typename T>
-        Var<T> sgram_read(Var<T> q, Var<T> K, Var<T> V, Var<T> C, Var<T> rho, Var<T> hit,
-                          const sgram::cfg &cf)
+        Var<T> hippo_replay_read(Var<T> q, Var<T> K, Var<T> V, Var<T> C, Var<T> rho,
+                                 Var<T> hit, const hippo_replay::cfg &cf)
         {
             auto &tp = q.tape();
-            auto out = tp.fresh_name("sgram_read");
-            return tp.run(sgram::make_read<T>(out + "/op", q.key(), K.key(), V.key(), C.key(),
-                                              rho.key(), hit.key(), out, cf));
+            auto out = tp.fresh_name("hippo_replay_read");
+            return tp.run(hippo_replay::make_read<T>(out + "/op", q.key(), K.key(),
+                                                      V.key(), C.key(), rho.key(), hit.key(),
+                                                      out, cf));
         }
         template <typename T>
-        Var<T> sgram_retr_loss(Var<T> q, Var<T> K, Var<T> V, Var<T> C, Var<T> rho,
-                               const sgram::cfg &cf)
+        Var<T> hippo_replay_retr_loss(Var<T> q, Var<T> K, Var<T> V, Var<T> C, Var<T> rho,
+                                      const hippo_replay::cfg &cf)
         {
             auto &tp = q.tape();
-            auto out = tp.fresh_name("sgram_retr");
-            return tp.run(sgram::make_retr<T>(out + "/op", q.key(), K.key(), V.key(), C.key(),
-                                              rho.key(), out, cf));
+            auto out = tp.fresh_name("hippo_replay_retr");
+            return tp.run(hippo_replay::make_retr<T>(out + "/op", q.key(), K.key(),
+                                                      V.key(), C.key(), rho.key(), out, cf));
         }
         template <typename T>
-        Var<T> sgram_quant_loss(Var<T> vtilde, Var<T> q, Var<T> K, Var<T> V, Var<T> C,
-                                Var<T> rho, const sgram::cfg &cf)
+        Var<T> hippo_replay_quant_loss(Var<T> vtilde, Var<T> q, Var<T> K, Var<T> V, Var<T> C,
+                                       Var<T> rho, const hippo_replay::cfg &cf)
         {
             auto &tp = vtilde.tape();
-            auto out = tp.fresh_name("sgram_quant");
-            return tp.run(sgram::make_quant<T>(out + "/op", vtilde.key(), q.key(), K.key(),
-                                               V.key(), C.key(), rho.key(), out, cf));
+            auto out = tp.fresh_name("hippo_replay_quant");
+            return tp.run(hippo_replay::make_quant<T>(out + "/op", vtilde.key(), q.key(),
+                                                       K.key(), V.key(), C.key(), rho.key(),
+                                                       out, cf));
         }
 
         // ---- qkv split (one input -> three outputs) -------------------------
