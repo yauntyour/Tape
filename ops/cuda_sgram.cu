@@ -1,5 +1,5 @@
 // ============================================================================
-// ops/cuda_vgram.cu — CUDA kernels for the hippocampal v-gram memory (math.tex
+// ops/cuda_sgram.cu — CUDA kernels for the hippocampal Sgram memory (math.tex
 // §3-5).
 //
 // Warp-cooperative layout: one warp (32 lanes) per token.  Feature dimensions
@@ -92,8 +92,8 @@ __device__ int vg_probe_scores(const float *qp, float qn, const float *K, const 
     return valid;
 }
 
-// ---------------------------------------------------------------- vgram read
-extern "C" __global__ void tape_vgram_read_fw_k(const float *q, const float *K, const float *V,
+// ---------------------------------------------------------------- sgram read
+extern "C" __global__ void tape_sgram_read_fw_k(const float *q, const float *K, const float *V,
                                                 const float *C, const float *rho,
                                                 const float *hit, float *out, int N, int M, int r,
                                                 int P, int dq, int dm, float k0, float k1,
@@ -169,7 +169,7 @@ extern "C" __global__ void tape_vgram_read_fw_k(const float *q, const float *K, 
     }
 }
 
-extern "C" __global__ void tape_vgram_read_bw_k(const float *q, const float *K, const float *V,
+extern "C" __global__ void tape_sgram_read_bw_k(const float *q, const float *K, const float *V,
                                                 const float *C, const float *rho, const float *hit,
                                                 const float *dout, float *dq_out, int N, int M,
                                                 int r, int P, int dq, int dm, float k0, float k1,
@@ -295,7 +295,7 @@ __device__ int vg_target_slot_warp(const float *qp, float qn, const float *K, co
     return tgt;
 }
 
-extern "C" __global__ void tape_vgram_retr_fw_k(const float *q, const float *K, const float *V,
+extern "C" __global__ void tape_sgram_retr_fw_k(const float *q, const float *K, const float *V,
                                                 const float *C, const float *rho, float *out,
                                                 int N, int M, int r, int dq, int dm, float tau)
 {
@@ -329,7 +329,7 @@ extern "C" __global__ void tape_vgram_retr_fw_k(const float *q, const float *K, 
     if (lane == 0 && se > 0.f) atomicAdd(out, (mx + logf(se) - tlogit) / (float)N);
 }
 
-extern "C" __global__ void tape_vgram_retr_bw_k(const float *q, const float *K, const float *V,
+extern "C" __global__ void tape_sgram_retr_bw_k(const float *q, const float *K, const float *V,
                                                 const float *C, const float *rho, const float *gout,
                                                 float *dq_out, int N, int M, int r, int dq, int dm,
                                                 float tau, float ls)
@@ -381,7 +381,7 @@ extern "C" __global__ void tape_vgram_retr_bw_k(const float *q, const float *K, 
     }
 }
 
-extern "C" __global__ void tape_vgram_quant_fw_k(const float *vtilde, const float *q,
+extern "C" __global__ void tape_sgram_quant_fw_k(const float *vtilde, const float *q,
                                                  const float *K, const float *V, const float *C,
                                                  const float *rho, float *out, int N, int M, int r,
                                                  int dq, int dm)
@@ -407,7 +407,7 @@ extern "C" __global__ void tape_vgram_quant_fw_k(const float *vtilde, const floa
     if (lane == 0) atomicAdd(out, acc / (float)dm / (float)N);
 }
 
-extern "C" __global__ void tape_vgram_quant_bw_k(const float *vtilde, const float *q,
+extern "C" __global__ void tape_sgram_quant_bw_k(const float *vtilde, const float *q,
                                                  const float *K, const float *V, const float *C,
                                                  const float *rho, const float *gout,
                                                  float *dv_out, int N, int M, int r, int dq,
@@ -430,7 +430,7 @@ extern "C" __global__ void tape_vgram_quant_bw_k(const float *vtilde, const floa
 }
 
 // ------------------------------------------------------ launchers
-extern "C" int tape_launch_vgram_read_fw(const float *q, const float *K, const float *V,
+extern "C" int tape_launch_sgram_read_fw(const float *q, const float *K, const float *V,
                                          const float *C, const float *rho, const float *hit,
                                          float *out, int N, int M, int r, int P, int dq, int dm,
                                          float k0, float k1, float k2, cudaStream_t st)
@@ -442,12 +442,12 @@ extern "C" int tape_launch_vgram_read_fw(const float *q, const float *K, const f
         while (warps > 1 && (size_t)warps * (size_t)S * sizeof(float) > 40 * 1024) warps >>= 1;
         const int th = warps * 32;
         const size_t smem = (size_t)warps * (size_t)S * sizeof(float);
-        tape_vgram_read_fw_k<<<(N + warps - 1) / warps, th, smem, st>>>(
+        tape_sgram_read_fw_k<<<(N + warps - 1) / warps, th, smem, st>>>(
             q, K, V, C, rho, hit, out, N, M, r, P, dq, dm, k0, k1, k2);
     }
     VG_END();
 }
-extern "C" int tape_launch_vgram_read_bw(const float *q, const float *K, const float *V,
+extern "C" int tape_launch_sgram_read_bw(const float *q, const float *K, const float *V,
                                          const float *C, const float *rho, const float *hit,
                                          const float *dout, float *dq_out, int N, int M, int r,
                                          int P, int dq, int dm, float k0, float k1, float k2,
@@ -461,48 +461,48 @@ extern "C" int tape_launch_vgram_read_bw(const float *q, const float *K, const f
             warps >>= 1;
         const int th = warps * 32;
         const size_t smem = (size_t)warps * (size_t)(3 * S) * sizeof(float);
-        tape_vgram_read_bw_k<<<(N + warps - 1) / warps, th, smem, st>>>(
+        tape_sgram_read_bw_k<<<(N + warps - 1) / warps, th, smem, st>>>(
             q, K, V, C, rho, hit, dout, dq_out, N, M, r, P, dq, dm, k0, k1, k2);
     }
     VG_END();
 }
-extern "C" int tape_launch_vgram_retr_fw(const float *q, const float *K, const float *V,
+extern "C" int tape_launch_sgram_retr_fw(const float *q, const float *K, const float *V,
                                          const float *C, const float *rho, float *out, int N,
                                          int M, int r, int dq, int dm, float tau,
                                          cudaStream_t st)
 {
     if (N > 0)
-        tape_vgram_retr_fw_k<<<(N + 7) / 8, 256, 0, st>>>(q, K, V, C, rho, out, N, M, r, dq, dm,
+        tape_sgram_retr_fw_k<<<(N + 7) / 8, 256, 0, st>>>(q, K, V, C, rho, out, N, M, r, dq, dm,
                                                           tau);
     VG_END();
 }
-extern "C" int tape_launch_vgram_retr_bw(const float *q, const float *K, const float *V,
+extern "C" int tape_launch_sgram_retr_bw(const float *q, const float *K, const float *V,
                                          const float *C, const float *rho, const float *gout,
                                          float *dq_out, int N, int M, int r, int dq, int dm,
                                          float tau, float ls, cudaStream_t st)
 {
     if (N > 0)
-        tape_vgram_retr_bw_k<<<(N + 7) / 8, 256, 0, st>>>(q, K, V, C, rho, gout, dq_out, N, M, r,
+        tape_sgram_retr_bw_k<<<(N + 7) / 8, 256, 0, st>>>(q, K, V, C, rho, gout, dq_out, N, M, r,
                                                           dq, dm, tau, ls);
     VG_END();
 }
-extern "C" int tape_launch_vgram_quant_fw(const float *vtilde, const float *q, const float *K,
+extern "C" int tape_launch_sgram_quant_fw(const float *vtilde, const float *q, const float *K,
                                           const float *V, const float *C, const float *rho,
                                           float *out, int N, int M, int r, int dq, int dm,
                                           cudaStream_t st)
 {
     if (N > 0)
-        tape_vgram_quant_fw_k<<<(N + 7) / 8, 256, 0, st>>>(vtilde, q, K, V, C, rho, out, N, M, r,
+        tape_sgram_quant_fw_k<<<(N + 7) / 8, 256, 0, st>>>(vtilde, q, K, V, C, rho, out, N, M, r,
                                                            dq, dm);
     VG_END();
 }
-extern "C" int tape_launch_vgram_quant_bw(const float *vtilde, const float *q, const float *K,
+extern "C" int tape_launch_sgram_quant_bw(const float *vtilde, const float *q, const float *K,
                                           const float *V, const float *C, const float *rho,
                                           const float *gout, float *dv_out, int N, int M, int r,
                                           int dq, int dm, float ls, cudaStream_t st)
 {
     if (N > 0)
-        tape_vgram_quant_bw_k<<<(N + 7) / 8, 256, 0, st>>>(vtilde, q, K, V, C, rho, gout, dv_out,
+        tape_sgram_quant_bw_k<<<(N + 7) / 8, 256, 0, st>>>(vtilde, q, K, V, C, rho, gout, dv_out,
                                                            N, M, r, dq, dm, ls);
     VG_END();
 }

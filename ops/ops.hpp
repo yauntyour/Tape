@@ -252,7 +252,7 @@ namespace Tape
     // Semantic operator kinds generated from one X-macro table: the enum,
     // string -> id resolver, id -> name and dispatch validators stay in sync
     // without reflection (MSVC 19.52 has no P2996 <meta> yet).
-#define TAPE_OP_KIND_LIST(X)     X(add) X(bias_add) X(ce_head) X(embedding) X(ew_chain) X(ew_reduce) X(expand_heads) X(fcda) X(fcda_chunk) X(fcda_erase)     X(fcda_step) X(gather) X(gelu) X(gelu_tanh) X(gemm_epi) X(heads_merge) X(heads_split) X(layernorm) X(linear)     X(linear_ce) X(matmul) X(mha) X(moa) X(mul) X(rmsnorm) X(router_balance) X(row_scale)     X(scalar_scale) X(scale) X(scatter) X(sigmoid) X(silu) X(softmax) X(split_qkv) X(summary)     X(sum_all) X(swiglu) X(take_col) X(tanh) X(unit_norm_heads) X(reshape) X(vgram_quant) X(vgram_read) X(vgram_retr) X(vision_patch_embed)     X(vision_pos_embed) X(vision_rope)
+#define TAPE_OP_KIND_LIST(X)     X(add) X(bias_add) X(ce_head) X(embedding) X(ew_chain) X(ew_reduce) X(expand_heads) X(fcda) X(fcda_chunk) X(fcda_erase)     X(fcda_step) X(gather) X(gelu) X(gelu_tanh) X(gemm_epi) X(heads_merge) X(heads_split) X(layernorm) X(linear)     X(linear_ce) X(matmul) X(mha) X(moa) X(mul) X(rmsnorm) X(router_balance) X(row_scale)     X(scalar_scale) X(scale) X(scatter) X(sigmoid) X(silu) X(softmax) X(split_qkv) X(summary)     X(sum_all) X(swiglu) X(take_col) X(tanh) X(unit_norm_heads) X(reshape) X(sgram_quant) X(sgram_read) X(sgram_retr) X(vision_patch_embed)     X(vision_pos_embed) X(vision_rope)
 
     enum class OK : uint16_t
     {
@@ -539,7 +539,7 @@ namespace Tape
 #include "moa.hpp"
 #include "reduction.hpp"
 #include "route.hpp"
-#include "vgram.hpp"
+#include "sgram.hpp"
 #include "vision.hpp"
 
 // Native CUDA backend.  ops/cuda.hpp is the real backend: it links
