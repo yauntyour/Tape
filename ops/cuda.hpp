@@ -40,6 +40,7 @@
 
 #include "cuda_launch.hpp"
 #include "cuda_ops_launch.hpp"
+#include "cuda_vgram_launch.hpp"
 #include "cuda_meta_launch.hpp"
 #include "cuda_pdl.cuh"
 
@@ -622,6 +623,16 @@ namespace Tape
                     else ++it;
             }
 
+            // Streaming-cache refresh for the Muon momentum buffer: zero the
+            // persistent device state under `key` (a drift detector reset in
+            // the optimizer's recursive momentum cache).
+            void zero_momentum(const std::string &key)
+            {
+                auto it = devs_.find(key);
+                if (it != devs_.end() && it->second.d && it->second.bytes)
+                    zero_dev(it->second.d, it->second.bytes / sizeof(float));
+            }
+
             bool supports(const op<float> &o) const
             {
                 if (!ok_) return false;
@@ -636,7 +647,8 @@ namespace Tape
                 case OK::heads_merge: case OK::unit_norm_heads: case OK::expand_heads:
                 case OK::row_scale: case OK::scalar_scale: case OK::take_col:
                 case OK::summary: case OK::router_balance: case OK::fcda_erase:
-                case OK::fcda: case OK::fcda_step: case OK::moa:
+                case OK::fcda: case OK::fcda_chunk: case OK::fcda_step: case OK::moa:
+                case OK::vgram_read: case OK::vgram_retr: case OK::vgram_quant:
                 // Fused meta-operator families (ops/cuda_meta.cu) + the reduction
                 // they compose with.
                 case OK::sum_all: case OK::ew_chain: case OK::ew_reduce: case OK::gemm_epi:
@@ -2129,6 +2141,89 @@ namespace Tape
                 if (sfin_ptr) wrote(key(&tp, "t/", o.out_names[1]), false);
                 return;
             }
+            if (op_kind_id(o) == (uint16_t)OK::fcda_chunk)
+            {
+                auto st = std::any_cast<std::shared_ptr<gd::fcda_chunk_state<float>>>(o.cache);
+                const gd::fcda_chunk_cfg &cf = st->cfg;
+                const int R = cf.B * cf.H, L = cf.L, Dk = cf.Dk, Dv = cf.Dv, G = cf.G;
+                std::vector<CUdeviceptr> ip(9);
+                for (size_t i = 0; i < 9; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                shape_out(*o.out[0], {(size_t)cf.B, (size_t)cf.H, (size_t)L, (size_t)Dv});
+                shape_out(*o.out[1], {(size_t)cf.B, (size_t)cf.H * (size_t)Dk * (size_t)Dv});
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)R * L * Dv * sizeof(float));
+                DevEntry &ys = slot(key(&tp, "t/", o.out_names[1]),
+                                    (size_t)cf.B * cf.H * Dk * Dv * sizeof(float));
+                const std::string pk = key(&tp, "fc/", o.name);
+                DevEntry &states = slot(pk + "/states", (size_t)R * L * Dk * Dv * sizeof(float));
+                const size_t dd = (size_t)Dk * (size_t)Dv;
+                const bool fw_smem =
+                    (dd + (size_t)4 * Dk + (size_t)3 * Dv) * sizeof(float) <= 44 * 1024;
+                CUdeviceptr swork_ptr = 0;
+                if (!fw_smem)
+                    swork_ptr = slot(pk + "/s_work", (size_t)R * dd * sizeof(float)).d;
+                check_launch(tape_launch_fcda_chunk_fw(
+                                 cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
+                                 cfp(ip[5]), cfp(ip[6]), cfp(ip[7]), cfp(ip[8]), fp(y.d),
+                                 fp(states.d), fp(ys.d), swork_ptr ? fp(swork_ptr) : nullptr, R,
+                                 L, Dk, Dv, G, stream_),
+                             "tape_fcda_chunk_fw");
+                wrote(key(&tp, "t/", okey), false);
+                wrote(key(&tp, "t/", o.out_names[1]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vgram_read)
+            {
+                auto st = std::any_cast<std::shared_ptr<vgram::read_state>>(o.cache);
+                const vgram::cfg &cf = st->cf;
+                const int N = (int)(o.in[0]->size() / (size_t)cf.dq);
+                std::vector<CUdeviceptr> ip(6);
+                for (size_t i = 0; i < 6; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                shape_out(*o.out[0], {(size_t)N, (size_t)cf.dm});
+                DevEntry &y = slot(key(&tp, "t/", okey), (size_t)N * cf.dm * sizeof(float));
+                check_launch(tape_launch_vgram_read_fw(
+                                 cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
+                                 cfp(ip[5]), fp(y.d), N, cf.M, cf.r, cf.P, cf.dq, cf.dm, cf.k0,
+                                 cf.k1, cf.k2, stream_),
+                             "tape_vgram_read_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vgram_retr)
+            {
+                const vgram::cfg cf = std::any_cast<vgram::cfg>(o.cache);
+                const int N = (int)(o.in[0]->size() / (size_t)cf.dq);
+                std::vector<CUdeviceptr> ip(5);
+                for (size_t i = 0; i < 5; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                shape_out(*o.out[0], {1});
+                DevEntry &y = slot(key(&tp, "t/", okey), sizeof(float));
+                zero_dev(y.d, 1);
+                check_launch(tape_launch_vgram_retr_fw(
+                                 cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
+                                 fp(y.d), N, cf.M, cf.r, cf.dq, cf.dm, cf.tau, stream_),
+                             "tape_vgram_retr_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vgram_quant)
+            {
+                const vgram::cfg cf = std::any_cast<vgram::cfg>(o.cache);
+                const int N = (int)(o.in[0]->size() / (size_t)cf.dm);
+                std::vector<CUdeviceptr> ip(6);
+                for (size_t i = 0; i < 6; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                shape_out(*o.out[0], {1});
+                DevEntry &y = slot(key(&tp, "t/", okey), sizeof(float));
+                zero_dev(y.d, 1);
+                check_launch(tape_launch_vgram_quant_fw(
+                                 cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
+                                 cfp(ip[5]), fp(y.d), N, cf.M, cf.r, cf.dq, cf.dm, stream_),
+                             "tape_vgram_quant_fw");
+                wrote(key(&tp, "t/", okey), false);
+                return;
+            }
             if (op_kind_id(o) == (uint16_t)OK::moa)
             {
                 // Sparse active-expert path needs host-side grouping and
@@ -3211,6 +3306,112 @@ namespace Tape
                 if (dal) wrote(key(&tp, "g/", o.in_names[5]), false);
                 if (ds) wrote(key(&tp, "g/", o.in_names[6]), false);
                 if (dga) wrote(key(&tp, "g/", o.in_names[7]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::fcda_chunk)
+            {
+                auto st = std::any_cast<std::shared_ptr<gd::fcda_chunk_state<float>>>(o.cache);
+                const gd::fcda_chunk_cfg &cf = st->cfg;
+                const int R = cf.B * cf.H, L = cf.L, Dk = cf.Dk, Dv = cf.Dv, G = cf.G;
+                std::vector<CUdeviceptr> ip(8);
+                for (size_t i = 0; i < 8; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                CUdeviceptr dop = grad_ptr(tp, o.out_names[0]);
+                const std::string pk = key(&tp, "fc/", o.name);
+                DevEntry &states = slot(pk + "/states", (size_t)R * L * Dk * Dv * sizeof(float));
+                const size_t dd = (size_t)Dk * (size_t)Dv;
+                const bool bw_smem =
+                    (dd + (size_t)4 * Dk + (size_t)8 * Dv + 256) * sizeof(float) <= 44 * 1024;
+                CUdeviceptr adj_ptr = 0;
+                if (!bw_smem)
+                    adj_ptr = slot(pk + "/bwd_adj", (size_t)R * dd * sizeof(float)).d;
+                auto gslot = [&](size_t i) -> CUdeviceptr {
+                    if (i >= o.gin.size() || !o.gin[i]) return 0;
+                    return slot(key(&tp, "g/", o.in_names[i]),
+                                o.in[i]->size() * sizeof(float)).d;
+                };
+                CUdeviceptr dq = gslot(0), dk = gslot(1), dv = gslot(2), db = gslot(3);
+                CUdeviceptr dw = gslot(4), dal = gslot(5), ds = gslot(6), dga = gslot(7);
+                CUdeviceptr dsin = gslot(8);
+                check_launch(tape_launch_fcda_chunk_bw(
+                                 cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
+                                 cfp(ip[5]), cfp(ip[6]), cfp(ip[7]), cfp(dop), cfp(states.d),
+                                 dq ? fp(dq) : nullptr, dk ? fp(dk) : nullptr,
+                                 dv ? fp(dv) : nullptr, db ? fp(db) : nullptr,
+                                 dw ? fp(dw) : nullptr, dal ? fp(dal) : nullptr,
+                                 ds ? fp(ds) : nullptr, dga ? fp(dga) : nullptr,
+                                 dsin ? fp(dsin) : nullptr, adj_ptr ? fp(adj_ptr) : nullptr, R,
+                                 L, Dk, Dv, G, stream_),
+                             "tape_fcda_chunk_bw");
+                if (dq) wrote(key(&tp, "g/", o.in_names[0]), false);
+                if (dk) wrote(key(&tp, "g/", o.in_names[1]), false);
+                if (dv) wrote(key(&tp, "g/", o.in_names[2]), false);
+                if (db) wrote(key(&tp, "g/", o.in_names[3]), false);
+                if (dw) wrote(key(&tp, "g/", o.in_names[4]), false);
+                if (dal) wrote(key(&tp, "g/", o.in_names[5]), false);
+                if (ds) wrote(key(&tp, "g/", o.in_names[6]), false);
+                if (dga) wrote(key(&tp, "g/", o.in_names[7]), false);
+                if (dsin) wrote(key(&tp, "g/", o.in_names[8]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vgram_read)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                auto st = std::any_cast<std::shared_ptr<vgram::read_state>>(o.cache);
+                const vgram::cfg &cf = st->cf;
+                const int N = (int)(o.in[0]->size() / (size_t)cf.dq);
+                std::vector<CUdeviceptr> ip(6);
+                for (size_t i = 0; i < 6; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                CUdeviceptr dout = grad_ptr(tp, o.out_names[0]);
+                DevEntry &gd = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                check_launch(tape_launch_vgram_read_bw(
+                                 cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
+                                 cfp(ip[5]), cfp(dout), fp(gd.d), N, cf.M, cf.r, cf.P, cf.dq,
+                                 cf.dm, cf.k0, cf.k1, cf.k2, stream_),
+                             "tape_vgram_read_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vgram_retr)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const vgram::cfg cf = std::any_cast<vgram::cfg>(o.cache);
+                const int N = (int)(o.in[0]->size() / (size_t)cf.dq);
+                std::vector<CUdeviceptr> ip(5);
+                for (size_t i = 0; i < 5; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                CUdeviceptr gout = grad_ptr(tp, o.out_names[0]);
+                DevEntry &gd = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                const float ls = (bc ? bc->aux_scale : 1.f) * cf.coef;
+                check_launch(tape_launch_vgram_retr_bw(
+                                 cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
+                                 cfp(gout), fp(gd.d), N, cf.M, cf.r, cf.dq, cf.dm, cf.tau, ls,
+                                 stream_),
+                             "tape_vgram_retr_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
+                return;
+            }
+            if (op_kind_id(o) == (uint16_t)OK::vgram_quant)
+            {
+                if (o.gin.empty() || !o.gin[0]) return;
+                const vgram::cfg cf = std::any_cast<vgram::cfg>(o.cache);
+                const int N = (int)(o.in[0]->size() / (size_t)cf.dm);
+                std::vector<CUdeviceptr> ip(6);
+                for (size_t i = 0; i < 6; ++i)
+                    ip[i] = upload(key(&tp, "t/", o.in_names[i]), *o.in[i]);
+                CUdeviceptr gout = grad_ptr(tp, o.out_names[0]);
+                DevEntry &gd = slot(key(&tp, "g/", o.in_names[0]),
+                                    o.in[0]->size() * sizeof(float));
+                const float ls = (bc ? bc->aux_scale : 1.f) * cf.coef;
+                check_launch(tape_launch_vgram_quant_bw(
+                                 cfp(ip[0]), cfp(ip[1]), cfp(ip[2]), cfp(ip[3]), cfp(ip[4]),
+                                 cfp(ip[5]), cfp(gout), fp(gd.d), N, cf.M, cf.r, cf.dq, cf.dm,
+                                 ls, stream_),
+                             "tape_vgram_quant_bw");
+                wrote(key(&tp, "g/", o.in_names[0]), false);
                 return;
             }
             if (op_kind_id(o) == (uint16_t)OK::moa)

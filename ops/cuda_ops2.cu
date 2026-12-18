@@ -1959,3 +1959,578 @@ extern "C" int tape_launch_moa_scatter_add_dot_pad(const float *src, const int *
                         cnt_e, dst, dwr, stride, col, N, H);
     TAPE_OPS2_END();
 }
+
+extern "C" __global__ void tape_fcda_chunk_fw_k(const float *q, const float *k, const float *v,
+                                          const float *b, const float *w, const float *alpha,
+                                          const float *s, const float *gamma, float *o,
+                                          float *states, float *Sfin, const float *Sinit, float *s_work, int R, int L,
+                                          int Dk, int Dv, int G)
+{
+    TAPE_PDL_SYNC();
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    extern __shared__ float sm[];
+    float *k_s = sm;
+    float *al_s = k_s + Dk;
+    float *q_s = al_s + Dk;
+    float *b_s = q_s + Dk;
+    float *pred = b_s + Dk;
+    float *er = pred + Dv;
+    float *z = er + Dv;
+    const int DD = Dk * Dv;
+    float *S = s_work + (long long)r * DD;
+    for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        S[i] = Sinit ? Sinit[(long long)r * DD + i] : 0.f;
+    __syncthreads();
+    for (int t = 0; t < L; ++t)
+    {
+        const long long rt = (long long)r * L + t;
+        for (int i = threadIdx.x; i < DD; i += blockDim.x) states[rt * DD + i] = S[i];
+        if (threadIdx.x < Dk)
+        {
+            const int d = threadIdx.x;
+            k_s[d] = k[rt * Dk + d];
+            al_s[d] = alpha[rt * Dk + d];
+            q_s[d] = q[rt * Dk + d];
+            b_s[d] = b[rt * Dk + d];
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            float pr = 0.f, er_v = 0.f;
+            for (int d = 0; d < Dk; ++d)
+            {
+                const float P = al_s[d] * S[d * Dv + e];
+                pr += k_s[d] * P;
+                er_v += b_s[d] * P;
+            }
+            pred[e] = pr;
+            er[e] = er_v;
+        }
+        __syncthreads();
+        const float gam = gamma[rt];
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            const int g = fcda_group_of(e, Dv, G);
+            const float sv = s[rt * G + g];
+            z[e] = w[rt * Dv + e] + gam * sv * (v[rt * Dv + e] - pred[e]) - er[e];
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        {
+            const int d = i / Dv;
+            const int e = i - d * Dv;
+            S[i] = al_s[d] * S[i] + k_s[d] * z[e];
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            float acc = 0.f;
+            for (int d = 0; d < Dk; ++d) acc += q_s[d] * S[d * Dv + e];
+            o[rt * Dv + e] = acc;
+        }
+        __syncthreads();
+    }
+    if (Sfin)
+        for (int i = threadIdx.x; i < DD; i += blockDim.x) Sfin[(long long)r * DD + i] = S[i];
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_fcda_chunk_fw_smem_k(const float *q, const float *k, const float *v,
+                                              const float *b, const float *w, const float *alpha,
+                                              const float *s, const float *gamma, float *o,
+                                              float *states, float *Sfin, const float *Sinit, int R, int L, int Dk,
+                                              int Dv, int G)
+{
+    TAPE_PDL_SYNC();
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    extern __shared__ float sm[];
+    const int DD = Dk * Dv;
+    float *S = sm;                       // on-chip state matrix (SM shared cache)
+    float *k_s = S + DD;
+    float *al_s = k_s + Dk;
+    float *q_s = al_s + Dk;
+    float *b_s = q_s + Dk;
+    float *pred = b_s + Dk;
+    float *er = pred + Dv;
+    float *z = er + Dv;
+    for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        S[i] = Sinit ? Sinit[(long long)r * DD + i] : 0.f;
+    __syncthreads();
+    for (int t = 0; t < L; ++t)
+    {
+        const long long rt = (long long)r * L + t;
+        // snapshot S_{t-1} for the backward pass only; the state itself stays in SMEM
+        for (int i = threadIdx.x; i < DD; i += blockDim.x) states[rt * DD + i] = S[i];
+        if (threadIdx.x < Dk)
+        {
+            const int d = threadIdx.x;
+            k_s[d] = k[rt * Dk + d];
+            al_s[d] = alpha[rt * Dk + d];
+            q_s[d] = q[rt * Dk + d];
+            b_s[d] = b[rt * Dk + d];
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            float pr = 0.f, er_v = 0.f;
+            for (int d = 0; d < Dk; ++d)
+            {
+                const float P = al_s[d] * S[d * Dv + e];
+                pr += k_s[d] * P;
+                er_v += b_s[d] * P;
+            }
+            pred[e] = pr;
+            er[e] = er_v;
+        }
+        __syncthreads();
+        const float gam = gamma[rt];
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            const int g = fcda_group_of(e, Dv, G);
+            const float sv = s[rt * G + g];
+            z[e] = w[rt * Dv + e] + gam * sv * (v[rt * Dv + e] - pred[e]) - er[e];
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        {
+            const int d = i / Dv;
+            const int e = i - d * Dv;
+            S[i] = al_s[d] * S[i] + k_s[d] * z[e];
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            float acc = 0.f;
+            for (int d = 0; d < Dk; ++d) acc += q_s[d] * S[d * Dv + e];
+            o[rt * Dv + e] = acc;
+        }
+        __syncthreads();
+    }
+    if (Sfin)
+        for (int i = threadIdx.x; i < DD; i += blockDim.x) Sfin[(long long)r * DD + i] = S[i];
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_fcda_chunk_bw_k(const float *q, const float *k, const float *v,
+                                          const float *b, const float *w, const float *alpha,
+                                          const float *s, const float *gamma, const float *dop,
+                                          const float *states, float *dq, float *dk, float *dv,
+                                          float *db, float *dw, float *dal, float *ds, float *dga,
+                                          float *dSinit, float *adj, int R, int L, int Dk, int Dv, int G)
+{
+    TAPE_PDL_SYNC();
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    extern __shared__ float sm[];
+    float *k_s = sm;
+    float *al_s = k_s + Dk;
+    float *q_s = al_s + Dk;
+    float *b_s = q_s + Dk;
+    float *pred = b_s + Dk;
+    float *er = pred + Dv;
+    float *z_s = er + Dv;
+    float *dop_s = z_s + Dv;
+    float *dz_s = dop_s + Dv;
+    float *djs_s = dz_s + Dv;
+    float *v_s = djs_s + Dv;
+    float *w_s = v_s + Dv;
+    float *red = w_s + Dv;
+    const int DD = Dk * Dv;
+    float *Adj = adj + (long long)r * DD;
+
+    for (int t = L - 1; t >= 0; --t)
+    {
+        const long long rt = (long long)r * L + t;
+        const float *stp = states + rt * DD;
+        if (threadIdx.x < Dk)
+        {
+            const int d = threadIdx.x;
+            k_s[d] = k[rt * Dk + d];
+            al_s[d] = alpha[rt * Dk + d];
+            q_s[d] = q[rt * Dk + d];
+            b_s[d] = b[rt * Dk + d];
+        }
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            dop_s[e] = dop[rt * Dv + e];
+            v_s[e] = v[rt * Dv + e];
+            w_s[e] = w[rt * Dv + e];
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            float pr = 0.f, er_v = 0.f;
+            for (int d = 0; d < Dk; ++d)
+            {
+                const float P = al_s[d] * stp[d * Dv + e];
+                pr += k_s[d] * P;
+                er_v += b_s[d] * P;
+            }
+            pred[e] = pr;
+            er[e] = er_v;
+        }
+        __syncthreads();
+        const float gam = gamma[rt];
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            const int g = fcda_group_of(e, Dv, G);
+            const float sv = s[rt * G + g];
+            z_s[e] = w_s[e] + gam * sv * (v_s[e] - pred[e]) - er[e];
+        }
+        __syncthreads();
+        // dq: o = q^T S_t, S_t = P + k z
+        if (dq)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e)
+                {
+                    const float P = al_s[d] * stp[d * Dv + e];
+                    acc += (P + k_s[d] * z_s[e]) * dop_s[e];
+                }
+                dq[rt * Dk + d] += acc;
+            }
+        }
+        // Adj += q * dop
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        {
+            const int d = i / Dv;
+            const int e = i - d * Dv;
+            Adj[i] += q_s[d] * dop_s[e];
+        }
+        __syncthreads();
+        // dz = k^T Adj
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            float acc = 0.f;
+            for (int d = 0; d < Dk; ++d) acc += k_s[d] * Adj[d * Dv + e];
+            dz_s[e] = acc;
+        }
+        __syncthreads();
+        if (dk)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e) acc += Adj[d * Dv + e] * z_s[e];
+                dk[rt * Dk + d] += acc;
+            }
+        }
+        if (db)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e)
+                    acc += (al_s[d] * stp[d * Dv + e]) * (-dz_s[e]);
+                db[rt * Dk + d] += acc;
+            }
+        }
+        __syncthreads();
+        // dP += b * (-dz)
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        {
+            const int d = i / Dv;
+            const int e = i - d * Dv;
+            Adj[i] += b_s[d] * (-dz_s[e]);
+        }
+        // dw / djs / dv / dga / ds
+        float local_dga = 0.f;
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            const float du = dz_s[e];
+            if (dw) dw[rt * Dv + e] += du;
+            const int g = fcda_group_of(e, Dv, G);
+            const float sv = s[rt * G + g];
+            const float djs = gam * sv * du;
+            djs_s[e] = djs;
+            if (dv) dv[rt * Dv + e] += djs;
+            const float vp = v_s[e] - pred[e];
+            if (ds) atomicAdd(ds + rt * G + g, gam * vp * du);
+            local_dga += sv * vp * du;
+        }
+        red[threadIdx.x] = local_dga;
+        __syncthreads();
+        for (int st = blockDim.x / 2; st > 0; st >>= 1)
+        {
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+            __syncthreads();
+        }
+        if (dga && threadIdx.x == 0) dga[rt] += red[0];
+        __syncthreads();
+        // pred = k^T P backprop with -djs
+        if (dk)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e)
+                    acc += (al_s[d] * stp[d * Dv + e]) * (-djs_s[e]);
+                dk[rt * Dk + d] += acc;
+            }
+        }
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        {
+            const int d = i / Dv;
+            const int e = i - d * Dv;
+            Adj[i] += k_s[d] * (-djs_s[e]);
+        }
+        __syncthreads();
+        // P = alpha * S_{t-1}: dal and Adj = alpha * dP
+        for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+        {
+            if (dal)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e) acc += Adj[d * Dv + e] * stp[d * Dv + e];
+                dal[rt * Dk + d] += acc;
+            }
+            for (int e = 0; e < Dv; ++e) Adj[d * Dv + e] = al_s[d] * Adj[d * Dv + e];
+        }
+        __syncthreads();
+    }
+    if (dSinit)
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+            dSinit[(long long)r * DD + i] += Adj[i];
+    TAPE_PDL_TRIGGER();
+}
+
+extern "C" __global__ void tape_fcda_chunk_bw_smem_k(const float *q, const float *k, const float *v,
+                                               const float *b, const float *w, const float *alpha,
+                                               const float *s, const float *gamma,
+                                               const float *dop, const float *states, float *dq,
+                                               float *dk, float *dv, float *db, float *dw,
+                                               float *dal, float *ds, float *dga, float *dSinit, int R, int L,
+                                               int Dk, int Dv, int G)
+{
+    TAPE_PDL_SYNC();
+    const int r = blockIdx.x;
+    if (r >= R) return;
+    extern __shared__ float sm[];
+    const int DD = Dk * Dv;
+    float *Adj = sm;                     // on-chip adjoint state (SM shared cache)
+    float *k_s = Adj + DD;
+    float *al_s = k_s + Dk;
+    float *q_s = al_s + Dk;
+    float *b_s = q_s + Dk;
+    float *pred = b_s + Dk;
+    float *er = pred + Dv;
+    float *z_s = er + Dv;
+    float *dop_s = z_s + Dv;
+    float *dz_s = dop_s + Dv;
+    float *djs_s = dz_s + Dv;
+    float *v_s = djs_s + Dv;
+    float *w_s = v_s + Dv;
+    float *red = w_s + Dv;
+    for (int i = threadIdx.x; i < DD; i += blockDim.x) Adj[i] = 0.f;
+    __syncthreads();
+
+    for (int t = L - 1; t >= 0; --t)
+    {
+        const long long rt = (long long)r * L + t;
+        const float *stp = states + rt * DD;
+        if (threadIdx.x < Dk)
+        {
+            const int d = threadIdx.x;
+            k_s[d] = k[rt * Dk + d];
+            al_s[d] = alpha[rt * Dk + d];
+            q_s[d] = q[rt * Dk + d];
+            b_s[d] = b[rt * Dk + d];
+        }
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            dop_s[e] = dop[rt * Dv + e];
+            v_s[e] = v[rt * Dv + e];
+            w_s[e] = w[rt * Dv + e];
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            float pr = 0.f, er_v = 0.f;
+            for (int d = 0; d < Dk; ++d)
+            {
+                const float P = al_s[d] * stp[d * Dv + e];
+                pr += k_s[d] * P;
+                er_v += b_s[d] * P;
+            }
+            pred[e] = pr;
+            er[e] = er_v;
+        }
+        __syncthreads();
+        const float gam = gamma[rt];
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            const int g = fcda_group_of(e, Dv, G);
+            const float sv = s[rt * G + g];
+            z_s[e] = w_s[e] + gam * sv * (v_s[e] - pred[e]) - er[e];
+        }
+        __syncthreads();
+        if (dq)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e)
+                {
+                    const float P = al_s[d] * stp[d * Dv + e];
+                    acc += (P + k_s[d] * z_s[e]) * dop_s[e];
+                }
+                dq[rt * Dk + d] += acc;
+            }
+        }
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        {
+            const int d = i / Dv;
+            const int e = i - d * Dv;
+            Adj[i] += q_s[d] * dop_s[e];
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            float acc = 0.f;
+            for (int d = 0; d < Dk; ++d) acc += k_s[d] * Adj[d * Dv + e];
+            dz_s[e] = acc;
+        }
+        __syncthreads();
+        if (dk)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e) acc += Adj[d * Dv + e] * z_s[e];
+                dk[rt * Dk + d] += acc;
+            }
+        }
+        if (db)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e)
+                    acc += (al_s[d] * stp[d * Dv + e]) * (-dz_s[e]);
+                db[rt * Dk + d] += acc;
+            }
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        {
+            const int d = i / Dv;
+            const int e = i - d * Dv;
+            Adj[i] += b_s[d] * (-dz_s[e]);
+        }
+        float local_dga = 0.f;
+        for (int e = threadIdx.x; e < Dv; e += blockDim.x)
+        {
+            const float du = dz_s[e];
+            if (dw) dw[rt * Dv + e] += du;
+            const int g = fcda_group_of(e, Dv, G);
+            const float sv = s[rt * G + g];
+            const float djs = gam * sv * du;
+            djs_s[e] = djs;
+            if (dv) dv[rt * Dv + e] += djs;
+            const float vp = v_s[e] - pred[e];
+            if (ds) atomicAdd(ds + rt * G + g, gam * vp * du);
+            local_dga += sv * vp * du;
+        }
+        red[threadIdx.x] = local_dga;
+        __syncthreads();
+        for (int st = blockDim.x / 2; st > 0; st >>= 1)
+        {
+            if (threadIdx.x < st) red[threadIdx.x] += red[threadIdx.x + st];
+            __syncthreads();
+        }
+        if (dga && threadIdx.x == 0) dga[rt] += red[0];
+        __syncthreads();
+        if (dk)
+        {
+            for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e)
+                    acc += (al_s[d] * stp[d * Dv + e]) * (-djs_s[e]);
+                dk[rt * Dk + d] += acc;
+            }
+        }
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+        {
+            const int d = i / Dv;
+            const int e = i - d * Dv;
+            Adj[i] += k_s[d] * (-djs_s[e]);
+        }
+        __syncthreads();
+        for (int d = threadIdx.x; d < Dk; d += blockDim.x)
+        {
+            if (dal)
+            {
+                float acc = 0.f;
+                for (int e = 0; e < Dv; ++e) acc += Adj[d * Dv + e] * stp[d * Dv + e];
+                dal[rt * Dk + d] += acc;
+            }
+            for (int e = 0; e < Dv; ++e) Adj[d * Dv + e] = al_s[d] * Adj[d * Dv + e];
+        }
+        __syncthreads();
+    }
+    if (dSinit)
+        for (int i = threadIdx.x; i < DD; i += blockDim.x)
+            dSinit[(long long)r * DD + i] += Adj[i];
+    TAPE_PDL_TRIGGER();
+}
+
+
+extern "C" int tape_launch_fcda_chunk_fw(const float *q, const float *k, const float *v,
+                                         const float *b, const float *w, const float *alpha,
+                                         const float *s, const float *gamma, const float *Sinit,
+                                         float *o, float *states, float *Sout, float *s_work,
+                                         int R, int L, int Dk, int Dv, int G, cudaStream_t st)
+{
+    if (R > 0)
+    {
+        const size_t dd = (size_t)Dk * (size_t)Dv;
+        const size_t smem_bytes = (dd + (size_t)4 * Dk + (size_t)3 * Dv) * sizeof(float);
+        if (smem_bytes <= 44 * 1024)
+        {
+            TAPE_PDL_LAUNCH(tape_fcda_chunk_fw_smem_k, R, 256, smem_bytes, st, q, k, v, b, w,
+                            alpha, s, gamma, o, states, Sout, Sinit, R, L, Dk, Dv, G);
+        }
+        else
+        {
+            const size_t sh = (size_t)(4 * Dk + 3 * Dv) * sizeof(float);
+            TAPE_PDL_LAUNCH(tape_fcda_chunk_fw_k, R, 256, sh, st, q, k, v, b, w, alpha, s, gamma,
+                            o, states, Sout, Sinit, s_work, R, L, Dk, Dv, G);
+        }
+    }
+    TAPE_OPS2_END();
+}
+
+extern "C" int tape_launch_fcda_chunk_bw(const float *q, const float *k, const float *v,
+                                         const float *b, const float *w, const float *alpha,
+                                         const float *s, const float *gamma, const float *dop,
+                                         const float *states, float *dq, float *dk, float *dv,
+                                         float *db, float *dw, float *dal, float *ds, float *dga,
+                                         float *dSinit, float *adj, int R, int L, int Dk, int Dv,
+                                         int G, cudaStream_t st)
+{
+    if (R > 0)
+    {
+        const size_t dd = (size_t)Dk * (size_t)Dv;
+        const size_t smem_bytes = (dd + (size_t)4 * Dk + (size_t)8 * Dv + 256) * sizeof(float);
+        if (smem_bytes <= 44 * 1024)
+        {
+            TAPE_PDL_LAUNCH(tape_fcda_chunk_bw_smem_k, R, 256, smem_bytes, st, q, k, v, b, w,
+                            alpha, s, gamma, dop, states, dq, dk, dv, db, dw, dal, ds, dga,
+                            dSinit, R, L, Dk, Dv, G);
+        }
+        else
+        {
+            cudaMemsetAsync(adj, 0, (size_t)R * Dk * Dv * sizeof(float), st);
+            const size_t sh = (size_t)(4 * Dk + 9 * Dv + 256) * sizeof(float);
+            TAPE_PDL_LAUNCH(tape_fcda_chunk_bw_k, R, 256, sh, st, q, k, v, b, w, alpha, s, gamma,
+                            dop, states, dq, dk, dv, db, dw, dal, ds, dga, dSinit, adj, R, L, Dk,
+                            Dv, G);
+        }
+    }
+    TAPE_OPS2_END();
+}

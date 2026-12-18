@@ -1083,7 +1083,8 @@ namespace Tape
         // ------------------------------------------------------------------
         MemoryEstimate estimate_param_memory(bool include_grads = true,
                                              bool include_optimizer = true,
-                                             bool include_bf16 = true) const
+                                             bool include_bf16 = true,
+                                             int optimizer_moments = 2) const
         {
             MemoryEstimate e;
             const size_t elem = sizeof(T);
@@ -1106,12 +1107,14 @@ namespace Tape
                 if (device_ == Device::CUDA) e.device_grads = param_bytes;
                 else e.host_grads = param_bytes;
             }
-            // AdamW keeps two moments per parameter; FP32 masters share the
-            // parameter storage, so they add nothing.
+            // AdamW keeps two moments per parameter; Muon keeps one recursive
+            // momentum buffer for matrix parameters (optimizer_moments = 1);
+            // SGD keeps none.  FP32 masters share the parameter storage.
             if (include_optimizer)
             {
-                if (device_ == Device::CUDA) e.device_optimizer = param_bytes * 2;
-                else e.host_optimizer = param_bytes * 2;
+                const size_t m = (size_t)std::max(optimizer_moments, 0);
+                if (device_ == Device::CUDA) e.device_optimizer = param_bytes * m;
+                else e.host_optimizer = param_bytes * m;
             }
             if (include_bf16 && device_ == Device::CUDA && bf16_autocast())
                 e.device_bf16 = param_bytes;
@@ -1142,10 +1145,11 @@ namespace Tape
         MemoryEstimate assert_startup_budget(double max_utilization = 0.9,
                                              bool include_grads = true,
                                              bool include_optimizer = true,
-                                             bool include_bf16 = true) const
+                                             bool include_bf16 = true,
+                                             int optimizer_moments = 2) const
         {
-            MemoryEstimate e =
-                estimate_param_memory(include_grads, include_optimizer, include_bf16);
+            MemoryEstimate e = estimate_param_memory(include_grads, include_optimizer,
+                                                     include_bf16, optimizer_moments);
             const double util = max_utilization <= 0.0 ? 1.0 : max_utilization;
             bool ok = true;
             if (device_ == Device::CUDA && e.gpu_total > 0 &&
@@ -1445,6 +1449,28 @@ namespace Tape
         // CUDA every mirror copy is queued on the backend stream and synced
         // once, so reading ce and aux after a forward costs one sync, not two.
         // An invalid Var yields 0, so an absent loss term needs no special case.
+        // Batch host mirror download: queue every named tensor on the stream and
+        // synchronise once (a table/memory update that reads several GPU tensors
+        // on the host then costs one sync instead of one per tensor).
+        void download_tensors(const std::vector<std::string> &names)
+        {
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (device_ == Device::CUDA && cuda_ready())
+                {
+                    std::vector<std::pair<std::string, tensor_t *>> items;
+                    items.reserve(names.size());
+                    for (const auto &nm : names)
+                    {
+                        auto it = tensors.find(nm);
+                        if (it == tensors.end()) continue;
+                        items.emplace_back(cuda_be::Backend::key(this, "t/", nm), &it->second);
+                    }
+                    if (!items.empty()) cuda_be::backend().download_many(items);
+                }
+            }
+        }
+
         void scalars(std::initializer_list<Var<T>> vs, double *out)
         {
             if constexpr (std::is_same_v<T, float>)
@@ -2349,6 +2375,34 @@ namespace Tape
         // Drop the recorded graph but keep parameters and the reusable gradient
         // buffers. The name counter is reset so an identical rebuild produces
         // the same tensor names => the same gradient storage is reused.
+        // Bounded-memory streaming: drop every non-parameter tensor and
+        // gradient buffer except the few persistent state slots in `keep`
+        // (FCDA S_t slots, v-gram table buffers).  Each chunk's activations and
+        // intermediate CE gradients are released after its backward, so memory
+        // is O(block) instead of growing with the streamed sequence.
+        void retain_tensors(const std::unordered_set<std::string> &keep)
+        {
+            forward_replay_ = false;
+            forward_cursor_ = 0;
+            ops.clear();
+            order.clear();
+            name_counter_ = 0;
+            for (auto it = tensors.begin(); it != tensors.end();)
+            {
+                if (!is_param(it->first) && keep.count(it->first) == 0)
+                    it = tensors.erase(it);
+                else
+                    ++it;
+            }
+            for (auto it = grads.begin(); it != grads.end();)
+            {
+                if (!is_param(it->first) && keep.count(it->first) == 0)
+                    it = grads.erase(it);
+                else
+                    ++it;
+            }
+        }
+
         void clear_ops(bool keep_activations = false)
         {
             if (keep_activations && policy_ == Policy::Eager && device_ == Device::CUDA)
@@ -2566,6 +2620,10 @@ namespace Tape
 
             uint64_t steps() const { return t_; }
             void set_steps(uint64_t s) { t_ = s; }
+            // Streaming cache diagnostics: how many times the drift detector
+            // refreshed (reset) the recursive Muon momentum cache.
+            uint64_t cache_resets() const { return cache_resets_; }
+            double drift_ratio() const { return drift_ratio_; }
 
             // Muon applies to matrix-shaped parameters (>=2D by default; the
             // optional "hidden" scope mirrors Moonlight's exclusion of
@@ -2715,6 +2773,67 @@ namespace Tape
                 const bool nesterov = get<bool>("nesterov", true);
                 const int ns_steps = std::max(1, get<int>("ns_steps", 5));
                 const float lr_scale = get<float>("lr_scale", 0.2f);
+                // ---- streaming-cache refresh (math.tex §7) --------------------
+                // Muon's momentum is the only gradient-history state and is
+                // recursive (M_k = momentum * M_{k-1} + G_k), i.e. O(params)
+                // regardless of how many tokens/chunks have been streamed.  A
+                // drift detector compares the current gradient L2 norm with its
+                // recursive EMA; when the ratio exceeds drift_tau the stale
+                // momentum cache is flushed (M <- 0) so no per-chunk gradient
+                // history ever has to be retained.
+                const float drift_tau = get<float>("drift_tau", 0.f);
+                if (drift_tau > 0.f)
+                {
+                    double ss = 0.0;
+                    for (auto &[n, p] : params_)
+                    {
+                        if (!p.trainable) continue;
+                        auto git = tape_.grads.find(n);
+                        if (git == tape_.grads.end()) continue;
+                        if (git->second.size() != p.master.size()) continue;
+                        const T *gp = git->second.raw_data();
+                        for (size_t i = 0; i < git->second.size(); ++i)
+                        {
+                            const double v = (double)num(gp[i]);
+                            ss += v * v;
+                        }
+                    }
+                    const double gn = std::sqrt(ss);
+                    const float drift_decay = get<float>("drift_decay", 0.95f);
+                    if (mom_ref_norm_ <= 0.0)
+                    {
+                        mom_ref_norm_ = gn > 0.0 ? gn : 1.0;
+                        drift_ratio_ = 1.0;
+                    }
+                    else
+                    {
+                        drift_ratio_ = gn / std::max(mom_ref_norm_, 1e-12);
+                        if (drift_ratio_ > (double)drift_tau)
+                        {
+                            for (auto &[n, p] : params_)
+                            {
+                                if (!p.trainable) continue;
+                                if (p.m.size())
+                                {
+                                    std::fill(p.m.raw_data(),
+                                              p.m.raw_data() + p.m.size(), from_num<T>(0.f));
+                                }
+                                if constexpr (std::is_same_v<T, float>)
+                                    if (tape_.cuda_ready())
+                                        cuda_be::backend().zero_momentum(
+                                            cuda_be::Backend::key(&tape_, "m/", n));
+                            }
+                            mom_ref_norm_ = gn > 0.0 ? gn : 1.0;
+                            ++cache_resets_;
+                        }
+                        else
+                        {
+                            mom_ref_norm_ =
+                                (double)drift_decay * mom_ref_norm_ +
+                                (1.0 - (double)drift_decay) * gn;
+                        }
+                    }
+                }
                 float gscale = 1.f;
                 if (get<float>("clip", 0.f) > 0.f)
                 {
@@ -2902,6 +3021,9 @@ namespace Tape
             std::unordered_map<std::string, Param> params_;
             std::unordered_map<std::string, StepFn> algos_;
             uint64_t t_ = 0;
+            double mom_ref_norm_ = 0.0;
+            double drift_ratio_ = 1.0;
+            uint64_t cache_resets_ = 0;
         };
 
     private:
@@ -4551,6 +4673,50 @@ namespace Tape
             return tp.run(make_fcda_step<T>(out + "/op", q.key(), k.key(), v.key(), b.key(),
                                             w.key(), alpha.key(), s.key(), gamma.key(), S_in,
                                             out, S_out, H, Dk, Dv, G));
+        }
+
+        // FCDA block with carried recurrent state (streaming pretraining):
+        // S_in / S_out are persistent state slot names, [B*H, Dk, Dv].
+        template <typename T>
+        Var<T> fcda_chunk(Var<T> q, Var<T> k, Var<T> v, Var<T> b, Var<T> w, Var<T> alpha,
+                          Var<T> s, Var<T> gamma, const std::string &S_in,
+                          const std::string &S_out, int B, int H, int L, int Dk, int Dv,
+                          int G = 1)
+        {
+            auto &tp = q.tape();
+            auto out = tp.fresh_name("fcda_chunk");
+            return tp.run(make_fcda_chunk<T>(out + "/op", q.key(), k.key(), v.key(), b.key(),
+                                             w.key(), alpha.key(), s.key(), gamma.key(), S_in,
+                                             out, S_out, B, H, L, Dk, Dv, G));
+        }
+
+        // ---- hippocampal v-gram memory operators (ops/vgram.hpp) ----------
+        template <typename T>
+        Var<T> vgram_read(Var<T> q, Var<T> K, Var<T> V, Var<T> C, Var<T> rho, Var<T> hit,
+                          const vgram::cfg &cf)
+        {
+            auto &tp = q.tape();
+            auto out = tp.fresh_name("vgram_read");
+            return tp.run(vgram::make_read<T>(out + "/op", q.key(), K.key(), V.key(), C.key(),
+                                              rho.key(), hit.key(), out, cf));
+        }
+        template <typename T>
+        Var<T> vgram_retr_loss(Var<T> q, Var<T> K, Var<T> V, Var<T> C, Var<T> rho,
+                               const vgram::cfg &cf)
+        {
+            auto &tp = q.tape();
+            auto out = tp.fresh_name("vgram_retr");
+            return tp.run(vgram::make_retr<T>(out + "/op", q.key(), K.key(), V.key(), C.key(),
+                                              rho.key(), out, cf));
+        }
+        template <typename T>
+        Var<T> vgram_quant_loss(Var<T> vtilde, Var<T> q, Var<T> K, Var<T> V, Var<T> C,
+                                Var<T> rho, const vgram::cfg &cf)
+        {
+            auto &tp = vtilde.tape();
+            auto out = tp.fresh_name("vgram_quant");
+            return tp.run(vgram::make_quant<T>(out + "/op", vtilde.key(), q.key(), K.key(),
+                                               V.key(), C.key(), rho.key(), out, cf));
         }
 
         // ---- qkv split (one input -> three outputs) -------------------------

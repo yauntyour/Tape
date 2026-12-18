@@ -703,6 +703,271 @@ namespace Tape
             }
         }
 
+        // ------------------- FCDA chunk with carried state -------------------
+        // One token-block of the FCDA recurrence with the state handed in and
+        // out as real graph tensors, so chunked/streaming pretraining can carry
+        // S_t across blocks without re-running the prefix:
+        //
+        //   S_0 = S_in
+        //   P_t = diag(alpha_t) S_{t-1}
+        //   z_t = w_t + gamma_t s_t (v_t - k_t^T P_t) - b_t^T P_t
+        //   S_t = P_t + k_t z_t^T
+        //   o_t = q_t^T S_t                       -> S_L = S_out
+        //
+        // Layout matches fcda_fw: q,k,b,alpha [B*H,L,Dk]; v,w [B*H,L,Dv];
+        // s [B*H,L,G]; gamma [B*H,L,1]; S_in/S_out [B*H,Dk,Dv]; o [B*H,L,Dv].
+        // Backward propagates into every block-local input AND into S_in, so a
+        // block graph can be backpropagated on its own (the next block's graph
+        // starts from the same S_out, which is the cache-refresh boundary).
+        struct fcda_chunk_cfg
+        {
+            int B = 1, H = 1, L = 1, Dk = 1, Dv = 1, G = 1;
+        };
+        template <typename T>
+        struct fcda_chunk_state
+        {
+            fcda_chunk_cfg cfg;
+            TensorN::Tensor<T> states; // [B*H, L, Dk, Dv] within the chunk
+            std::vector<float> scratch;
+            void adopt(const fcda_chunk_state &fresh) { cfg = fresh.cfg; }
+        };
+
+        template <typename T>
+        void fcda_chunk_fw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<fcda_chunk_state<T>>>(*c.cache);
+            const fcda_chunk_cfg &cf = st->cfg;
+            const int B = cf.B, H = cf.H, L = cf.L, Dk = cf.Dk, Dv = cf.Dv, G = cf.G;
+            const int R = B * H;
+            const T *q = c.in[0]->raw_data();
+            const T *k = c.in[1]->raw_data();
+            const T *v = c.in[2]->raw_data();
+            const T *b = c.in[3]->raw_data();
+            const T *w = c.in[4]->raw_data();
+            const T *al = c.in[5]->raw_data();
+            const T *s = c.in[6]->raw_data();
+            const T *ga = c.in[7]->raw_data();
+            const T *sin = c.in[8]->raw_data();
+            auto &o = *c.out[0];
+            out_like(o, {(size_t)B, (size_t)H, (size_t)L, (size_t)Dv});
+            T *po = o.raw_data();
+            auto &so = *c.out[1];
+            // Flat per-sequence slot: [B, H*Dk*Dv] so the streaming cache can
+            // gather/scatter sequence rows when MoL routing splits a batch.
+            out_like(so, {(size_t)B, (size_t)H * (size_t)Dk * (size_t)Dv});
+            T *pso = so.raw_data();
+            out_like(st->states, {(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
+            T *stt = st->states.raw_data();
+
+            const size_t per = 2 * (size_t)Dk * Dv + 3 * (size_t)Dv;
+            float *scr = scratch_of(st->scratch, (size_t)omp_team_size() * per);
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long r = 0; r < R; ++r)
+            {
+                float *base = scr + (size_t)omp_tid() * per;
+                float *S = base, *P = S + (size_t)Dk * Dv, *pred = P + (size_t)Dk * Dv,
+                      *er = pred + Dv, *z = er + Dv;
+                const T *s0 = sin + (size_t)r * (size_t)Dk * (size_t)Dv;
+                for (int i = 0; i < Dk * Dv; ++i) S[i] = num(s0[i]);
+                for (int t = 0; t < L; ++t)
+                {
+                    const long long rt = (long long)r * L + t;
+                    for (int i = 0; i < Dk * Dv; ++i) stt[rt * Dk * Dv + i] = from_num<T>(S[i]);
+                    const T *qp = q + rt * Dk, *kp = k + rt * Dk, *bp = b + rt * Dk;
+                    const T *vp = v + rt * Dv, *wp = w + rt * Dv;
+                    const T *ap = al + rt * Dk, *sp = s + rt * G;
+                    const float gamma = num(ga[rt]);
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                            P[d * Dv + e] = num(ap[d]) * S[d * Dv + e];
+                    for (int e = 0; e < Dv; ++e) pred[e] = er[e] = 0.f;
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            pred[e] += num(kp[d]) * P[d * Dv + e];
+                            er[e] += num(bp[d]) * P[d * Dv + e];
+                        }
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        const float u = num(wp[e]) + gamma * num(sp[group_of(e, Dv, G)]) *
+                                                             (num(vp[e]) - pred[e]);
+                        z[e] = u - er[e];
+                    }
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                            S[d * Dv + e] = P[d * Dv + e] + num(kp[d]) * z[e];
+                    T *op = po + rt * Dv;
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float acc = 0.f;
+                        for (int d = 0; d < Dk; ++d) acc += num(qp[d]) * S[d * Dv + e];
+                        op[e] = from_num<T>(acc);
+                    }
+                }
+                T *sout = pso + (size_t)r * (size_t)Dk * (size_t)Dv;
+                for (int i = 0; i < Dk * Dv; ++i) sout[i] = from_num<T>(S[i]);
+            }
+        }
+
+        template <typename T>
+        void fcda_chunk_bw(ExecContext<T> &c)
+        {
+            auto st = std::any_cast<std::shared_ptr<fcda_chunk_state<T>>>(*c.cache);
+            const fcda_chunk_cfg &cf = st->cfg;
+            const int R = cf.B * cf.H, L = cf.L, Dk = cf.Dk, Dv = cf.Dv, NG = cf.G;
+            const T *q = c.in[0]->raw_data();
+            const T *k = c.in[1]->raw_data();
+            const T *v = c.in[2]->raw_data();
+            const T *b = c.in[3]->raw_data();
+            const T *w = c.in[4]->raw_data();
+            const T *al = c.in[5]->raw_data();
+            const T *s = c.in[6]->raw_data();
+            const T *ga = c.in[7]->raw_data();
+            const T *sin = c.in[8]->raw_data();
+            const T *pdo = c.gout[0]->raw_data();
+
+            T *dq = (c.gin.size() > 0 && c.gin[0]) ? c.gin[0]->raw_data() : nullptr;
+            T *dk = (c.gin.size() > 1 && c.gin[1]) ? c.gin[1]->raw_data() : nullptr;
+            T *dv = (c.gin.size() > 2 && c.gin[2]) ? c.gin[2]->raw_data() : nullptr;
+            T *db = (c.gin.size() > 3 && c.gin[3]) ? c.gin[3]->raw_data() : nullptr;
+            T *dw = (c.gin.size() > 4 && c.gin[4]) ? c.gin[4]->raw_data() : nullptr;
+            T *dal = (c.gin.size() > 5 && c.gin[5]) ? c.gin[5]->raw_data() : nullptr;
+            T *ds = (c.gin.size() > 6 && c.gin[6]) ? c.gin[6]->raw_data() : nullptr;
+            T *dga = (c.gin.size() > 7 && c.gin[7]) ? c.gin[7]->raw_data() : nullptr;
+            T *dsin = (c.gin.size() > 8 && c.gin[8]) ? c.gin[8]->raw_data() : nullptr;
+
+            const size_t per = 3 * (size_t)Dk * Dv + 7 * (size_t)Dv;
+            float *scr = scratch_of(st->scratch, (size_t)omp_team_size() * per);
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long r = 0; r < R; ++r)
+            {
+                float *base = scr + (size_t)omp_tid() * per;
+                float *Adj = base, *P = Adj + (size_t)Dk * Dv, *dP = P + (size_t)Dk * Dv;
+                float *pred = dP + (size_t)Dk * Dv, *er = pred + Dv, *z = er + Dv;
+                float *dz = z + Dv, *du = dz + Dv, *der = du + Dv, *djs = der + Dv;
+                const T *stt = st->states.raw_data();
+                for (int i = 0; i < Dk * Dv; ++i) Adj[i] = 0.f;
+                for (int t = L - 1; t >= 0; --t)
+                {
+                    const long long rt = (long long)r * L + t;
+                    const T *stp = stt + rt * Dk * Dv;
+                    const T *qp = q + rt * Dk, *kp = k + rt * Dk, *bp = b + rt * Dk;
+                    const T *vp = v + rt * Dv, *wp = w + rt * Dv;
+                    const T *ap = al + rt * Dk;
+                    const T *sp = s + rt * NG;
+                    const float gamma = num(ga[rt]);
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                            P[d * Dv + e] = num(ap[d]) * num(stp[d * Dv + e]);
+                    for (int e = 0; e < Dv; ++e) pred[e] = er[e] = 0.f;
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            pred[e] += num(kp[d]) * P[d * Dv + e];
+                            er[e] += num(bp[d]) * P[d * Dv + e];
+                        }
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        const float u = num(wp[e]) + gamma * num(sp[group_of(e, Dv, NG)]) *
+                                                             (num(vp[e]) - pred[e]);
+                        z[e] = u - er[e];
+                    }
+                    const T *dop = pdo + rt * Dv;
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        if (dq)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e)
+                            {
+                                const float stv = P[d * Dv + e] + num(kp[d]) * z[e];
+                                acc += stv * num(dop[e]);
+                            }
+                            dq[rt * Dk + d] = from_num<T>(num(dq[rt * Dk + d]) + acc);
+                        }
+                        for (int e = 0; e < Dv; ++e)
+                            Adj[d * Dv + e] += num(qp[d]) * num(dop[e]);
+                    }
+                    for (int i = 0; i < Dk * Dv; ++i) dP[i] = Adj[i];
+                    for (int e = 0; e < Dv; ++e)
+                    {
+                        float acc = 0.f;
+                        for (int d = 0; d < Dk; ++d) acc += num(kp[d]) * Adj[d * Dv + e];
+                        dz[e] = acc;
+                    }
+                    if (dk)
+                        for (int d = 0; d < Dk; ++d)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e) acc += Adj[d * Dv + e] * z[e];
+                            dk[rt * Dk + d] = from_num<T>(num(dk[rt * Dk + d]) + acc);
+                        }
+                    for (int e = 0; e < Dv; ++e) du[e] = dz[e];
+                    for (int e = 0; e < Dv; ++e) der[e] = -dz[e];
+                    if (db)
+                        for (int d = 0; d < Dk; ++d)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e) acc += P[d * Dv + e] * der[e];
+                            db[rt * Dk + d] = from_num<T>(num(db[rt * Dk + d]) + acc);
+                        }
+                    for (int d = 0; d < Dk; ++d)
+                        for (int e = 0; e < Dv; ++e)
+                            dP[d * Dv + e] += num(bp[d]) * der[e];
+                    if (dw)
+                        for (int e = 0; e < Dv; ++e)
+                            dw[rt * Dv + e] = from_num<T>(num(dw[rt * Dv + e]) + du[e]);
+                    for (int e = 0; e < Dv; ++e)
+                        djs[e] = gamma * num(sp[group_of(e, Dv, NG)]) * du[e];
+                    if (dga)
+                    {
+                        float acc = 0.f;
+                        for (int e = 0; e < Dv; ++e)
+                            acc += num(sp[group_of(e, Dv, NG)]) * (num(vp[e]) - pred[e]) * du[e];
+                        dga[rt] = from_num<T>(num(dga[rt]) + acc);
+                    }
+                    if (ds)
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            const int gg = group_of(e, Dv, NG);
+                            const float cc = gamma * (num(vp[e]) - pred[e]) * du[e];
+                            ds[rt * NG + gg] = from_num<T>(num(ds[rt * NG + gg]) + cc);
+                        }
+                    if (dv)
+                        for (int e = 0; e < Dv; ++e)
+                            dv[rt * Dv + e] = from_num<T>(num(dv[rt * Dv + e]) + djs[e]);
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        if (dk)
+                        {
+                            float acc = 0.f;
+                            for (int e = 0; e < Dv; ++e) acc += P[d * Dv + e] * (-djs[e]);
+                            dk[rt * Dk + d] = from_num<T>(num(dk[rt * Dk + d]) + acc);
+                        }
+                        for (int e = 0; e < Dv; ++e)
+                            dP[d * Dv + e] += num(kp[d]) * (-djs[e]);
+                    }
+                    for (int d = 0; d < Dk; ++d)
+                    {
+                        float daacc = 0.f;
+                        for (int e = 0; e < Dv; ++e)
+                        {
+                            daacc += dP[d * Dv + e] * num(stp[d * Dv + e]);
+                            Adj[d * Dv + e] = num(ap[d]) * dP[d * Dv + e];
+                        }
+                        if (dal)
+                            dal[rt * Dk + d] = from_num<T>(num(dal[rt * Dk + d]) + daacc);
+                    }
+                }
+                if (dsin)
+                {
+                    T *ds = dsin + (size_t)r * (size_t)Dk * (size_t)Dv;
+                    for (int i = 0; i < Dk * Dv; ++i)
+                        ds[i] = from_num<T>(num(ds[i]) + Adj[i]);
+                }
+            }
+        }
+
         template <typename T>
         void fcda_erase_bw(ExecContext<T> &c)
         {
@@ -896,6 +1161,30 @@ namespace Tape
                               nullptr /* inference only */, dtype_t::Float32);
         op_.cache = gd::fcda_step_cfg{H, Dk, Dv, G};
         op_.kind = "fcda_step";
+        return op_;
+    }
+
+    // FCDA token-block with carried recurrent state (streaming pretraining):
+    // inputs q,k,v,b,w,alpha,s,gamma,S_in -> o, S_out.  The state is a real
+    // graph tensor, so S_in receives a gradient and the next block can start
+    // from the same slot (cache refresh / truncated BPTT boundary).
+    template <typename T>
+    op<T> make_fcda_chunk(std::string n, std::string q, std::string k, std::string v,
+                          std::string b, std::string w, std::string alpha, std::string s,
+                          std::string gamma, std::string S_in, std::string o,
+                          std::string S_out, int B, int H, int L, int Dk, int Dv, int G = 1)
+    {
+        auto st = std::make_shared<gd::fcda_chunk_state<T>>();
+        st->cfg = gd::fcda_chunk_cfg{B, H, L, Dk, Dv, G};
+        auto op_ = make_op<T>(std::move(n),
+                              {std::move(q), std::move(k), std::move(v), std::move(b),
+                               std::move(w), std::move(alpha), std::move(s), std::move(gamma),
+                               std::move(S_in)},
+                              {std::move(o), std::move(S_out)}, &gd::fcda_chunk_fw<T>,
+                              &gd::fcda_chunk_bw<T>, dtype_t::Float32);
+        op_.cache = st;
+        op_.adopt = &adopt_ptr_state<gd::fcda_chunk_state<T>>;
+        op_.kind = "fcda_chunk"; // CPU-fallback operator (not a CUDA kernel)
         return op_;
     }
 
