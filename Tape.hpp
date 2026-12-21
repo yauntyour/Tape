@@ -4634,14 +4634,22 @@ namespace Tape
             return tp.run(make_deltanet<T>(out + "/op", q.key(), k.key(), v.key(), beta.key(), out,
                                            B, H, L, Dk, Dv));
         }
+        // `u_out` (optional) receives the per-token write value u_t that the
+        // HippoReplay table stores as the rank-1 factor of W_t = kappa_t u_t^T.
         template <typename T>
         Var<T> fcda(Var<T> q, Var<T> k, Var<T> v, Var<T> b, Var<T> w, Var<T> alpha,
-                    Var<T> s, Var<T> gamma, int B, int H, int L, int Dk, int Dv, int G = 1)
+                    Var<T> s, Var<T> gamma, int B, int H, int L, int Dk, int Dv, int G = 1,
+                    Var<T> *u_out = nullptr)
         {
             auto &tp = q.tape();
             auto out = tp.fresh_name("fcda");
-            return tp.run(make_fcda<T>(out + "/op", q.key(), k.key(), v.key(), b.key(), w.key(),
-                                       alpha.key(), s.key(), gamma.key(), out, B, H, L, Dk, Dv, G));
+            std::string u;
+            if (u_out) u = tp.fresh_name("fcda_u");
+            Var<T> r = tp.run(make_fcda<T>(out + "/op", q.key(), k.key(), v.key(), b.key(),
+                                           w.key(), alpha.key(), s.key(), gamma.key(), out, B, H,
+                                           L, Dk, Dv, G, u));
+            if (u_out) *u_out = tp.var(u);
+            return r;
         }
 
         // The same recurrence with the state after the last token exported as a
@@ -4650,13 +4658,17 @@ namespace Tape
         template <typename T>
         std::pair<Var<T>, Var<T>> fcda_state(Var<T> q, Var<T> k, Var<T> v, Var<T> b, Var<T> w,
                                             Var<T> alpha, Var<T> s, Var<T> gamma, int B, int H,
-                                            int L, int Dk, int Dv, int G = 1)
+                                            int L, int Dk, int Dv, int G = 1,
+                                            Var<T> *u_out = nullptr)
         {
             auto &tp = q.tape();
             auto out = tp.fresh_name("fcda"), sn = tp.fresh_name("fcda_state");
+            std::string u;
+            if (u_out) u = tp.fresh_name("fcda_u");
             tp.run(make_fcda_state<T>(out + "/op", q.key(), k.key(), v.key(), b.key(), w.key(),
                                       alpha.key(), s.key(), gamma.key(), out, sn, B, H, L, Dk,
-                                      Dv, G));
+                                      Dv, G, u));
+            if (u_out) *u_out = tp.var(u);
             return {tp.var(out), tp.var(sn)};
         }
 
@@ -4666,13 +4678,18 @@ namespace Tape
         template <typename T>
         Var<T> fcda_step(Var<T> q, Var<T> k, Var<T> v, Var<T> b, Var<T> w, Var<T> alpha,
                          Var<T> s, Var<T> gamma, const std::string &S_in,
-                         const std::string &S_out, int H, int Dk, int Dv, int G = 1)
+                         const std::string &S_out, int H, int Dk, int Dv, int G = 1,
+                         Var<T> *u_out = nullptr)
         {
             auto &tp = q.tape();
             auto out = tp.fresh_name("fcda");
-            return tp.run(make_fcda_step<T>(out + "/op", q.key(), k.key(), v.key(), b.key(),
-                                            w.key(), alpha.key(), s.key(), gamma.key(), S_in,
-                                            out, S_out, H, Dk, Dv, G));
+            std::string u;
+            if (u_out) u = tp.fresh_name("fcda_u");
+            Var<T> r = tp.run(make_fcda_step<T>(out + "/op", q.key(), k.key(), v.key(), b.key(),
+                                                w.key(), alpha.key(), s.key(), gamma.key(), S_in,
+                                                out, S_out, H, Dk, Dv, G, u));
+            if (u_out) *u_out = tp.var(u);
+            return r;
         }
 
         // FCDA block with carried recurrent state (streaming pretraining):
@@ -4681,44 +4698,38 @@ namespace Tape
         Var<T> fcda_chunk(Var<T> q, Var<T> k, Var<T> v, Var<T> b, Var<T> w, Var<T> alpha,
                           Var<T> s, Var<T> gamma, const std::string &S_in,
                           const std::string &S_out, int B, int H, int L, int Dk, int Dv,
-                          int G = 1)
+                          int G = 1, Var<T> *u_out = nullptr)
         {
             auto &tp = q.tape();
             auto out = tp.fresh_name("fcda_chunk");
-            return tp.run(make_fcda_chunk<T>(out + "/op", q.key(), k.key(), v.key(), b.key(),
-                                             w.key(), alpha.key(), s.key(), gamma.key(), S_in,
-                                             out, S_out, B, H, L, Dk, Dv, G));
+            std::string u;
+            if (u_out) u = tp.fresh_name("fcda_u");
+            Var<T> r = tp.run(make_fcda_chunk<T>(out + "/op", q.key(), k.key(), v.key(),
+                                                 b.key(), w.key(), alpha.key(), s.key(),
+                                                 gamma.key(), S_in, out, S_out, B, H, L, Dk, Dv,
+                                                 G, u));
+            if (u_out) *u_out = tp.var(u);
+            return r;
         }
 
-        // ---- HippoReplay memory operators (ops/hippo_replay.hpp) ---------------
+        // ---- HippoReplay memory operator (ops/hippo_replay.hpp) ----------------
+        // Content-addressed read of the stored FCDA rank-1 factors:
+        //   inputs  q, Z, K, U, B, A, C, rho, hit
+        //   outputs mu (write-factor term) and mb (forget-factor term)
+        // The table is stop-gradient; only `q` receives a gradient.
         template <typename T>
-        Var<T> hippo_replay_read(Var<T> q, Var<T> K, Var<T> V, Var<T> C, Var<T> rho,
-                                 Var<T> hit, const hippo_replay::cfg &cf)
+        std::pair<Var<T>, Var<T>> hippo_replay_read(Var<T> q, Var<T> Z, Var<T> K, Var<T> U,
+                                                   Var<T> B, Var<T> A, Var<T> C, Var<T> rho,
+                                                   Var<T> hit, const hippo_replay::cfg &cf)
         {
             auto &tp = q.tape();
             auto out = tp.fresh_name("hippo_replay_read");
-            return tp.run(hippo_replay::make_read<T>(out + "/op", q.key(), K.key(),
-                                                      V.key(), C.key(), rho.key(), hit.key(),
-                                                      out, cf));
-        }
-        template <typename T>
-        Var<T> hippo_replay_retr_loss(Var<T> q, Var<T> K, Var<T> V, Var<T> C, Var<T> rho,
-                                      const hippo_replay::cfg &cf)
-        {
-            auto &tp = q.tape();
-            auto out = tp.fresh_name("hippo_replay_retr");
-            return tp.run(hippo_replay::make_retr<T>(out + "/op", q.key(), K.key(),
-                                                      V.key(), C.key(), rho.key(), out, cf));
-        }
-        template <typename T>
-        Var<T> hippo_replay_quant_loss(Var<T> vtilde, Var<T> q, Var<T> K, Var<T> V, Var<T> C,
-                                       Var<T> rho, const hippo_replay::cfg &cf)
-        {
-            auto &tp = vtilde.tape();
-            auto out = tp.fresh_name("hippo_replay_quant");
-            return tp.run(hippo_replay::make_quant<T>(out + "/op", vtilde.key(), q.key(),
-                                                       K.key(), V.key(), C.key(), rho.key(),
-                                                       out, cf));
+            auto mu = tp.fresh_name("hippo_replay_mu");
+            auto mb = tp.fresh_name("hippo_replay_mb");
+            tp.run(hippo_replay::make_read<T>(out + "/op", q.key(), Z.key(), K.key(), U.key(),
+                                              B.key(), A.key(), C.key(), rho.key(), hit.key(),
+                                              mu, mb, cf));
+            return {tp.var(mu), tp.var(mb)};
         }
 
         // ---- qkv split (one input -> three outputs) -------------------------

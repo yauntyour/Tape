@@ -326,6 +326,8 @@ namespace Tape
         struct fcda_cfg
         {
             int B = 1, H = 1, L = 1, Dk = 1, Dv = 1, G = 1;
+            int s_idx = 1;  // output slot carrying S_L (-1: none)
+            int u_idx = -1; // output slot carrying the per-token u_t (-1: none)
         };
         template <typename T>
         struct fcda_state
@@ -359,13 +361,21 @@ namespace Tape
             T *po = o.raw_data();
             out_like(st->states, {(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
             T *stt = st->states.raw_data();
-            // Optional second output: the state after the last token, so a
-            // prefill pass can hand it to the incremental decoder.
+            // Optional outputs: the state after the last token (`s_idx`, so a
+            // prefill pass can hand it to the incremental decoder) and the
+            // per-token write value u_t (`u_idx`: the rank-1 factor of
+            // W_t = kappa_t u_t^T that HippoReplay stores).
             T *pso = nullptr;
-            if (c.out.size() > 1 && c.out[1])
+            if (cf.s_idx >= 0 && (size_t)cf.s_idx < c.out.size() && c.out[(size_t)cf.s_idx])
             {
-                out_like(*c.out[1], {(size_t)R, (size_t)Dk, (size_t)Dv});
-                pso = c.out[1]->raw_data();
+                out_like(*c.out[(size_t)cf.s_idx], {(size_t)R, (size_t)Dk, (size_t)Dv});
+                pso = c.out[(size_t)cf.s_idx]->raw_data();
+            }
+            T *puo = nullptr;
+            if (cf.u_idx >= 0 && (size_t)cf.u_idx < c.out.size() && c.out[(size_t)cf.u_idx])
+            {
+                out_like(*c.out[(size_t)cf.u_idx], {(size_t)R, (size_t)L, (size_t)Dv});
+                puo = c.out[(size_t)cf.u_idx]->raw_data();
             }
 
             // Per-thread scratch (S, P, pred, er, z).
@@ -399,6 +409,7 @@ namespace Tape
                     for (int e = 0; e < Dv; ++e)
                     {
                         float u = num(wp[e]) + gamma * num(sp[group_of(e, Dv, G)]) * (num(vp[e]) - pred[e]);
+                        if (puo) puo[rt * Dv + e] = from_num<T>(u);
                         z[e] = u - er[e];
                     }
                     for (int d = 0; d < Dk; ++d)
@@ -640,6 +651,7 @@ namespace Tape
         struct fcda_step_cfg
         {
             int H = 1, Dk = 1, Dv = 1, G = 1;
+            int u_idx = -1; // output slot carrying the per-token u_t (-1: none)
         };
 
         template <typename T>
@@ -662,6 +674,13 @@ namespace Tape
             out_like(so, {(size_t)H, (size_t)Dk, (size_t)Dv});
             T *po = o.raw_data();
             T *ps = so.raw_data();
+            // Optional extra output: the write value u_t (see fcda_fw).
+            T *puo = nullptr;
+            if (cf.u_idx >= 0 && (size_t)cf.u_idx < c.out.size() && c.out[(size_t)cf.u_idx])
+            {
+                out_like(*c.out[(size_t)cf.u_idx], {(size_t)H, 1, (size_t)Dv});
+                puo = c.out[(size_t)cf.u_idx]->raw_data();
+            }
 #pragma omp parallel for if (omp_ok()) schedule(static)
             for (long long h = 0; h < H; ++h)
             {
@@ -688,6 +707,7 @@ namespace Tape
                 {
                     const float se = num(sg[group_of(e, Dv, G)]);
                     const float u = num(wp[e]) + gamma * se * (num(vp[e]) - pred[(size_t)e]);
+                    if (puo) puo[(size_t)h * Dv + e] = from_num<T>(u);
                     const float z = u - er[(size_t)e];
                     for (int d = 0; d < Dk; ++d)
                         dst[(size_t)d * Dv + e] =
@@ -722,6 +742,7 @@ namespace Tape
         struct fcda_chunk_cfg
         {
             int B = 1, H = 1, L = 1, Dk = 1, Dv = 1, G = 1;
+            int u_idx = -1; // output slot carrying the per-token u_t (-1: none)
         };
         template <typename T>
         struct fcda_chunk_state
@@ -758,6 +779,13 @@ namespace Tape
             T *pso = so.raw_data();
             out_like(st->states, {(size_t)R, (size_t)L, (size_t)Dk, (size_t)Dv});
             T *stt = st->states.raw_data();
+            // Optional extra output: the write value u_t (see fcda_fw).
+            T *puo = nullptr;
+            if (cf.u_idx >= 0 && (size_t)cf.u_idx < c.out.size() && c.out[(size_t)cf.u_idx])
+            {
+                out_like(*c.out[(size_t)cf.u_idx], {(size_t)R, (size_t)L, (size_t)Dv});
+                puo = c.out[(size_t)cf.u_idx]->raw_data();
+            }
 
             const size_t per = 2 * (size_t)Dk * Dv + 3 * (size_t)Dv;
             float *scr = scratch_of(st->scratch, (size_t)omp_team_size() * per);
@@ -791,6 +819,7 @@ namespace Tape
                     {
                         const float u = num(wp[e]) + gamma * num(sp[group_of(e, Dv, G)]) *
                                                              (num(vp[e]) - pred[e]);
+                        if (puo) puo[rt * Dv + e] = from_num<T>(u);
                         z[e] = u - er[e];
                     }
                     for (int d = 0; d < Dk; ++d)
@@ -1104,19 +1133,31 @@ namespace Tape
                            std::move(alpha), std::move(beta), std::move(o), B, H, L, Dk, Dv);
     }
 
-    // FCDA (MetaModel): inputs q,k,v,b,w,alpha,s,gamma -> o
+    // FCDA (MetaModel): inputs q,k,v,b,w,alpha,s,gamma -> o [, S_last] [, u]
+    // `u_out` (optional) exports the per-token write value u_t, the rank-1
+    // factor of W_t = kappa_t u_t^T that the HippoReplay table stores.
     template <typename T>
     op<T> make_fcda(std::string n, std::string q, std::string k, std::string v,
                     std::string b, std::string w, std::string alpha, std::string s,
                     std::string gamma, std::string o,
-                    int B, int H, int L, int Dk, int Dv, int G = 1)
+                    int B, int H, int L, int Dk, int Dv, int G = 1,
+                    std::string u_out = {})
     {
         auto st = std::make_shared<gd::fcda_state<T>>();
         st->cfg = gd::fcda_cfg{B, H, L, Dk, Dv, G};
+        st->cfg.s_idx = -1;
+        st->cfg.u_idx = -1;
+        std::vector<std::string> outs{std::move(o)};
+        if (!u_out.empty())
+        {
+            st->cfg.u_idx = (int)outs.size();
+            outs.push_back(std::move(u_out));
+        }
         auto op_ = make_op<T>(std::move(n),
                               {std::move(q), std::move(k), std::move(v), std::move(b),
                                std::move(w), std::move(alpha), std::move(s), std::move(gamma)},
-                              {std::move(o)}, &gd::fcda_fw<T>, &gd::fcda_bw<T>, dtype_t::Float32);
+                              std::move(outs), &gd::fcda_fw<T>, &gd::fcda_bw<T>,
+                              dtype_t::Float32);
         op_.cache = st;
         op_.adopt = &adopt_ptr_state<gd::fcda_state<T>>;
         op_.kind = "fcda";
@@ -1130,15 +1171,24 @@ namespace Tape
     op<T> make_fcda_state(std::string n, std::string q, std::string k, std::string v,
                           std::string b, std::string w, std::string alpha, std::string s,
                           std::string gamma, std::string o, std::string S_out,
-                          int B, int H, int L, int Dk, int Dv, int G = 1)
+                          int B, int H, int L, int Dk, int Dv, int G = 1,
+                          std::string u_out = {})
     {
         auto st = std::make_shared<gd::fcda_state<T>>();
         st->cfg = gd::fcda_cfg{B, H, L, Dk, Dv, G};
+        st->cfg.s_idx = 1;
+        st->cfg.u_idx = -1;
+        std::vector<std::string> outs{std::move(o), std::move(S_out)};
+        if (!u_out.empty())
+        {
+            st->cfg.u_idx = (int)outs.size();
+            outs.push_back(std::move(u_out));
+        }
         auto op_ = make_op<T>(std::move(n),
                               {std::move(q), std::move(k), std::move(v), std::move(b),
                                std::move(w), std::move(alpha), std::move(s), std::move(gamma)},
-                              {std::move(o), std::move(S_out)}, &gd::fcda_fw<T>,
-                              &gd::fcda_bw<T>, dtype_t::Float32);
+                              std::move(outs), &gd::fcda_fw<T>, &gd::fcda_bw<T>,
+                              dtype_t::Float32);
         op_.cache = st;
         op_.adopt = &adopt_ptr_state<gd::fcda_state<T>>;
         op_.kind = "fcda";
@@ -1151,36 +1201,53 @@ namespace Tape
     op<T> make_fcda_step(std::string n, std::string q, std::string k, std::string v,
                          std::string b, std::string w, std::string alpha, std::string s,
                          std::string gamma, std::string S_in, std::string o,
-                         std::string S_out, int H, int Dk, int Dv, int G = 1)
+                         std::string S_out, int H, int Dk, int Dv, int G = 1,
+                         std::string u_out = {})
     {
+        gd::fcda_step_cfg cf{H, Dk, Dv, G};
+        cf.u_idx = -1;
+        std::vector<std::string> outs{std::move(o), std::move(S_out)};
+        if (!u_out.empty())
+        {
+            cf.u_idx = (int)outs.size();
+            outs.push_back(std::move(u_out));
+        }
         auto op_ = make_op<T>(std::move(n),
                               {std::move(q), std::move(k), std::move(v), std::move(b),
                                std::move(w), std::move(alpha), std::move(s), std::move(gamma),
                                std::move(S_in)},
-                              {std::move(o), std::move(S_out)}, &gd::fcda_step_fw<T>,
+                              std::move(outs), &gd::fcda_step_fw<T>,
                               nullptr /* inference only */, dtype_t::Float32);
-        op_.cache = gd::fcda_step_cfg{H, Dk, Dv, G};
+        op_.cache = cf;
         op_.kind = "fcda_step";
         return op_;
     }
 
     // FCDA token-block with carried recurrent state (streaming pretraining):
-    // inputs q,k,v,b,w,alpha,s,gamma,S_in -> o, S_out.  The state is a real
-    // graph tensor, so S_in receives a gradient and the next block can start
-    // from the same slot (cache refresh / truncated BPTT boundary).
+    // inputs q,k,v,b,w,alpha,s,gamma,S_in -> o, S_out [, u].  The state is a
+    // real graph tensor, so S_in receives a gradient and the next block can
+    // start from the same slot (cache refresh / truncated BPTT boundary).
     template <typename T>
     op<T> make_fcda_chunk(std::string n, std::string q, std::string k, std::string v,
                           std::string b, std::string w, std::string alpha, std::string s,
                           std::string gamma, std::string S_in, std::string o,
-                          std::string S_out, int B, int H, int L, int Dk, int Dv, int G = 1)
+                          std::string S_out, int B, int H, int L, int Dk, int Dv, int G = 1,
+                          std::string u_out = {})
     {
         auto st = std::make_shared<gd::fcda_chunk_state<T>>();
         st->cfg = gd::fcda_chunk_cfg{B, H, L, Dk, Dv, G};
+        st->cfg.u_idx = -1;
+        std::vector<std::string> outs{std::move(o), std::move(S_out)};
+        if (!u_out.empty())
+        {
+            st->cfg.u_idx = (int)outs.size();
+            outs.push_back(std::move(u_out));
+        }
         auto op_ = make_op<T>(std::move(n),
                               {std::move(q), std::move(k), std::move(v), std::move(b),
                                std::move(w), std::move(alpha), std::move(s), std::move(gamma),
                                std::move(S_in)},
-                              {std::move(o), std::move(S_out)}, &gd::fcda_chunk_fw<T>,
+                              std::move(outs), &gd::fcda_chunk_fw<T>,
                               &gd::fcda_chunk_bw<T>, dtype_t::Float32);
         op_.cache = st;
         op_.adopt = &adopt_ptr_state<gd::fcda_chunk_state<T>>;

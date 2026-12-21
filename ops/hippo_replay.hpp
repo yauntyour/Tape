@@ -1,23 +1,53 @@
 #ifndef __TAPE_OPS_HIPPO_REPLAY_H__
 #define __TAPE_OPS_HIPPO_REPLAY_H__
-// HippoReplay memory operators (MetaModel).
+// HippoReplay memory operator (MetaModel).
 //
-// These implement the fixed-budget hippocampal hash table of math.tex §3-5:
+// FCDA writes rank-1 factors into its recurrent state every token
 //
-//   H_t = { K_{b,i} in R^{d_q}, V_{b,i} in R^{d_m}, rho_{b,i} in [0,1] }
-//         b = 1..M (buckets), i = 1..r (slots per bucket)
-//   h(z) = argmin_j || z - c_j ||^2              (bucket = centroid argmax)
-//   P(z) = TopK_j < z, c_j >                     (probed buckets)
-//   m_t^H = sum_{b in P(q)} sum_i softmax_i(q K_{b,i}^T / sqrt(d_q)) V_{b,i} * omega_b
-//   omega_b = sigmoid(k0 + k1 * max_i cos(q, K_{b,i}) + k2 * log(1 + hitCount_b))
-//   ell^retr = -log softmax_{(b,i)}( cos(q, V_{b,i}) / tau )[b*, i*]
-//   ell^vq   = || vtilde_t - sg(V_{b*,i*}) ||^2 / d_m
+//   S_t = (I - kappa_t b_t^T) diag(alpha_t) S_{t-1} + kappa_t u_t^T
+//   W_t = kappa_t u_t^T        (write state matrix)
+//   F_t = kappa_t b_t^T        (forget / erase state matrix)
 //
-// The hash lookup, write and replacement are host-side / stop-gradient (math
-// §6-7); only the read is differentiated through q, the retrieval loss through
-// q, and the HippoReplay commitment loss through vtilde.  The kernels are plain
-// CPU kernels; on CUDA the engine runs them through its CPU-fallback path, so
-// no CUDA kernel changes are needed.
+// HippoReplay stores those *factors* (2d floats instead of a d x d matrix) in a
+// fixed-budget content-addressed hash table shared by every layer:
+//
+//   H = { Z_{b,i}, K_{b,i}, U_{b,i}, B_{b,i}, A_{b,i}, rho_{b,i} }
+//       b = 1..M buckets, i = 1..r slots,  |H| <= M*r <= C_H
+//
+//   Z    context key      (the FCDA query direction at write time)
+//   K    kappa            (left factor of W_t and F_t)
+//   U    u                (write value factor)
+//   B    b                (erase / forget direction)
+//   A    alpha            (per-channel decay at write time)
+//   rho  importance       in [0,1], decays with the natural forgetting
+//
+// The read rebuilds the compensation matrix of math.tex §2.2
+//
+//   M_t = sum_s w_s (gamma^w_s kappa_s u_s^T + gamma^f_s kappa_s b_s^T)
+//
+// in its vector form, i.e. the projection that the FCDA output needs:
+//
+//   M_t^T q_t = sum_s w_s (kappa_s^T q_t) (gamma^w_s u_s + gamma^f_s b_s)
+//
+// so the d x d matrix is never materialised.  Per row (one token, one head):
+//
+//   a_s   = cos(q_t, Z_s)                 retrieval similarity (context match)
+//   d_s   = cos(q_t, K_s)                 association factor kappa_s^T q_t
+//   p_s   = softmax_s(a_s / tau)          over the P probed buckets
+//   omega = sigmoid(k0 + k1 max_s d_s + k2 log(1 + hit_b))    bucket gate
+//   w_s   = p_s * omega_{b(s)} * rho_s * mean|A_s|
+//   mu_t  = sum_s w_s d_s U_s             write-factor term   -> gamma^w
+//   mb_t  = sum_s w_s d_s B_s             forget-factor term  -> gamma^f
+//
+// `mean|A_s|` is the stored decay as a survival factor (how much of that
+// historical write has already been attenuated).  The caller mixes the two
+// terms with learned per-layer coefficients and fuses them into the FCDA read:
+//
+//   o_t = S_t^T q_t + gate_t * (gamma^w mu_t + gamma^f mb_t)
+//
+// Backward: the retrieval softmax and both dot products are differentiated
+// exactly w.r.t. the query; the bucket gate omega, the survival rho/alpha and
+// the whole table are stop-gradient (math §6-7), so only gin[0] (dq) is filled.
 #include "ops.hpp"
 
 namespace Tape
@@ -29,33 +59,30 @@ namespace Tape
             int M = 1;   // buckets
             int r = 1;   // slots per bucket
             int P = 1;   // probed buckets (TopK)
-            int dq = 1;  // query / key dim
-            int dm = 1;  // value / memory dim
+            int dq = 1;  // per-head factor length (= FCDA head_dim)
             float tau = 0.1f;
-            float coef = 1.f;
             float k0 = 0.f, k1 = 1.f, k2 = 0.5f;
         };
 
         inline float sigmoid_f(float x) { return 1.f / (1.f + std::exp(-x)); }
         inline float log1pf_f(float x) { return std::log(1.f + x); }
 
-        // Normalise C_j on the fly (centroids are kept unit-norm host-side, the
-        // division makes the kernel robust to a stale/zero row).
-        inline float centroid_dot(const float *qn, const float *C, int M, int dq, int j)
+        // cos(x, y) with the eps convention shared by the CUDA kernels.
+        template <typename T>
+        inline float cos_f(const float *x, const T *y, int d)
         {
-            const float *c = C + (size_t)j * (size_t)dq;
-            float d = 0.f, n2 = 0.f;
-            for (int i = 0; i < dq; ++i)
+            float dot = 0.f, ny = 0.f;
+            for (int i = 0; i < d; ++i)
             {
-                d += qn[i] * c[i];
-                n2 += c[i] * c[i];
+                const float v = num(y[i]);
+                dot += x[i] * v;
+                ny += v * v;
             }
-            return d / (std::sqrt(n2) + 1e-8f);
+            return dot / (std::sqrt(ny) + 1e-8f);
         }
 
-        // Top-P bucket ids (descending centroid score); returns count.
-        inline int top_buckets(const float *qn, const float *C, int M, int dq, int P,
-                               int *out)
+        // Top-P bucket ids by descending cosine with the unit query; returns P.
+        inline int top_buckets(const float *qn, const float *C, int M, int dq, int P, int *out)
         {
             P = std::min(P, M);
             for (int k = 0; k < P; ++k)
@@ -66,185 +93,198 @@ namespace Tape
                 {
                     bool used = false;
                     for (int t = 0; t < k; ++t)
-                        if (out[t] == j)
-                        {
-                            used = true;
-                            break;
-                        }
+                        if (out[t] == j) { used = true; break; }
                     if (used) continue;
-                    const float s = centroid_dot(qn, C, M, dq, j);
-                    if (s > bv)
-                    {
-                        bv = s;
-                        best = j;
-                    }
+                    const float s = cos_f(qn, C + (size_t)j * (size_t)dq, dq);
+                    if (s > bv) { bv = s; best = j; }
                 }
                 out[k] = best;
             }
             return P;
         }
 
-        // Cache for the read op: per-token selected slot / softmax / omega.
+        // Cache for the read op: per-row selected slots + the stop-gradient
+        // weights, plus the two cosines the backward needs.
         struct read_state
         {
             cfg cf;
             int N = 0, S = 0;
-            std::vector<int> sel;   // [N*S] flat slot id or -1
-            std::vector<float> p;   // [N*S] softmax weight
-            std::vector<float> om;  // [N*S] bucket gate omega
+            std::vector<int> slot;    // [N*S] flat slot id or -1
+            std::vector<float> p;     // [N*S] retrieval softmax probability
+            std::vector<float> w;     // [N*S] p * omega * rho * survival
+            std::vector<float> asoc;  // [N*S] d_s = cos(q, K_s)
+            std::vector<float> retr;  // [N*S] a_s = cos(q, Z_s)
+            std::vector<float> qn;    // [N*dq] unit query
+            std::vector<float> qnorm; // [N] ||q||
         };
-
-        // Host-side helper shared by the read forward/backward: fill the
-        // per-token state for one token.  Used by read_fw_impl below.
-        template <typename T>
-        void read_one_token(const cfg &cf, const T *tp_q, const T *tp_K, const T *tp_V,
-                            const T *tp_C, const T *tp_rho, const T *tp_hit,
-                            const std::vector<float> &Cf, long long n,
-                            int *sel, float *p, float *om, float *out, float *scratch)
-        {
-            const int dq = cf.dq, dm = cf.dm, r = cf.r, P = std::min(cf.P, cf.M);
-            const int S = P * r;
-            const float inv_sqrt_dq = 1.f / std::sqrt((float)dq);
-            float *qf = scratch;                 // dq
-            float *qn = qf + dq;                 // dq
-            float *scores = qn + dq;             // S
-            const T *qp = tp_q + (size_t)n * (size_t)dq;
-            float q2 = 0.f;
-            for (int d = 0; d < dq; ++d)
-            {
-                qf[d] = num(qp[d]);
-                q2 += qf[d] * qf[d];
-            }
-            const float qnorm = std::sqrt(q2) + 1e-8f;
-            for (int d = 0; d < dq; ++d) qn[d] = qf[d] / qnorm;
-            for (int e = 0; e < dm; ++e) out[e] = 0.f;
-            for (int s = 0; s < S; ++s)
-            {
-                sel[s] = -1;
-                p[s] = 0.f;
-                om[s] = 0.f;
-            }
-            int top[64];
-            if (P > 64) return; // bounded by config validation
-            top_buckets(qn, Cf.data(), cf.M, dq, P, top);
-            // scores over selected slots; valid iff rho > 0
-            float smax = -1e30f;
-            int valid = 0;
-            int idx = 0;
-            for (int t = 0; t < P; ++t)
-            {
-                const int b = top[t];
-                if (b < 0) continue;
-                for (int i = 0; i < r; ++i, ++idx)
-                {
-                    const int slot = b * r + i;
-                    if (num(tp_rho[slot]) <= 0.f) continue;
-                    const T *kp = tp_K + (size_t)slot * (size_t)dq;
-                    float dot = 0.f;
-                    for (int d = 0; d < dq; ++d) dot += qf[d] * num(kp[d]);
-                    const float sc = dot * inv_sqrt_dq;
-                    scores[idx] = sc;
-                    if (sc > smax) smax = sc;
-                    sel[idx] = slot;
-                    ++valid;
-                    (void)S;
-                }
-            }
-            if (!valid) return;
-            float psum = 0.f;
-            idx = 0;
-            for (int t = 0; t < P; ++t)
-            {
-                const int b = top[t];
-                // omega_b: max cosine over valid slots in this bucket
-                float hitmax = 0.f;
-                bool any = false;
-                for (int i = 0; i < r; ++i)
-                {
-                    const int slot = b * r + i;
-                    if (num(tp_rho[slot]) <= 0.f) continue;
-                    const T *kp = tp_K + (size_t)slot * (size_t)dq;
-                    float d = 0.f, k2 = 0.f;
-                    for (int q = 0; q < dq; ++q)
-                    {
-                        const float kv = num(kp[q]);
-                        d += qn[q] * kv;
-                        k2 += kv * kv;
-                    }
-                    const float cs = d / (std::sqrt(k2) + 1e-8f);
-                    if (!any || cs > hitmax) hitmax = cs;
-                    any = true;
-                }
-                const float omega = sigmoid_f(cf.k0 + cf.k1 * hitmax +
-                                              cf.k2 * log1pf_f(num(tp_hit[b])));
-                for (int i = 0; i < r; ++i, ++idx)
-                {
-                    if (sel[idx] < 0) continue;
-                    const float e = std::exp(scores[idx] - smax);
-                    p[idx] = e;
-                    om[idx] = omega;
-                    psum += e;
-                    (void)any;
-                }
-            }
-            if (psum <= 0.f) return;
-            const float inv = 1.f / psum;
-            for (int s = 0; s < S; ++s)
-            {
-                if (sel[s] < 0) continue;
-                p[s] *= inv;
-                const float w = p[s] * om[s];
-                const T *vp = tp_V + (size_t)sel[s] * (size_t)dm;
-                for (int e = 0; e < dm; ++e) out[e] += w * num(vp[e]);
-            }
-        }
 
         template <typename T>
         void read_fw_impl(ExecContext<T> &c)
         {
             auto st = std::any_cast<std::shared_ptr<read_state>>(*c.cache);
             const cfg &cf = st->cf;
-            const int dq = cf.dq, dm = cf.dm, M = cf.M, P = std::min(cf.P, cf.M);
-            const int N = (int)(c.in[0]->size() / (size_t)dq);
-            auto &o = *c.out[0];
-            out_like(o, {(size_t)N, (size_t)dm});
-            T *po = o.raw_data();
-            const int S = std::max(1, P * cf.r);
+            const int d = cf.dq, M = cf.M, r = cf.r, P = std::min(cf.P, cf.M);
+            const int N = (int)(c.in[0]->size() / (size_t)d);
+            const int S = std::max(1, P * r);
+            const T *tq = c.in[0]->raw_data();
+            const T *tZ = c.in[1]->raw_data();
+            const T *tK = c.in[2]->raw_data();
+            const T *tU = c.in[3]->raw_data();
+            const T *tB = c.in[4]->raw_data();
+            const T *tA = c.in[5]->raw_data();
+            const T *tC = c.in[6]->raw_data();
+            const T *tRho = c.in[7]->raw_data();
+            const T *tHit = c.in[8]->raw_data();
+            auto &omu = *c.out[0];
+            out_like(omu, {(size_t)N, (size_t)d});
+            auto &omb = *c.out[1];
+            out_like(omb, {(size_t)N, (size_t)d});
+            T *pmu = omu.raw_data();
+            T *pmb = omb.raw_data();
+
             st->N = N;
             st->S = S;
-            st->sel.assign((size_t)N * (size_t)S, -1);
+            st->slot.assign((size_t)N * (size_t)S, -1);
             st->p.assign((size_t)N * (size_t)S, 0.f);
-            st->om.assign((size_t)N * (size_t)S, 0.f);
-            // Centroids are read through the T input; copy once to float.
-            std::vector<float> Cf((size_t)M * (size_t)dq);
-            for (int j = 0; j < M; ++j)
-                for (int d = 0; d < dq; ++d)
-                    Cf[(size_t)j * (size_t)dq + (size_t)d] =
-                        num(c.in[3]->raw_data()[(size_t)j * (size_t)dq + (size_t)d]);
+            st->w.assign((size_t)N * (size_t)S, 0.f);
+            st->asoc.assign((size_t)N * (size_t)S, 0.f);
+            st->retr.assign((size_t)N * (size_t)S, 0.f);
+            st->qn.assign((size_t)N * (size_t)d, 0.f);
+            st->qnorm.assign((size_t)N, 1.f);
 
-            const T *tp_q = c.in[0]->raw_data();
-            const T *tp_K = c.in[1]->raw_data();
-            const T *tp_V = c.in[2]->raw_data();
-            const T *tp_rho = c.in[4]->raw_data();
-            const T *tp_hit = c.in[5]->raw_data();
-            std::vector<float> outbuf((size_t)dm);
-            std::vector<float> scratch((size_t)2 * dq + (size_t)S);
-#pragma omp parallel if (omp_ok())
+            // Centroids are read through the T input; copy once to float.
+            std::vector<float> Cf((size_t)M * (size_t)d);
+            for (int j = 0; j < M; ++j)
+                for (int e = 0; e < d; ++e)
+                    Cf[(size_t)j * (size_t)d + (size_t)e] =
+                        num(tC[(size_t)j * (size_t)d + (size_t)e]);
+            // Survival factor of every slot: mean |alpha| of the stored entry.
+            std::vector<float> surv((size_t)M * (size_t)r, 0.f);
+            for (int s = 0; s < M * r; ++s)
             {
-                std::vector<float> ob((size_t)dm), sc((size_t)2 * dq + (size_t)S);
-#pragma omp for schedule(static)
-                for (long long n = 0; n < N; ++n)
+                const T *ap = tA + (size_t)s * (size_t)d;
+                float acc = 0.f;
+                for (int e = 0; e < d; ++e) acc += std::fabs(num(ap[e]));
+                surv[(size_t)s] = acc / (float)d;
+            }
+
+            const float inv_tau = 1.f / std::max(cf.tau, 1e-6f);
+            const int Pc = std::min(P, 64);
+#pragma omp parallel for if (omp_ok()) schedule(static)
+            for (long long n = 0; n < N; ++n)
+            {
+                const T *qp = tq + (size_t)n * (size_t)d;
+                float *qnp = &st->qn[(size_t)n * (size_t)d];
+                float q2 = 0.f;
+                for (int e = 0; e < d; ++e)
                 {
-                    read_one_token<T>(cf, tp_q, tp_K, tp_V, c.in[3]->raw_data(), tp_rho,
-                                      tp_hit, Cf, n, &st->sel[(size_t)n * S],
-                                      &st->p[(size_t)n * S], &st->om[(size_t)n * S], ob.data(),
-                                      sc.data());
-                    T *on = po + (size_t)n * (size_t)dm;
-                    for (int e = 0; e < dm; ++e) on[e] = from_num<T>(ob[(size_t)e]);
+                    const float v = num(qp[e]);
+                    qnp[e] = v;
+                    q2 += v * v;
+                }
+                const float qnrm = std::sqrt(q2) + 1e-8f;
+                st->qnorm[(size_t)n] = qnrm;
+                for (int e = 0; e < d; ++e) qnp[e] /= qnrm;
+
+                int *sel = &st->slot[(size_t)n * S];
+                float *pp = &st->p[(size_t)n * S];
+                float *ww = &st->w[(size_t)n * S];
+                float *dd = &st->asoc[(size_t)n * S];
+                float *rr = &st->retr[(size_t)n * S];
+                T *outu = pmu + (size_t)n * (size_t)d;
+                T *outb = pmb + (size_t)n * (size_t)d;
+                for (int e = 0; e < d; ++e)
+                {
+                    outu[e] = from_num<T>(0.f);
+                    outb[e] = from_num<T>(0.f);
+                }
+                for (int s = 0; s < S; ++s)
+                {
+                    sel[s] = -1;
+                    pp[s] = 0.f;
+                    ww[s] = 0.f;
+                }
+                int top[64];
+                top_buckets(qnp, Cf.data(), M, d, Pc, top);
+
+                // Pass 1: retrieval similarity a_s / association factor d_s.
+                float smax = -1e30f;
+                int valid = 0;
+                for (int k = 0; k < Pc; ++k)
+                {
+                    const int b = top[k];
+                    if (b < 0) continue;
+                    for (int i = 0; i < r; ++i)
+                    {
+                        const int s = k * r + i;
+                        const int slot = b * r + i;
+                        if (num(tRho[(size_t)slot]) <= 0.f) continue;
+                        const float a = cos_f(qnp, tZ + (size_t)slot * (size_t)d, d);
+                        const float as = cos_f(qnp, tK + (size_t)slot * (size_t)d, d);
+                        rr[s] = a;
+                        dd[s] = as;
+                        sel[s] = slot;
+                        const float sc = a * inv_tau;
+                        if (sc > smax) smax = sc;
+                        ++valid;
+                    }
+                }
+                if (!valid) continue;
+
+                // Pass 2: bucket gate omega_b + retrieval softmax mass.
+                float bucket_om[64];
+                float denom = 0.f;
+                for (int k = 0; k < Pc; ++k)
+                {
+                    const int b = top[k];
+                    float hitmax = 0.f;
+                    bool any = false;
+                    for (int i = 0; i < r; ++i)
+                    {
+                        const int s = k * r + i;
+                        if (sel[s] < 0) continue;
+                        if (!any || dd[s] > hitmax) hitmax = dd[s];
+                        any = true;
+                    }
+                    bucket_om[k] = sigmoid_f(cf.k0 + cf.k1 * (any ? hitmax : 0.f) +
+                                             cf.k2 * log1pf_f(num(tHit[(size_t)b])));
+                    for (int i = 0; i < r; ++i)
+                    {
+                        const int s = k * r + i;
+                        if (sel[s] < 0) continue;
+                        const float e = std::exp(rr[s] * inv_tau - smax);
+                        ww[s] = e; // unnormalised mass, normalised below
+                        denom += e;
+                    }
+                }
+                if (denom <= 0.f) continue;
+                const float inv = 1.f / denom;
+
+                // Pass 3: weights + the two compensation aggregates.
+                for (int k = 0; k < Pc; ++k)
+                {
+                    const float omk = bucket_om[k];
+                    for (int i = 0; i < r; ++i)
+                    {
+                        const int s = k * r + i;
+                        if (sel[s] < 0) continue;
+                        const int slot = sel[s];
+                        const float ps = ww[s] * inv;
+                        pp[s] = ps;
+                        const float ws =
+                            ps * omk * num(tRho[(size_t)slot]) * surv[(size_t)slot];
+                        ww[s] = ws;
+                        const float c = ws * dd[s];
+                        const T *up = tU + (size_t)slot * (size_t)d;
+                        const T *bp = tB + (size_t)slot * (size_t)d;
+                        for (int e = 0; e < d; ++e)
+                        {
+                            outu[e] = from_num<T>(num(outu[e]) + c * num(up[e]));
+                            outb[e] = from_num<T>(num(outb[e]) + c * num(bp[e]));
+                        }
+                    }
                 }
             }
-            (void)outbuf;
-            (void)scratch;
         }
 
         template <typename T>
@@ -253,441 +293,104 @@ namespace Tape
             if (c.gin.empty() || !c.gin[0]) return;
             auto st = std::any_cast<std::shared_ptr<read_state>>(*c.cache);
             const cfg &cf = st->cf;
-            const int dq = cf.dq, dm = cf.dm, S = st->S, N = st->N;
-            const T *tp_K = c.in[1]->raw_data();
-            const T *tp_V = c.in[2]->raw_data();
-            const T *dout = c.gout[0]->raw_data();
-            T *dq_out = c.gin[0]->raw_data();
-            const float inv_sqrt_dq = 1.f / std::sqrt((float)dq);
+            const int d = cf.dq, N = st->N, S = st->S;
+            const T *tZ = c.in[1]->raw_data();
+            const T *tK = c.in[2]->raw_data();
+            const T *tU = c.in[3]->raw_data();
+            const T *tB = c.in[4]->raw_data();
+            const T *gmu = (c.gout.size() > 0 && c.gout[0]) ? c.gout[0]->raw_data() : nullptr;
+            const T *gmb = (c.gout.size() > 1 && c.gout[1]) ? c.gout[1]->raw_data() : nullptr;
+            if (!gmu && !gmb) return;
+            T *dqo = c.gin[0]->raw_data();
+            const float inv_tau = 1.f / std::max(cf.tau, 1e-6f);
 #pragma omp parallel if (omp_ok())
             {
-                std::vector<float> g((size_t)S);
+                std::vector<float> ns((size_t)S), g((size_t)d), aa((size_t)S);
 #pragma omp for schedule(static)
                 for (long long n = 0; n < N; ++n)
                 {
-                    const int *sel = &st->sel[(size_t)n * S];
-                    const float *p = &st->p[(size_t)n * S];
-                    const float *om = &st->om[(size_t)n * S];
-                    const T *do_n = dout + (size_t)n * (size_t)dm;
-                    float spg = 0.f;
+                    const int *sel = &st->slot[(size_t)n * S];
+                    const float *pp = &st->p[(size_t)n * S];
+                    const float *ww = &st->w[(size_t)n * S];
+                    const float *dd = &st->asoc[(size_t)n * S];
+                    const float *rr = &st->retr[(size_t)n * S];
+                    const float *qnp = &st->qn[(size_t)n * (size_t)d];
+                    const T *gup = gmu ? gmu + (size_t)n * (size_t)d : nullptr;
+                    const T *gbp = gmb ? gmb + (size_t)n * (size_t)d : nullptr;
+                    // N_s = w_s d_s A_s with A_s = <gmu, U_s> + <gmb, B_s>
+                    float sumN = 0.f;
                     bool any = false;
                     for (int s = 0; s < S; ++s)
                     {
-                        g[s] = 0.f;
+                        aa[s] = 0.f;
                         if (sel[s] < 0) continue;
-                        const T *vp = tp_V + (size_t)sel[s] * (size_t)dm;
-                        float d = 0.f;
-                        for (int e = 0; e < dm; ++e) d += num(do_n[e]) * num(vp[e]);
-                        g[s] = om[s] * d;
-                        spg += p[s] * g[s];
+                        const int slot = sel[s];
+                        const T *up = tU + (size_t)slot * (size_t)d;
+                        const T *bp = tB + (size_t)slot * (size_t)d;
+                        float A = 0.f;
+                        if (gup)
+                            for (int e = 0; e < d; ++e) A += num(gup[e]) * num(up[e]);
+                        if (gbp)
+                            for (int e = 0; e < d; ++e) A += num(gbp[e]) * num(bp[e]);
+                        ns[s] = ww[s] * dd[s] * A;
+                        aa[s] = A;
+                        sumN += ns[s];
                         any = true;
                     }
                     if (!any) continue;
-                    T *dq_n = dq_out + (size_t)n * (size_t)dq;
+                    for (int e = 0; e < d; ++e) g[(size_t)e] = 0.f;
                     for (int s = 0; s < S; ++s)
                     {
-                        if (sel[s] < 0 || p[s] == 0.f) continue;
-                        const float ds = p[s] * (g[s] - spg) * inv_sqrt_dq;
-                        const T *kp = tp_K + (size_t)sel[s] * (size_t)dq;
-                        for (int d = 0; d < dq; ++d)
-                            dq_n[d] = from_num<T>(num(dq_n[d]) + ds * num(kp[d]));
+                        if (sel[s] < 0) continue;
+                        const int slot = sel[s];
+                        const float dl_dd = ww[s] * aa[s];
+                        const float dl_da = inv_tau * (ns[s] - pp[s] * sumN);
+                        if (dl_dd == 0.f && dl_da == 0.f) continue;
+                        const T *kp = tK + (size_t)slot * (size_t)d;
+                        const T *zp = tZ + (size_t)slot * (size_t)d;
+                        float kn = 0.f, zn = 0.f;
+                        for (int e = 0; e < d; ++e)
+                        {
+                            const float kv = num(kp[e]), zv = num(zp[e]);
+                            kn += kv * kv;
+                            zn += zv * zv;
+                        }
+                        const float ikn = 1.f / (std::sqrt(kn) + 1e-8f);
+                        const float izn = 1.f / (std::sqrt(zn) + 1e-8f);
+                        for (int e = 0; e < d; ++e)
+                        {
+                            const float kh = num(kp[e]) * ikn;
+                            const float zh = num(zp[e]) * izn;
+                            g[(size_t)e] += dl_dd * (kh - dd[s] * qnp[e]) +
+                                            dl_da * (zh - rr[s] * qnp[e]);
+                        }
                     }
+                    T *dn = dqo + (size_t)n * (size_t)d;
+                    const float inv_n = 1.f / st->qnorm[(size_t)n];
+                    for (int e = 0; e < d; ++e)
+                        dn[e] = from_num<T>(num(dn[e]) + g[(size_t)e] * inv_n);
                 }
             }
         }
 
-        // Common target-slot rule for the two losses: bucket = centroid argmax
-        // h(q), slot i* = argmax cos(q, K_{b*,i}) over valid slots.  Returns
-        // -1 when the table has no valid slot.
-        inline int target_slot(const float *q, const float *K, const float *Cf,
-                               const float *rho, int M, int r, int dq, int dm)
-        {
-            (void)dm;
-            float q2 = 0.f;
-            for (int d = 0; d < dq; ++d) q2 += q[d] * q[d];
-            const float qn2 = std::sqrt(q2) + 1e-8f;
-            std::vector<float> qn((size_t)dq);
-            for (int d = 0; d < dq; ++d) qn[(size_t)d] = q[(size_t)d] / qn2;
-            int b = 0;
-            float bs = -1e30f;
-            for (int j = 0; j < M; ++j)
-            {
-                const float s = centroid_dot(qn.data(), Cf, M, dq, j);
-                if (s > bs)
-                {
-                    bs = s;
-                    b = j;
-                }
-            }
-            int best = -1;
-            float bc = -1e30f;
-            for (int i = 0; i < r; ++i)
-            {
-                const int slot = b * r + i;
-                if (rho[slot] <= 0.f) continue;
-                const float *kp = K + (size_t)slot * (size_t)dq;
-                float d = 0.f, k2 = 0.f;
-                for (int e = 0; e < dq; ++e)
-                {
-                    d += qn[(size_t)e] * kp[e];
-                    k2 += kp[e] * kp[e];
-                }
-                (void)k2;
-                const float c = d; // qn is unit, K normalized inside cosine below
-                const float kn = std::sqrt(k2) + 1e-8f;
-                const float cs = c / kn;
-                if (cs > bc)
-                {
-                    bc = cs;
-                    best = slot;
-                }
-            }
-            return best;
-        }
-
+        // ---------------- factory ----------------
+        // inputs: q, Z, K, U, B, A, C, rho, hit  ->  outputs: mu, mb
         template <typename T>
-        void retr_fw(ExecContext<T> &c)
-        {
-            const cfg &cf = std::any_cast<cfg>(*c.cache);
-            const int M = cf.M, r = cf.r, dq = cf.dq, dm = cf.dm;
-            const int N = (int)(c.in[0]->size() / (size_t)dq);
-            const T *tp_q = c.in[0]->raw_data();
-            const T *tp_K = c.in[1]->raw_data();
-            const T *tp_V = c.in[2]->raw_data();
-            const T *tp_C = c.in[3]->raw_data();
-            const T *tp_rho = c.in[4]->raw_data();
-            std::vector<float> Cf((size_t)M * (size_t)dq);
-            for (size_t i = 0; i < Cf.size(); ++i) Cf[i] = num(tp_C[i]);
-            std::vector<float> rho((size_t)M * (size_t)r);
-            for (size_t i = 0; i < rho.size(); ++i) rho[i] = num(tp_rho[i]);
-            std::vector<float> qf((size_t)dq);
-            std::vector<float> sims((size_t)M * (size_t)r);
-            double total = 0.0;
-            int counted = 0;
-            for (int n = 0; n < N; ++n)
-            {
-                for (int d = 0; d < dq; ++d) qf[(size_t)d] = num(tp_q[(size_t)n * dq + d]);
-                float q2 = 0.f;
-                for (float v : qf) q2 += v * v;
-                const float qn = std::sqrt(q2) + 1e-8f;
-                int b = 0;
-                float bs = -1e30f;
-                for (int j = 0; j < M; ++j)
-                {
-                    float dot = 0.f, c2 = 0.f;
-                    for (int d = 0; d < dq; ++d)
-                    {
-                        const float cv = Cf[(size_t)j * dq + d];
-                        dot += qf[(size_t)d] * cv;
-                        c2 += cv * cv;
-                    }
-                    const float s = dot / (std::sqrt(c2) + 1e-8f) / qn;
-                    if (s > bs)
-                    {
-                        bs = s;
-                        b = j;
-                    }
-                }
-                int tgt = -1;
-                float bc = -1e30f;
-                for (int i = 0; i < r; ++i)
-                {
-                    const int slot = b * r + i;
-                    if (rho[(size_t)slot] <= 0.f) continue;
-                    float d = 0.f, k2 = 0.f;
-                    for (int e = 0; e < dq; ++e)
-                    {
-                        const float kv = num(tp_K[(size_t)slot * dq + e]);
-                        d += qf[(size_t)e] * kv;
-                        k2 += kv * kv;
-                    }
-                    const float cs = d / (qn * (std::sqrt(k2) + 1e-8f));
-                    if (cs > bc)
-                    {
-                        bc = cs;
-                        tgt = slot;
-                    }
-                }
-                if (tgt < 0) continue;
-                // logits over all valid slots: cosine(q, V_slot) / tau
-                float mx = -1e30f;
-                int valid = 0;
-                for (int slot = 0; slot < M * r; ++slot)
-                {
-                    sims[(size_t)slot] = -1e30f;
-                    if (rho[(size_t)slot] <= 0.f) continue;
-                    float d = 0.f, v2 = 0.f;
-                    for (int e = 0; e < dm; ++e)
-                    {
-                        const float vv = num(tp_V[(size_t)slot * dm + e]);
-                        d += qf[(size_t)e] * vv;
-                        v2 += vv * vv;
-                    }
-                    const float sim = d / (qn * (std::sqrt(v2) + 1e-8f));
-                    const float lg = sim / cf.tau;
-                    sims[(size_t)slot] = lg;
-                    if (lg > mx) mx = lg;
-                    ++valid;
-                }
-                if (!valid) continue;
-                double se = 0.0;
-                for (int slot = 0; slot < M * r; ++slot)
-                    if (sims[(size_t)slot] > -1e29f)
-                        se += std::exp((double)(sims[(size_t)slot] - mx));
-                const double lse = (double)mx + std::log(se);
-                total += lse - (double)sims[(size_t)tgt];
-                ++counted;
-            }
-            auto &o = *c.out[0];
-            out_like(o, {1});
-            o.raw_data()[0] = from_num<T>(N > 0 ? (float)(total / (double)N) : 0.f);
-            (void)counted;
-        }
-
-        template <typename T>
-        void retr_bw(ExecContext<T> &c)
-        {
-            if (c.gin.empty() || !c.gin[0]) return;
-            const cfg &cf = std::any_cast<cfg>(*c.cache);
-            const int M = cf.M, r = cf.r, dq = cf.dq, dm = cf.dm;
-            const int N = (int)(c.in[0]->size() / (size_t)dq);
-            const T *tp_q = c.in[0]->raw_data();
-            const T *tp_K = c.in[1]->raw_data();
-            const T *tp_V = c.in[2]->raw_data();
-            const T *tp_C = c.in[3]->raw_data();
-            const T *tp_rho = c.in[4]->raw_data();
-            T *dq_out = c.gin[0]->raw_data();
-            const float aux = c.bcfg ? c.bcfg->aux_scale : 1.f;
-            const float ls = aux * cf.coef * num(c.gout[0]->raw_data()[0]);
-            if (N <= 0) return;
-            std::vector<float> Cf((size_t)M * (size_t)dq);
-            for (size_t i = 0; i < Cf.size(); ++i) Cf[i] = num(tp_C[i]);
-            std::vector<float> rho((size_t)M * (size_t)r);
-            for (size_t i = 0; i < rho.size(); ++i) rho[i] = num(tp_rho[i]);
-            std::vector<float> Vf((size_t)M * (size_t)r * (size_t)dm);
-            for (size_t i = 0; i < Vf.size(); ++i) Vf[i] = num(tp_V[i]);
-            std::vector<float> qf((size_t)dq);
-            std::vector<float> logits((size_t)M * (size_t)r), prob((size_t)M * (size_t)r);
-            for (int n = 0; n < N; ++n)
-            {
-                for (int d = 0; d < dq; ++d) qf[(size_t)d] = num(tp_q[(size_t)n * dq + d]);
-                float q2 = 0.f;
-                for (float v : qf) q2 += v * v;
-                const float qn = std::sqrt(q2) + 1e-8f;
-                int b = 0;
-                float bs = -1e30f;
-                for (int j = 0; j < M; ++j)
-                {
-                    float dot = 0.f, c2 = 0.f;
-                    for (int d = 0; d < dq; ++d)
-                    {
-                        const float cv = Cf[(size_t)j * dq + d];
-                        dot += qf[(size_t)d] * cv;
-                        c2 += cv * cv;
-                    }
-                    const float s = dot / (std::sqrt(c2) + 1e-8f) / qn;
-                    if (s > bs)
-                    {
-                        bs = s;
-                        b = j;
-                    }
-                }
-                int tgt = -1;
-                float bc = -1e30f;
-                for (int i = 0; i < r; ++i)
-                {
-                    const int slot = b * r + i;
-                    if (rho[(size_t)slot] <= 0.f) continue;
-                    float d = 0.f, k2 = 0.f;
-                    for (int e = 0; e < dq; ++e)
-                    {
-                        const float kv = num(tp_K[(size_t)slot * dq + e]);
-                        d += qf[(size_t)e] * kv;
-                        k2 += kv * kv;
-                    }
-                    const float cs = d / (qn * (std::sqrt(k2) + 1e-8f));
-                    if (cs > bc)
-                    {
-                        bc = cs;
-                        tgt = slot;
-                    }
-                }
-                if (tgt < 0) continue;
-                float mx = -1e30f;
-                std::vector<float> sim((size_t)M * (size_t)r, 0.f);
-                for (int slot = 0; slot < M * r; ++slot)
-                {
-                    logits[(size_t)slot] = -1e30f;
-                    if (rho[(size_t)slot] <= 0.f) continue;
-                    float d = 0.f, v2 = 0.f;
-                    for (int e = 0; e < dm; ++e)
-                    {
-                        const float vv = Vf[(size_t)slot * dm + e];
-                        d += qf[(size_t)e] * vv;
-                        v2 += vv * vv;
-                    }
-                    const float sm = d / (qn * (std::sqrt(v2) + 1e-8f));
-                    sim[(size_t)slot] = sm;
-                    const float lg = sm / cf.tau;
-                    logits[(size_t)slot] = lg;
-                    if (lg > mx) mx = lg;
-                }
-                double se = 0.0;
-                for (int slot = 0; slot < M * r; ++slot)
-                    if (logits[(size_t)slot] > -1e29f)
-                        se += std::exp((double)(logits[(size_t)slot] - mx));
-                for (int slot = 0; slot < M * r; ++slot)
-                    if (logits[(size_t)slot] > -1e29f)
-                        prob[(size_t)slot] = (float)(std::exp((double)(logits[(size_t)slot] - mx)) / se);
-                    else
-                        prob[(size_t)slot] = 0.f;
-                T *dq_n = dq_out + (size_t)n * (size_t)dq;
-                const float sc = ls / ((float)N * cf.tau * qn);
-                const float q2inv = 1.f / (qn * qn);
-                for (int slot = 0; slot < M * r; ++slot)
-                {
-                    if (logits[(size_t)slot] <= -1e29f) continue;
-                    const float dl = prob[(size_t)slot] - (slot == tgt ? 1.f : 0.f);
-                    const float c = dl * sc;
-                    const float sm = sim[(size_t)slot];
-                    const float *vp = &Vf[(size_t)slot * dm];
-                    float v2 = 0.f;
-                    for (int e = 0; e < dm; ++e) v2 += vp[e] * vp[e];
-                    const float vn = std::sqrt(v2) + 1e-8f;
-                    for (int d = 0; d < dq; ++d)
-                    {
-                        const float ds = vp[d] / (qn * vn) - sm * qf[(size_t)d] * q2inv;
-                        dq_n[d] = from_num<T>(num(dq_n[d]) + c * ds);
-                    }
-                }
-            }
-        }
-
-        template <typename T>
-        void quant_fw(ExecContext<T> &c)
-        {
-            const cfg &cf = std::any_cast<cfg>(*c.cache);
-            const int M = cf.M, r = cf.r, dq = cf.dq, dm = cf.dm;
-            const int N = (int)(c.in[0]->size() / (size_t)dm);
-            const T *tp_v = c.in[0]->raw_data();
-            const T *tp_q = c.in[1]->raw_data();
-            const T *tp_K = c.in[2]->raw_data();
-            const T *tp_V = c.in[3]->raw_data();
-            const T *tp_C = c.in[4]->raw_data();
-            const T *tp_rho = c.in[5]->raw_data();
-            std::vector<float> Cf((size_t)M * (size_t)dq);
-            for (size_t i = 0; i < Cf.size(); ++i) Cf[i] = num(tp_C[i]);
-            std::vector<float> rho((size_t)M * (size_t)r);
-            for (size_t i = 0; i < rho.size(); ++i) rho[i] = num(tp_rho[i]);
-            std::vector<float> Kf((size_t)M * (size_t)r * (size_t)dq);
-            for (size_t i = 0; i < Kf.size(); ++i) Kf[i] = num(tp_K[i]);
-            std::vector<float> qf((size_t)dq);
-            double total = 0.0;
-            for (int n = 0; n < N; ++n)
-            {
-                for (int d = 0; d < dq; ++d) qf[(size_t)d] = num(tp_q[(size_t)n * dq + d]);
-                const int tgt = target_slot(qf.data(), Kf.data(), Cf.data(), rho.data(), M, r,
-                                            dq, dm);
-                if (tgt < 0) continue;
-                double acc = 0.0;
-                for (int e = 0; e < dm; ++e)
-                {
-                    const double dlt = (double)num(tp_v[(size_t)n * dm + e]) -
-                                       (double)num(tp_V[(size_t)tgt * dm + e]);
-                    acc += dlt * dlt;
-                }
-                total += acc / (double)dm;
-            }
-            auto &o = *c.out[0];
-            out_like(o, {1});
-            o.raw_data()[0] = from_num<T>(N > 0 ? (float)(total / (double)N) : 0.f);
-        }
-
-        template <typename T>
-        void quant_bw(ExecContext<T> &c)
-        {
-            if (c.gin.empty() || !c.gin[0]) return;
-            const cfg &cf = std::any_cast<cfg>(*c.cache);
-            const int M = cf.M, r = cf.r, dq = cf.dq, dm = cf.dm;
-            const int N = (int)(c.in[0]->size() / (size_t)dm);
-            if (N <= 0) return;
-            const T *tp_v = c.in[0]->raw_data();
-            const T *tp_q = c.in[1]->raw_data();
-            const T *tp_K = c.in[2]->raw_data();
-            const T *tp_V = c.in[3]->raw_data();
-            const T *tp_C = c.in[4]->raw_data();
-            const T *tp_rho = c.in[5]->raw_data();
-            T *dv = c.gin[0]->raw_data();
-            const float aux = c.bcfg ? c.bcfg->aux_scale : 1.f;
-            const float ls = aux * cf.coef * num(c.gout[0]->raw_data()[0]);
-            std::vector<float> Cf((size_t)M * (size_t)dq);
-            for (size_t i = 0; i < Cf.size(); ++i) Cf[i] = num(tp_C[i]);
-            std::vector<float> rho((size_t)M * (size_t)r);
-            for (size_t i = 0; i < rho.size(); ++i) rho[i] = num(tp_rho[i]);
-            std::vector<float> Kf((size_t)M * (size_t)r * (size_t)dq);
-            for (size_t i = 0; i < Kf.size(); ++i) Kf[i] = num(tp_K[i]);
-            std::vector<float> qf((size_t)dq);
-            const float scale = ls * 2.f / ((float)N * (float)dm);
-            for (int n = 0; n < N; ++n)
-            {
-                for (int d = 0; d < dq; ++d) qf[(size_t)d] = num(tp_q[(size_t)n * dq + d]);
-                const int tgt = target_slot(qf.data(), Kf.data(), Cf.data(), rho.data(), M, r,
-                                            dq, dm);
-                if (tgt < 0) continue;
-                for (int e = 0; e < dm; ++e)
-                {
-                    const float dlt = num(tp_v[(size_t)n * dm + e]) -
-                                      num(tp_V[(size_t)tgt * dm + e]);
-                    dv[(size_t)n * dm + e] =
-                        from_num<T>(num(dv[(size_t)n * dm + e]) + scale * dlt);
-                }
-            }
-        }
-
-        // ---------------- factories ----------------
-        template <typename T>
-        op<T> make_read(std::string n, std::string q, std::string K, std::string V,
-                        std::string C, std::string rho, std::string hit, std::string out,
+        op<T> make_read(std::string n, std::string q, std::string Z, std::string K,
+                        std::string U, std::string B, std::string A, std::string C,
+                        std::string rho, std::string hit, std::string mu, std::string mb,
                         const cfg &cf)
         {
             auto st = std::make_shared<read_state>();
             st->cf = cf;
             auto o = make_op<T>(std::move(n),
-                                {std::move(q), std::move(K), std::move(V), std::move(C),
-                                 std::move(rho), std::move(hit)},
-                                {std::move(out)}, &read_fw_impl<T>, &read_bw<T>,
+                                {std::move(q), std::move(Z), std::move(K), std::move(U),
+                                 std::move(B), std::move(A), std::move(C), std::move(rho),
+                                 std::move(hit)},
+                                {std::move(mu), std::move(mb)}, &read_fw_impl<T>, &read_bw<T>,
                                 dtype_t::Float32);
             o.cache = st;
             o.kind = "hippo_replay_read";
-            return o;
-        }
-
-        template <typename T>
-        op<T> make_retr(std::string n, std::string q, std::string K, std::string V,
-                        std::string C, std::string rho, std::string out, const cfg &cf)
-        {
-            auto o = make_op<T>(std::move(n),
-                                {std::move(q), std::move(K), std::move(V), std::move(C),
-                                 std::move(rho)},
-                                {std::move(out)}, &retr_fw<T>, &retr_bw<T>,
-                                dtype_t::Float32);
-            o.cache = cf;
-            o.kind = "hippo_replay_retr";
-            return o;
-        }
-
-        template <typename T>
-        op<T> make_quant(std::string n, std::string v, std::string q, std::string K,
-                         std::string V, std::string C, std::string rho, std::string out,
-                         const cfg &cf)
-        {
-            auto o = make_op<T>(std::move(n),
-                                {std::move(v), std::move(q), std::move(K), std::move(V),
-                                 std::move(C), std::move(rho)},
-                                {std::move(out)}, &quant_fw<T>, &quant_bw<T>,
-                                dtype_t::Float32);
-            o.cache = cf;
-            o.kind = "hippo_replay_quant";
             return o;
         }
     } // namespace hippo_replay

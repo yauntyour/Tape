@@ -5,39 +5,28 @@
 
 extern "C"
 {
-    int tape_launch_hippo_replay_read_fw(const float *q, const float *K, const float *V,
+    // Content-addressed read of the stored FCDA rank-1 factors (math.tex §2-3):
+    // inputs q, Z, K, U, B, A, C, rho, hit -> outputs mu (write factor term) and
+    // mb (forget factor term); the backward differentiates w.r.t. q only.
+    int tape_launch_hippo_replay_read_fw(const float *q, const float *Z, const float *K,
+                                         const float *U, const float *B, const float *A,
                                          const float *C, const float *rho, const float *hit,
-                                         float *out, int N, int M, int r, int P, int dq,
-                                         int dm, float k0, float k1, float k2,
+                                         float *mu, float *mb, int N, int M, int r, int P,
+                                         int d, float tau, float k0, float k1, float k2,
                                          cudaStream_t st);
-    int tape_launch_hippo_replay_read_bw(const float *q, const float *K, const float *V,
+    int tape_launch_hippo_replay_read_bw(const float *q, const float *Z, const float *K,
+                                         const float *U, const float *B, const float *A,
                                          const float *C, const float *rho, const float *hit,
-                                         const float *dout, float *dq_out, int N, int M, int r,
-                                         int P, int dq, int dm, float k0, float k1, float k2,
-                                         cudaStream_t st);
-    int tape_launch_hippo_replay_retr_fw(const float *q, const float *K, const float *V,
-                                         const float *C, const float *rho, float *out, int N,
-                                         int M, int r, int dq, int dm, float tau,
-                                         cudaStream_t st);
-    int tape_launch_hippo_replay_retr_bw(const float *q, const float *K, const float *V,
-                                         const float *C, const float *rho, const float *gout,
-                                         float *dq_out, int N, int M, int r, int dq, int dm,
-                                         float tau, float ls, cudaStream_t st);
-    int tape_launch_hippo_replay_quant_fw(const float *vtilde, const float *q, const float *K,
-                                          const float *V, const float *C, const float *rho,
-                                          float *out, int N, int M, int r, int dq, int dm,
-                                          cudaStream_t st);
-    int tape_launch_hippo_replay_quant_bw(const float *vtilde, const float *q, const float *K,
-                                          const float *V, const float *C, const float *rho,
-                                          const float *gout, float *dv_out, int N, int M, int r,
-                                          int dq, int dm, float ls, cudaStream_t st);
+                                         const float *gmu, const float *gmb, float *dq, int N,
+                                         int M, int r, int P, int d, float tau, float k0,
+                                         float k1, float k2, cudaStream_t st);
 
     // FCDA chunk with carried state (streaming pretraining), ops/cuda_ops2.cu.
     int tape_launch_fcda_chunk_fw(const float *q, const float *k, const float *v, const float *b,
                                   const float *w, const float *alpha, const float *sv,
                                   const float *gamma, const float *Sinit, float *o, float *states,
                                   float *Sout, float *s_work, int R, int L, int Dk, int Dv,
-                                  int G, cudaStream_t st);
+                                  int G, float *uo, cudaStream_t st);
     int tape_launch_fcda_chunk_bw(const float *q, const float *k, const float *v, const float *b,
                                   const float *w, const float *alpha, const float *sv,
                                   const float *gamma, const float *dop, const float *states,
