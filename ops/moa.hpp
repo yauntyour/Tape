@@ -102,6 +102,43 @@ namespace Tape
             for (int e = 0; e < E; ++e) y[e] *= inv;
         }
 
+        // ---- TokenTrace: which experts did each token use (docs/TokenTrace.md) ----
+        // The CPU path keeps the raw top-k ids ([N, K] per stage); the CUDA path
+        // keeps the expert-major grouping its sparse GEMMs need (off/rows/wts).
+        // Both describe the same selection, so one accessor normalises them into
+        // (row, expert) pairs in the op's own [N, D] row space.
+        template <typename T>
+        inline void moa_selection(const moa_state<T> &st, bool down,
+                                  std::vector<int32_t> &rows, std::vector<int32_t> &experts)
+        {
+            rows.clear();
+            experts.clear();
+            const int N = st.cfg.N, K = st.cfg.K, E = st.cfg.E;
+            const std::vector<int32_t> &ids = down ? st.down_i : st.up_i;
+            if ((int)ids.size() == N * K && N > 0 && K > 0)
+            {
+                rows.reserve((size_t)ids.size());
+                experts.reserve((size_t)ids.size());
+                for (int r = 0; r < N; ++r)
+                    for (int k = 0; k < K; ++k)
+                    {
+                        rows.push_back(r);
+                        experts.push_back(ids[(size_t)r * K + (size_t)k]);
+                    }
+                return;
+            }
+            const std::vector<int> &off = down ? st.dn_off : st.up_off;
+            const std::vector<int> &rws = down ? st.dn_rows : st.up_rows;
+            if ((int)off.size() != E + 1) return;
+            for (int e = 0; e < E; ++e)
+                for (int i = off[(size_t)e]; i < off[(size_t)e + 1]; ++i)
+                {
+                    if (i < 0 || (size_t)i >= rws.size()) continue;
+                    rows.push_back((int32_t)rws[(size_t)i]);
+                    experts.push_back((int32_t)e);
+                }
+        }
+
         template <typename T>
         void moa_fw(ExecContext<T> &c)
         {

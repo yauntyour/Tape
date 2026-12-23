@@ -553,6 +553,12 @@ namespace Tape
             std::unordered_map<std::string, std::any> state_pool;
 
             std::unordered_set<std::string> param_names; // names marked as parameters
+            // Parameters whose own gradient is never consumed (frozen weights of
+            // a HippoReplay-only post-training, see Tape::set_no_grad).  The
+            // backward pass allocates no gradient buffer for them, so the kernels
+            // get a null `gin` entry -- "gradient not wanted" -- and neither the
+            // host buffer nor the device slot for their dW exists.
+            std::unordered_set<std::string> nograd_params;
             // Tensor names touched through the public tensor accessors.  A name in
             // here is visible to the application, so the fusion pass refuses to
             // swallow it (see Tape::fuse_pass).
@@ -621,7 +627,8 @@ namespace Tape
         // created — same tensors/ops/order/optimizer, its own handle.
         Tape(std::shared_ptr<Graph> g, Policy p = Policy::Eager)
             : tensors(g->tensors), grads(g->grads), ops(g->ops), order(g->order),
-              param_names_(g->param_names), bf16_slot_of_(g->bf16_slot_of),
+              param_names_(g->param_names), nograd_(g->nograd_params),
+              bf16_slot_of_(g->bf16_slot_of),
               bf16_slots_(g->bf16_slots),
               weight_version_(g->weight_version), name_counter_(g->name_counter),
               precision_(g->precision), bcfg_(g->bcfg), pool_(g->pool),
@@ -1088,13 +1095,17 @@ namespace Tape
         {
             MemoryEstimate e;
             const size_t elem = sizeof(T);
-            size_t param_bytes = 0, host_param_bytes = 0;
+            size_t param_bytes = 0, host_param_bytes = 0, grad_bytes = 0;
             for (auto &n : param_names_)
             {
                 auto it = tensors.find(n);
                 if (it == tensors.end()) continue;
                 const size_t b = it->second.size() * elem;
                 param_bytes += b; // one copy: FP32 master == the parameter itself
+                // A frozen parameter (set_no_grad) keeps its weights but has no
+                // gradient buffer and no optimizer state: it is budgeted as
+                // weights only, which is what a scheme-1 run actually allocates.
+                if (nograd_.count(n) == 0) grad_bytes += b;
                 if (device_ != Device::CUDA || it->second.data) host_param_bytes += b;
             }
             // Weights: device mirror on CUDA, host storage otherwise.
@@ -1104,8 +1115,8 @@ namespace Tape
             // until the graph is built).
             if (include_grads)
             {
-                if (device_ == Device::CUDA) e.device_grads = param_bytes;
-                else e.host_grads = param_bytes;
+                if (device_ == Device::CUDA) e.device_grads = grad_bytes;
+                else e.host_grads = grad_bytes;
             }
             // AdamW keeps two moments per parameter; Muon keeps one recursive
             // momentum buffer for matrix parameters (optimizer_moments = 1);
@@ -1113,11 +1124,29 @@ namespace Tape
             if (include_optimizer)
             {
                 const size_t m = (size_t)std::max(optimizer_moments, 0);
-                if (device_ == Device::CUDA) e.device_optimizer = param_bytes * m;
-                else e.host_optimizer = param_bytes * m;
+                if (device_ == Device::CUDA) e.device_optimizer = grad_bytes * m;
+                else e.host_optimizer = grad_bytes * m;
             }
             if (include_bf16 && device_ == Device::CUDA && bf16_autocast())
-                e.device_bf16 = param_bytes;
+            {
+                // Only the params that actually enter an autocast op get a
+                // versioned BF16 rounding copy, and those copies are created
+                // lazily on first use.  A frozen table (set_no_grad) is read by
+                // FP32-compute operators only -- the row gather of `embedding`
+                // and the streaming `linear_ce` of lm_head are both declared
+                // Float32 -- so it never materialises a shadow: count just the
+                // trainable ones, which is what a --train_scope core run
+                // allocates.  (Over-counting here would fail the budget gate on
+                // a run that fits.)
+                size_t bf16_bytes = 0;
+                for (auto &n : param_names_)
+                {
+                    if (nograd_.count(n)) continue;
+                    auto it = tensors.find(n);
+                    if (it != tensors.end()) bf16_bytes += it->second.size() * elem;
+                }
+                e.device_bf16 = bf16_bytes;
+            }
             // Available memory, minus what this Tape already holds.
             if (device_ == Device::CUDA)
             {
@@ -1306,6 +1335,32 @@ namespace Tape
             }
         }
         bool is_param(std::string_view name) const { return param_names_.count(std::string(name)) != 0; }
+
+        // Freeze a parameter against gradient computation (docs/Backward.md 方案一:
+        // the frozen base of a HippoReplay-only post-training).
+        //
+        // Unlike `Optimizer::Param::trainable == false` -- which only stops the
+        // *update* -- this removes the gradient itself: `prepare_backward` skips
+        // the buffer, the op's `gin` slot becomes null and the kernels take their
+        // "gradient not wanted" branch, so the dW GEMM/scatter of a frozen weight
+        // is never launched and no host/device gradient memory exists for it.
+        //
+        // The gradient still flows *through* the ops that read the weight: dX is
+        // a different `gin` slot and is unaffected, so trainable tensors behind a
+        // frozen weight (the HippoReplay reader head) keep receiving exactly the
+        // gradient they received before.
+        void set_no_grad(std::string_view name)
+        {
+            const std::string s(name);
+            nograd_.emplace(s);
+            grads.erase(s); // drop any buffer from an earlier full-grad step
+        }
+        void clear_no_grad(std::string_view name) { nograd_.erase(std::string(name)); }
+        bool is_no_grad(std::string_view name) const
+        {
+            return nograd_.count(std::string(name)) != 0;
+        }
+        size_t num_no_grad() const { return nograd_.size(); }
         // Call after weights change (Optimizer::step does this): drops cached
         // bf16 weight copies so the next forward reloads them.
         void bump_weight_version()
@@ -1495,6 +1550,55 @@ namespace Tape
             {
                 if (v.valid() && v.tensor().size()) out[i] = (double)v.tensor().raw_data()[0];
                 ++i;
+            }
+        }
+        // ---- TokenTrace (docs/TokenTrace.md) --------------------------------
+        // The CE head is a `linear_ce` op whose second output `loss + ".tok"`
+        // carries the per-token CE of the block it was built for, and whose
+        // state holds the two knobs the driver turns between that forward and
+        // its backward:
+        //
+        //   ce_per_token(loss)          the [N] per-token CE of the block
+        //   ce_set_row_weights(loss, w) per-token CE gradient weight (stop-grad)
+        //   ce_set_repeat(loss, e, lam) W^rep entries of docs/Backward.md
+        //
+        // All three must be used inside one block (the ops and their state are
+        // rebuilt by every forward_stream/reset): the CE forward runs eagerly,
+        // so the gate is decided from the values this very forward produced and
+        // only the backward is gated.
+        std::vector<float> ce_per_token(std::string_view loss_key)
+        {
+            const std::string tok = std::string(loss_key) + ".tok";
+            if (device_ == Device::CUDA && cuda_ready()) download_tensors({tok});
+            auto it = tensors.find(tok);
+            std::vector<float> out;
+            if (it == tensors.end() || it->second.size() == 0) return out;
+            const tensor_t &src = it->second;
+            out.resize(src.size());
+            for (size_t i = 0; i < src.size(); ++i) out[i] = (float)src.raw_data()[i];
+            return out;
+        }
+        // State of a linear_ce op (null when the op is not in the graph).
+        std::shared_ptr<loss::linear_ce_state<float>> ce_state_of(std::string_view loss_key)
+        {
+            auto it = ops.find(std::string(loss_key) + "/op");
+            if (it == ops.end()) return nullptr;
+            if (auto sp =
+                    std::any_cast<std::shared_ptr<loss::linear_ce_state<float>>>(&it->second.cache))
+                return *sp;
+            return nullptr;
+        }
+        void ce_set_row_weights(std::string_view loss_key, std::vector<float> w)
+        {
+            if (auto sp = ce_state_of(loss_key)) sp->cfg.row_w = std::move(w);
+        }
+        void ce_set_repeat(std::string_view loss_key, std::vector<loss::linear_ce_rep> entries,
+                           float lambda)
+        {
+            if (auto sp = ce_state_of(loss_key))
+            {
+                sp->cfg.rep = std::move(entries);
+                sp->cfg.rep_lambda = lambda;
             }
         }
         void set(std::string_view name, tensor_t t)
@@ -2439,6 +2543,21 @@ namespace Tape
             }
             forward_replay_ = false;
         }
+        // ---- forward-plan position (see clear_ops / run) -------------------
+        // A forward that replays the previous plan (clear_ops(keep_activations)
+        // on the Eager CUDA path) walks `forward_cursor_` instead of appending
+        // to `order`, so `order.size()` stalls while the forward runs.  This is
+        // the one position both cases report, so a caller that wants to know
+        // which operators a sub-range of the forward executed (per-layer
+        // attribution) reads it before and after that range and walks
+        // `order[before .. after)` -- identical for a rebuild and a replay.
+        size_t plan_position() const { return forward_replay_ ? forward_cursor_ : order.size(); }
+        // The operator key of plan entry `i` (empty when out of range).
+        const std::string &plan_entry(size_t i) const
+        {
+            static const std::string none;
+            return i < order.size() ? order[i] : none;
+        }
         // Drop everything, including tensors.
         void clear()
         {
@@ -2531,6 +2650,19 @@ namespace Tape
             // Pre-allocate persistent device storage for FP32 weights, their
             // gradients and Adam moments once; every training step reuses these
             // buffers instead of re-allocating/freeing device memory.
+            //
+            // A frozen parameter (`trainable == false`, e.g. the frozen base of a
+            // HippoReplay-only post-training) keeps its weight slot -- the forward
+            // pass still reads it -- but gets no moment slots: step_adamw /
+            // step_muon / step_sgd all skip it, so a reserved m/v would be a
+            // permanent allocation nothing ever touches.
+            //
+            // When the tape has also been told the parameter needs no gradient
+            // (`Tape::set_no_grad`), the gradient slot goes too: the backward
+            // kernels are handed a null `gin` entry and never write a dW, so the
+            // `g/` slot would be just as dead as the moments.  Without that flag
+            // the gradient slot stays reserved, because a backward that still
+            // computes an (ignored) dW does need it.
             void reserve_cuda_memory()
             {
                 if constexpr (std::is_same_v<T, float>)
@@ -2544,7 +2676,9 @@ namespace Tape
                         const size_t bytes = n * sizeof(T);
                         const bool muon_param = uses_muon(name, p.master.shape());
                         cb.upload_persistent(cuda_be::Backend::key(&tape_, "t/", name), p.master);
+                        if (!p.trainable && tape_.is_no_grad(name)) continue; // weights only
                         cb.reserve_persistent(cuda_be::Backend::key(&tape_, "g/", name), bytes);
+                        if (!p.trainable) continue;
                         cb.reserve_persistent(cuda_be::Backend::key(&tape_, "m/", name), bytes);
                         if (!muon_param)
                             cb.reserve_persistent(cuda_be::Backend::key(&tape_, "v/", name), bytes);
@@ -3118,12 +3252,17 @@ namespace Tape
         {
             // Reuse gradient buffers across backward passes: same name/shape =>
             // same storage. Only shapes that changed are reallocated.
+            // Frozen parameters (set_no_grad) get no buffer at all: their `gin`
+            // slot resolves to nullptr below and the kernels skip the dW work.
             const bool meta_grads = !zero_host_grads && device_ == Device::CUDA;
+            const bool have_nograd = !nograd_.empty();
             for (auto &name : order)
             {
                 auto &o = ops.at(name);
-                for (auto &s : o.in_names) make_grad(s, meta_grads);
-                for (auto &s : o.out_names) make_grad(s, meta_grads);
+                for (auto &s : o.in_names)
+                    if (!have_nograd || !is_no_grad(s)) make_grad(s, meta_grads);
+                for (auto &s : o.out_names)
+                    if (!have_nograd || !is_no_grad(s)) make_grad(s, meta_grads);
             }
             // Micro-batch accumulation keeps parameter gradients across backward
             // calls; every non-parameter (intermediate) buffer is still zeroed so
@@ -3140,14 +3279,24 @@ namespace Tape
                         if (!is_param(kv.first)) zero_(kv.second);
                 }
             }
-            // Resolve gin/gout pointers (after any reallocation above).
+            // Resolve gin/gout pointers (after any reallocation above).  A frozen
+            // parameter has no entry in `grads`, so its slot stays null: that is
+            // the backends' "gradient not wanted" signal (see cuda.hpp bwd).
             for (auto &name : order)
             {
                 auto &o = ops.at(name);
                 o.gin.clear();
                 o.gout.clear();
-                for (auto &s : o.in_names) o.gin.push_back(&grads.at(s));
-                for (auto &s : o.out_names) o.gout.push_back(&grads.at(s));
+                for (auto &s : o.in_names)
+                {
+                    auto git = grads.find(s);
+                    o.gin.push_back(git == grads.end() ? nullptr : &git->second);
+                }
+                for (auto &s : o.out_names)
+                {
+                    auto git = grads.find(s);
+                    o.gout.push_back(git == grads.end() ? nullptr : &git->second);
+                }
             }
             // Seed the upstream gradient. accum_scale is the single global loss
             // multiplier; CE/aux losses apply ce_scale/aux_scale lazily via bcfg.
@@ -3332,6 +3481,7 @@ namespace Tape
         //  stay private.)  Reference members keep every use site (`t.grads`,
         // `pool_`, ...) valid while the storage is shared with the scopes.
         std::unordered_set<std::string> &param_names_;
+        std::unordered_set<std::string> &nograd_;
         std::unordered_map<std::string, size_t> &bf16_slot_of_;
         std::vector<std::unique_ptr<typename Graph::Bf16Slot>> &bf16_slots_;
         std::atomic<uint64_t> &weight_version_;
@@ -4521,14 +4671,18 @@ namespace Tape
                                           std::move(targets), chunk));
         }
         // Streaming (linear-memory) head: same loss as `ce_head` with
-        // O(N*D + V*D) state instead of O(N*V) logits.
+        // O(N*D + V*D) state instead of O(N*V) logits.  `rep`/`rep_lambda` are
+        // the window n-gram repeat penalty of docs/Backward.md (sparse W^rep,
+        // built by the caller from the teacher-forcing targets; empty = off).
         template <typename T>
-        Var<T> linear_ce(Var<T> hidden, Var<T> W, std::vector<int64_t> targets, int chunk = 4096)
+        Var<T> linear_ce(Var<T> hidden, Var<T> W, std::vector<int64_t> targets, int chunk = 4096,
+                         std::vector<loss::linear_ce_rep> rep = {}, float rep_lambda = 0.f)
         {
             auto &tp = hidden.tape();
             auto loss = tp.fresh_name("lce");
             return tp.run(make_linear_ce<T>(loss + "/op", hidden.key(), W.key(), loss,
-                                            std::move(targets), chunk));
+                                            std::move(targets), chunk, std::move(rep),
+                                            rep_lambda));
         }
         template <typename T>
         Var<T> mse(Var<T> pred, Var<T> target)

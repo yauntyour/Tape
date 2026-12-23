@@ -482,10 +482,37 @@ namespace Tape
         // dHidden / dWeight.  Memory is O(N*D + V*D + N*chunk) instead of
         // O(N*V) — the difference between fitting a 64k/128k vocabulary and
         // not.  Arithmetic is the same softmax-CE, so values match `ce_head`.
+        // Sparse entry of the n-gram repeat penalty (docs/Backward.md
+        // "额外的损失"): W^rep[t, v] > 0 for one (row, vocabulary id) pair.
+        // `row` indexes the head's [N, D] input rows (r = b*L + t: the block is
+        // sequence-major), `vocab` is the candidate next token v and `w` the
+        // merged weight  sum_n alpha_n * e_{t,v}^{(n)}.
+        struct linear_ce_rep
+        {
+            int32_t row = 0;
+            int32_t vocab = 0;
+            float w = 0.f;
+        };
+
         struct linear_ce_cfg
         {
             std::vector<int64_t> tgt;
             int chunk = 4096;
+            // ---- TokenTrace: per-token CE gate (docs/TokenTrace.md) ----------
+            // Per-row weight of the CE gradient, index r = b*L + t.  Filled by
+            // the caller *after* the forward (from the per-token CE it just
+            // read) and consumed by the backward, so the gate is stop-gradient:
+            // the step minimises  sum_r w_r ce_r / sum_r w_r  with w held fixed.
+            // Empty = every row is 1, i.e. the plain 1/N mean.
+            std::vector<float> row_w;
+            // ---- docs/Backward.md, 额外的损失 (window n-gram repeat penalty) --
+            //   R = (1/N) sum_t sum_v W^rep[t,v] p[t,v]
+            // W^rep is built on the host from the teacher-forcing targets only
+            // (so it carries no gradient), the op adds lambda*R to the loss and
+            // folds its gradient into the same tile pass the CE gradient uses:
+            //   dL/dz_{t,v} = g*[ (p-y)*w_t + lambda*p_{t,v}*(W^rep_{t,v} - <W^rep>_p) ]
+            std::vector<linear_ce_rep> rep;
+            float rep_lambda = 0.f;
         };
         template <typename T>
         struct linear_ce_state
@@ -493,6 +520,8 @@ namespace Tape
             linear_ce_cfg cfg;
             std::vector<float> lse, mx, sum, tl; // N each
             std::vector<float> tile;             // N x chunk
+            std::vector<float> tok_ce;           // N each: per-token CE = lse - tl
+            std::vector<float> rep_dot;          // N each: <W^rep_{t,.}>_{p_t}
             void adopt(const linear_ce_state &fresh) { cfg = fresh.cfg; }
         };
 
@@ -588,6 +617,52 @@ namespace Tape
                 st->lse[r] = st->mx[r] + std::log(st->sum[r]);
                 total += (double)st->lse[r] - (double)st->tl[r];
             }
+            // ---- TokenTrace: per-token CE -----------------------------------
+            // The second output (`loss + ".tok"`) carries the [N] per-token CE,
+            // so the caller can read the distribution of a block with one
+            // download, decide the gate and only then run the backward.  The
+            // reported loss stays the plain 1/N mean; the gated/uniformity
+            // statistics are the TokenTrace driver's own (token_trace.hpp).
+            st->tok_ce.assign(N, 0.f);
+            for (size_t r = 0; r < N; ++r) st->tok_ce[r] = st->lse[r] - st->tl[r];
+            if (c.out.size() > 1 && c.out[1])
+            {
+                auto &tk = *c.out[1];
+                out_like(tk, {N});
+                T *tp = tk.raw_data();
+                for (size_t r = 0; r < N; ++r) tp[r] = from_num<T>(st->tok_ce[r]);
+            }
+            // ---- docs/Backward.md, 额外的损失 --------------------------------
+            // <W^rep_{t,.}>_{p_t} = sum_v W^rep[t,v] p[t,v].  W^rep is sparse
+            // (it only ever holds vocab ids that actually follow a matching
+            // n-gram prefix inside the window), so this is one dot product per
+            // entry plus one exp, not a pass over the vocabulary.  p is read as
+            // exp(z - lse) with z = <h_t, W_v>, i.e. exactly the value the tile
+            // loop used, and no extra logits are materialised.
+            st->rep_dot.assign(N, 0.f);
+            if (st->cfg.rep_lambda != 0.f && !st->cfg.rep.empty())
+            {
+                const size_t nrep = st->cfg.rep.size();
+                for (size_t i = 0; i < nrep; ++i)
+                {
+                    const linear_ce_rep &e = st->cfg.rep[i];
+                    if (e.row < 0 || (size_t)e.row >= N || e.vocab < 0 ||
+                        (size_t)e.vocab >= V)
+                        tape_fail("linear_ce: repeat entry out of range");
+                    const T *hr = h + (size_t)e.row * D;
+                    const T *wr = w + (size_t)e.vocab * D;
+                    float z = 0.f;
+#if !defined(_MSC_VER)
+#pragma omp simd reduction(+ : z)
+#endif
+                    for (size_t d = 0; d < D; ++d) z += num(hr[d]) * num(wr[d]);
+                    const float pv = std::exp(z - st->lse[(size_t)e.row]);
+                    st->rep_dot[(size_t)e.row] += e.w * pv;
+                }
+                double s = 0.0;
+                for (size_t r = 0; r < N; ++r) s += (double)st->rep_dot[r];
+                total += (double)st->cfg.rep_lambda * s;
+            }
             L[0] = from_num<T>((float)(total / (double)N));
         }
 
@@ -615,6 +690,17 @@ namespace Tape
 #if TAPE_HAS_OPENBLAS
             if constexpr (std::is_same_v<T, float>) blas = blas_ok((long long)N * V * D);
 #endif
+            // ---- TokenTrace gate + docs/Backward.md repeat penalty -----------
+            // Both are per-row modifications of the very same tile pass:
+            //   row gate   w_r  scales the whole (p - y) term of row r
+            //   penalty    lambda*p*(W^rep - <W^rep>_p) is a dense part
+            //              (-lambda*p*<W^rep>_p: one scalar per row) plus a
+            //              sparse part (+lambda*p*W^rep at the listed entries,
+            //              applied below with a D-long dot product each).
+            const float *rw = st->cfg.row_w.size() == N ? st->cfg.row_w.data() : nullptr;
+            const float lam = st->cfg.rep_lambda;
+            const bool rep_on = lam != 0.f && !st->cfg.rep.empty() && st->rep_dot.size() == N;
+            const size_t nrep = rep_on ? st->cfg.rep.size() : 0;
 
             for (size_t v0 = 0; v0 < V; v0 += chunk)
             {
@@ -648,18 +734,54 @@ namespace Tape
                         }
                     }
                 }
-                // tile -> P = (softmax - onehot) * scale
+                // tile -> P = (p - onehot)*scale*w_r - scale*lambda*p*<W^rep>_p
 #pragma omp parallel for if (omp_ok()) schedule(static)
                 for (long long r = 0; r < (long long)N; ++r)
                 {
                     float *row = p + (size_t)r * chunk;
                     const float lse = st->lse[(size_t)r];
                     const int64_t t = st->cfg.tgt[(size_t)r];
-                    for (size_t j = 0; j < vs; ++j)
+                    const float g = scale * (rw ? rw[(size_t)r] : 1.f);
+                    const float gd = rep_on ? scale * lam * st->rep_dot[(size_t)r] : 0.f;
+                    if (gd == 0.f)
                     {
-                        float pv = std::exp(row[j] - lse);
-                        if (t == (int64_t)(v0 + j)) pv -= 1.f;
-                        row[j] = pv * scale;
+                        for (size_t j = 0; j < vs; ++j)
+                        {
+                            float pv = std::exp(row[j] - lse);
+                            if (t == (int64_t)(v0 + j)) pv -= 1.f;
+                            row[j] = pv * g;
+                        }
+                    }
+                    else
+                    {
+                        for (size_t j = 0; j < vs; ++j)
+                        {
+                            float pv = std::exp(row[j] - lse);
+                            float v = (pv - (t == (int64_t)(v0 + j) ? 1.f : 0.f)) * g;
+                            row[j] = v - gd * pv;
+                        }
+                    }
+                }
+                // +scale*lambda*p_{t,v}*W^rep[t,v] on the sparse entries of this
+                // tile: p is rebuilt from z = <h_t, W_v> (one D-long dot per
+                // entry) so it does not depend on the tile being still intact.
+                if (rep_on)
+                {
+                    const float coef = scale * lam;
+                    for (size_t i = 0; i < nrep; ++i)
+                    {
+                        const linear_ce_rep &e = st->cfg.rep[i];
+                        if (e.vocab < (int32_t)v0 || e.vocab >= (int32_t)(v0 + vs)) continue;
+                        const T *hr = h + (size_t)e.row * D;
+                        const T *wr = w + (size_t)e.vocab * D;
+                        float z = 0.f;
+#if !defined(_MSC_VER)
+#pragma omp simd reduction(+ : z)
+#endif
+                        for (size_t d = 0; d < D; ++d) z += num(hr[d]) * num(wr[d]);
+                        const float pv = std::exp(z - st->lse[(size_t)e.row]);
+                        p[(size_t)e.row * chunk + (size_t)(e.vocab - (int32_t)v0)] +=
+                            coef * pv * e.w;
                     }
                 }
                 if (dH)
@@ -772,13 +894,22 @@ namespace Tape
 
     template <typename T>
     op<T> make_linear_ce(std::string n, std::string hidden, std::string w, std::string lossy,
-                         std::vector<int64_t> targets, int chunk = 4096)
+                         std::vector<int64_t> targets, int chunk = 4096,
+                         std::vector<loss::linear_ce_rep> rep = {}, float rep_lambda = 0.f)
     {
         auto st = std::make_shared<loss::linear_ce_state<T>>();
         st->cfg.tgt = std::move(targets);
         st->cfg.chunk = chunk;
-        auto o = make_op<T>(std::move(n), {std::move(hidden), std::move(w)}, {std::move(lossy)},
-                            &loss::linear_ce_fw<T>, &loss::linear_ce_bw<T>, dtype_t::Float32);
+        st->cfg.rep = std::move(rep);
+        st->cfg.rep_lambda = rep_lambda;
+        // Second output: the [N] per-token CE (docs/TokenTrace.md).  The loss
+        // itself stays out_names[0]; `.tok` is a diagnostic side channel the
+        // TokenTrace driver reads after the forward to decide the gate, so the
+        // backward never propagates through it (nothing consumes it).
+        std::string tok = lossy + ".tok";
+        auto o = make_op<T>(std::move(n), {std::move(hidden), std::move(w)},
+                            {std::move(lossy), std::move(tok)}, &loss::linear_ce_fw<T>,
+                            &loss::linear_ce_bw<T>, dtype_t::Float32);
         o.kind = "linear_ce";
         o.cache = std::move(st);
         o.adopt = &adopt_ptr_state<loss::linear_ce_state<T>>;

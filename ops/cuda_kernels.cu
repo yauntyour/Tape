@@ -476,31 +476,88 @@ extern "C" __global__ void tape_lce_reduce(const float *tile, const int64_t *tgt
     TAPE_PDL_TRIGGER();
 }
 
-// tile -> P = (softmax - onehot) * scale * dL/dloss, in place
+// tile -> P = (softmax - onehot) * scale * dL/dloss [* rowscale[r]]
+//            - scale * dL/dloss * lam * p * repdot[r]
+// The row scale is the TokenTrace gate (docs/TokenTrace.md); the second term is
+// the dense half of the docs/Backward.md repeat penalty, whose sparse half is
+// added by tape_lce_rep_add.
 extern "C" __global__ void tape_lce_prob(float *tile, const float *lse, const int64_t *tgt,
-                                         const float *gout, int C, int v0, float scale)
+                                         const float *gout, const float *rowscale,
+                                         const float *repdot, float lam, int C, int v0,
+                                         float scale)
 {
     TAPE_PDL_SYNC();
     const int r = blockIdx.x;
     const int j = blockIdx.y * blockDim.x + threadIdx.x;
     if (j >= C) return;
     const long long t = tgt[r];
-    float p = __expf(tile[(long long)r * C + j] - lse[r]);
-    if (t == (long long)(v0 + j)) p -= 1.f;
-    tile[(long long)r * C + j] = p * scale * gout[0];
+    const float g0 = scale * gout[0];
+    const float p = __expf(tile[(long long)r * C + j] - lse[r]);
+    const float g = g0 * (rowscale ? rowscale[r] : 1.f);
+    float v = (p - (t == (long long)(v0 + j) ? 1.f : 0.f)) * g;
+    if (repdot) v -= g0 * lam * p * repdot[r];
+    tile[(long long)r * C + j] = v;
     TAPE_PDL_TRIGGER();
 }
 
-// loss = mean(lse - logit_tgt); also materialises lse for the backward.
+// <W^rep_{t,.}>_{p_t} = sum over the row's sparse entries of w * p_{t,v};
+// p is rebuilt from z = <h_t, W_v> so no logits tile has to be kept around.
+extern "C" __global__ void tape_lce_rep_dot(const float *h, const float *w, const float *lse,
+                                            const int32_t *rows, const int32_t *cols,
+                                            const float *vals, int nrep, int D, float *dot)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nrep) return;
+    const int r = rows[i];
+    const float *hr = h + (long long)r * D;
+    const float *wr = w + (long long)cols[i] * D;
+    float z = 0.f;
+    for (int d = 0; d < D; ++d) z += hr[d] * wr[d];
+    const float p = __expf(z - lse[r]);
+    atomicAdd(&dot[r], vals[i] * p);
+}
+
+// Sparse half of the penalty gradient: tile[r, v-v0] += coef * p_{r,v} * W^rep.
+extern "C" __global__ void tape_lce_rep_add(float *tile, const float *h, const float *w,
+                                            const float *lse, const int32_t *rows,
+                                            const int32_t *cols, const float *vals, int nrep,
+                                            int D, int C, int v0, float coef)
+{
+    TAPE_PDL_SYNC();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nrep) return;
+    const int v = cols[i];
+    if (v < v0 || v >= v0 + C) return;
+    const int r = rows[i];
+    const float *hr = h + (long long)r * D;
+    const float *wr = w + (long long)v * D;
+    float z = 0.f;
+    for (int d = 0; d < D; ++d) z += hr[d] * wr[d];
+    const float p = __expf(z - lse[r]);
+    tile[(long long)r * C + (v - v0)] += coef * p * vals[i];
+    TAPE_PDL_TRIGGER();
+}
+
+// loss += lam / N * sum_r dot[r]
+extern "C" __global__ void tape_lce_rep_loss(const float *dot, float *loss, int N, float lam)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= N) return;
+    if (dot[r] != 0.f) atomicAdd(loss, lam * dot[r] / (float)N);
+}
+
+// loss = mean(lse - logit_tgt); also materialises lse and the per-token CE.
 extern "C" __global__ void tape_lce_loss(const float *mx, const float *sum, const float *tl,
-                                         float *lse, float *loss, int N)
+                                         float *lse, float *loss, float *tok, int N)
 {
     TAPE_PDL_SYNC();
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= N) return;
     const float l = mx[r] + __logf(sum[r]);
     lse[r] = l;
-    atomicAdd(loss, (l - tl[r]) / (float)N);
+    const float ce = l - tl[r];
+    if (tok) tok[r] = ce;
+    atomicAdd(loss, ce / (float)N);
     TAPE_PDL_TRIGGER();
 }
 
@@ -720,20 +777,53 @@ extern "C" int tape_launch_lce_reduce(const float *tile, const int64_t *tgt, flo
 }
 
 extern "C" int tape_launch_lce_prob(float *tile, const float *lse, const int64_t *tgt,
-                                    const float *gout, int C, int v0, float scale, unsigned N,
-                                    cudaStream_t s)
+                                    const float *gout, const float *rowscale,
+                                    const float *repdot, float lam, int C, int v0, float scale,
+                                    unsigned N, cudaStream_t s)
 {
     if (N > 0 && C > 0)
-        TAPE_PDL_LAUNCH(tape_lce_prob, dim3(N, (unsigned)((C + 255) / 256)), 256, 0, s, tile, lse, tgt, gout, C,
-                                                                          v0, scale);
+        TAPE_PDL_LAUNCH(tape_lce_prob, dim3(N, (unsigned)((C + 255) / 256)), 256, 0, s, tile, lse,
+                        tgt, gout, rowscale, repdot, lam, C, v0, scale);
     TAPE_LAUNCH_END();
 }
 
 extern "C" int tape_launch_lce_loss(const float *mx, const float *sum, const float *tl,
-                                    float *lse, float *loss, int N, cudaStream_t s)
+                                    float *lse, float *loss, float *tok, int N, cudaStream_t s)
 {
     if (N > 0)
-        TAPE_PDL_LAUNCH(tape_lce_loss, (unsigned)((N + 255) / 256), 256, 0, s, mx, sum, tl, lse, loss, N);
+        TAPE_PDL_LAUNCH(tape_lce_loss, (unsigned)((N + 255) / 256), 256, 0, s, mx, sum, tl, lse,
+                        loss, tok, N);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_lce_rep_dot(const float *h, const float *w, const float *lse,
+                                       const int32_t *rows, const int32_t *cols,
+                                       const float *vals, int nrep, int D, float *dot,
+                                       cudaStream_t s)
+{
+    if (nrep > 0)
+        TAPE_PDL_LAUNCH(tape_lce_rep_dot, (unsigned)((nrep + 127) / 128), 128, 0, s, h, w, lse,
+                        rows, cols, vals, nrep, D, dot);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_lce_rep_add(float *tile, const float *h, const float *w,
+                                       const float *lse, const int32_t *rows, const int32_t *cols,
+                                       const float *vals, int nrep, int D, int C, int v0,
+                                       float coef, cudaStream_t s)
+{
+    if (nrep > 0)
+        TAPE_PDL_LAUNCH(tape_lce_rep_add, (unsigned)((nrep + 127) / 128), 128, 0, s, tile, h, w,
+                        lse, rows, cols, vals, nrep, D, C, v0, coef);
+    TAPE_LAUNCH_END();
+}
+
+extern "C" int tape_launch_lce_rep_loss(const float *dot, float *loss, int N, float lam,
+                                        cudaStream_t s)
+{
+    if (N > 0)
+        TAPE_PDL_LAUNCH(tape_lce_rep_loss, (unsigned)((N + 255) / 256), 256, 0, s, dot, loss, N,
+                        lam);
     TAPE_LAUNCH_END();
 }
 

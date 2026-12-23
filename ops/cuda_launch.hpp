@@ -70,10 +70,19 @@ extern "C"
     int tape_launch_lce_reduce(const float *tile, const int64_t *tgt, float *mx, float *sum,
                                float *tl, int N, int C, int v0, cudaStream_t s);
     int tape_launch_lce_prob(float *tile, const float *lse, const int64_t *tgt,
-                             const float *gout, int C, int v0, float scale, unsigned N,
-                             cudaStream_t s);
+                             const float *gout, const float *rowscale, const float *repdot,
+                             float lam, int C, int v0, float scale, unsigned N, cudaStream_t s);
     int tape_launch_lce_loss(const float *mx, const float *sum, const float *tl, float *lse,
-                             float *loss, int N, cudaStream_t s);
+                             float *loss, float *tok, int N, cudaStream_t s);
+    // docs/TokenTrace.md / docs/Backward.md: sparse n-gram repeat penalty
+    int tape_launch_lce_rep_dot(const float *h, const float *w, const float *lse,
+                                const int32_t *rows, const int32_t *cols, const float *vals,
+                                int nrep, int D, float *dot, cudaStream_t s);
+    int tape_launch_lce_rep_add(float *tile, const float *h, const float *w, const float *lse,
+                                const int32_t *rows, const int32_t *cols, const float *vals,
+                                int nrep, int D, int C, int v0, float coef, cudaStream_t s);
+    int tape_launch_lce_rep_loss(const float *dot, float *loss, int N, float lam,
+                                 cudaStream_t s);
 }
 
 #endif // __TAPE_OPS_CUDA_LAUNCH_H__

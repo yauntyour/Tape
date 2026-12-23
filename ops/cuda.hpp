@@ -1810,6 +1810,9 @@ namespace Tape
                 const auto &ws = o.in[1]->shape();
                 const int N = (int)hs[0], D = (int)hs[1], V = (int)ws[0];
                 const int C = std::max(1, std::min(V, st->cfg.chunk));
+                // The repeat penalty uploads its sparse W^rep triplets per block
+                // (host -> device), which a captured graph could not replay.
+                if (st->cfg.rep_lambda != 0.f && !st->cfg.rep.empty()) graph_enabled_ = false;
                 shape_out(*o.out[0], {1});
                 CUdeviceptr h = upload(key(&tp, "t/", o.in_names[0]), *o.in[0]);
                 CUdeviceptr w = upload(key(&tp, "t/", o.in_names[1]), *o.in[1]);
@@ -1840,10 +1843,55 @@ namespace Tape
                 const std::string lk = key(&tp, "t/", okey);
                 DevEntry &loss = slot(lk, sizeof(float));
                 zero_dev(loss.d, 1);
+                // Second output: the [N] per-token CE (docs/TokenTrace.md).
+                CUdeviceptr dtok = 0;
+                if (o.out_names.size() > 1)
+                {
+                    shape_out(*o.out[1], {(size_t)N});
+                    DevEntry &tk = slot(key(&tp, "t/", o.out_names[1]),
+                                        (size_t)N * sizeof(float));
+                    dtok = tk.d;
+                    wrote(key(&tp, "t/", o.out_names[1]), false);
+                }
                 check_launch(tape_launch_lce_loss(cfp(dmx.d), cfp(dsum.d), cfp(dtl.d), fp(dlse.d),
-                                                  fp(loss.d), N, stream_),
+                                                  fp(loss.d), dtok ? fp(dtok) : nullptr, N,
+                                                  stream_),
                              "tape_lce_loss");
                 wrote(lk, false);
+                // docs/Backward.md, 额外的损失: <W^rep>_p per row, then lambda*mean
+                // added to the reported loss.  W^rep is host-built (teacher
+                // forcing), so the sparse triplets are uploaded once per block.
+                if (st->cfg.rep_lambda != 0.f && !st->cfg.rep.empty())
+                {
+                    const size_t nrep = st->cfg.rep.size();
+                    std::vector<int32_t> hr(nrep), hc(nrep);
+                    std::vector<float> hv(nrep);
+                    for (size_t i = 0; i < nrep; ++i)
+                    {
+                        hr[i] = st->cfg.rep[i].row;
+                        hc[i] = st->cfg.rep[i].vocab;
+                        hv[i] = st->cfg.rep[i].w;
+                    }
+                    DevEntry &d_rows = slot(ak + "/rep_rows", nrep * sizeof(int32_t));
+                    DevEntry &d_cols = slot(ak + "/rep_cols", nrep * sizeof(int32_t));
+                    DevEntry &d_vals = slot(ak + "/rep_vals", nrep * sizeof(float));
+                    cudaMemcpyAsync(vp(d_rows.d), hr.data(), nrep * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_);
+                    cudaMemcpyAsync(vp(d_cols.d), hc.data(), nrep * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_);
+                    cudaMemcpyAsync(vp(d_vals.d), hv.data(), nrep * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream_);
+                    DevEntry &ddot = slot(ak + "/rep_dot", (size_t)N * sizeof(float));
+                    zero_dev(ddot.d, (size_t)N);
+                    check_launch(tape_launch_lce_rep_dot(cfp(h), cfp(w), cfp(dlse.d),
+                                                         i32v(d_rows.d), i32v(d_cols.d),
+                                                         cfp(d_vals.d), (int)nrep, D, fp(ddot.d),
+                                                         stream_),
+                                 "tape_lce_rep_dot");
+                    check_launch(tape_launch_lce_rep_loss(cfp(ddot.d), fp(loss.d), N,
+                                                         st->cfg.rep_lambda, stream_),
+                                 "tape_lce_rep_loss");
+                }
                 return;
             }
             if (op_kind_id(o) == (uint16_t)OK::tanh || op_kind_id(o) == (uint16_t)OK::sigmoid)
@@ -2940,6 +2988,47 @@ namespace Tape
                 DevEntry &dtile = slot(ak + "/tile", (size_t)N * C * sizeof(float));
                 DevEntry &dlse = slot(ak + "/lse", (size_t)N * sizeof(float));
                 DevEntry &dtgt = slot(ak + "/tgt", (size_t)N * sizeof(int64_t));
+                // ---- TokenTrace gate + docs/Backward.md repeat penalty -------
+                // row_w lives on the host (the driver sets it after the forward)
+                // and is uploaded here; the penalty's <W^rep>_p comes from the
+                // forward's `rep_dot` slot and its sparse triplets are re-sent
+                // (they are the same host-side W^rep the forward used).
+                const float *rowscale = nullptr;
+                if (st->cfg.row_w.size() == (size_t)N)
+                {
+                    DevEntry &drw = slot(ak + "/row_w", (size_t)N * sizeof(float));
+                    cudaMemcpyAsync(vp(drw.d), st->cfg.row_w.data(), (size_t)N * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream_);
+                    rowscale = cfp(drw.d);
+                }
+                const float lam = st->cfg.rep_lambda;
+                const bool rep_on = lam != 0.f && !st->cfg.rep.empty();
+                const float *repdot = nullptr;
+                size_t nrep = 0;
+                DevEntry *d_rep_rows = nullptr, *d_rep_cols = nullptr, *d_rep_vals = nullptr;
+                if (rep_on)
+                {
+                    DevEntry &ddot = slot(ak + "/rep_dot", (size_t)N * sizeof(float));
+                    repdot = cfp(ddot.d);
+                    nrep = st->cfg.rep.size();
+                    std::vector<int32_t> hr(nrep), hc(nrep);
+                    std::vector<float> hv(nrep);
+                    for (size_t i = 0; i < nrep; ++i)
+                    {
+                        hr[i] = st->cfg.rep[i].row;
+                        hc[i] = st->cfg.rep[i].vocab;
+                        hv[i] = st->cfg.rep[i].w;
+                    }
+                    d_rep_rows = &slot(ak + "/rep_rows", nrep * sizeof(int32_t));
+                    d_rep_cols = &slot(ak + "/rep_cols", nrep * sizeof(int32_t));
+                    d_rep_vals = &slot(ak + "/rep_vals", nrep * sizeof(float));
+                    cudaMemcpyAsync(vp(d_rep_rows->d), hr.data(), nrep * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_);
+                    cudaMemcpyAsync(vp(d_rep_cols->d), hc.data(), nrep * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_);
+                    cudaMemcpyAsync(vp(d_rep_vals->d), hv.data(), nrep * sizeof(float),
+                                    cudaMemcpyHostToDevice, stream_);
+                }
                 const bool want_h = !o.gin.empty() && o.gin[0];
                 const bool want_w = !o.gin.empty() && o.gin[1];
                 CUdeviceptr dh = 0, dw = 0;
@@ -2951,9 +3040,16 @@ namespace Tape
                     gemm(1, 0, c, N, D, w + (size_t)v0 * D * sizeof(float), D, h, D, 0.f,
                          dtile.d, c);
                     check_launch(tape_launch_lce_prob(fp(dtile.d), cfp(dlse.d), i64p(dtgt.d),
-                                                      cfp(gout), c, v0, scale, (unsigned)N,
-                                                      stream_),
+                                                      cfp(gout), rowscale, repdot, lam, c, v0,
+                                                      scale, (unsigned)N, stream_),
                                  "tape_lce_prob");
+                    if (rep_on)
+                        check_launch(tape_launch_lce_rep_add(fp(dtile.d), cfp(h), cfp(w),
+                                                             cfp(dlse.d), i32v(d_rep_rows->d),
+                                                             i32v(d_rep_cols->d),
+                                                             cfp(d_rep_vals->d), (int)nrep, D, c,
+                                                             v0, scale * lam, stream_),
+                                     "tape_lce_rep_add");
                     if (want_h)
                         gemm(0, 0, D, N, c, w + (size_t)v0 * D * sizeof(float), D, dtile.d, c,
                              1.f, dh, D);

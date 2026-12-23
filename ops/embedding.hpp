@@ -185,11 +185,16 @@ namespace Tape
         }
     } // namespace emb
 
+    // min_dtype is Float32 on purpose: a row gather needs no precision at all,
+    // and declaring FP32 makes this a non-autocast operator, so Tape never keeps
+    // a BF16 shadow of the (now 248k x 1024) embedding table.  The gathered rows
+    // are then exact and the first downstream op rounds them, which is the same
+    // rounding point the shadow used to produce -- for one gigabyte less VRAM.
     template <typename T>
     op<T> make_embedding(std::string n, std::string weight, std::string y, std::vector<int64_t> ids)
     {
         auto o = make_op<T>(std::move(n), {std::move(weight)}, {std::move(y)},
-                            &emb::embedding_fw<T>, &emb::embedding_bw<T>, dtype_t::Float16);
+                            &emb::embedding_fw<T>, &emb::embedding_bw<T>, dtype_t::Float32);
         o.cache = std::move(ids);
         o.kind = "embedding";
         return o;
